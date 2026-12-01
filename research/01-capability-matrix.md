@@ -118,3 +118,22 @@ it — see `02-architecture-and-plan.md`.
 - SLS event-notification latency was not captured (the probe's notify listener
   registered but received no deliveries — a registration detail still open; use
   rift's `src/sys/window_notify.rs` as the working reference).
+
+## Accessibility (AX) write path — measured 2026-12-01 (AX trust granted)
+Target: borderless+resizable helper window (rift ignores it), idle trivial app,
+300 iterations each. Probe: `probes/axbench.c`.
+
+- **AX moves are real.** An independent SLS watcher saw the window move to the
+  AX-set position and back — unlike SLS mutations on foreign windows.
+- Latency: `set_position` med 46 µs (p95 84); `set_size` med 152 µs (p95 297) —
+  resize is ~3× a move because the app re-lays-out; `get_position` med 23 µs.
+- Full frame: AeroSpace-style size+pos+size med 315 µs / **p95 1.7 ms**; minimal
+  pos+size med 197 µs / p95 381 µs → drop the extra size set.
+- **First contact is expensive:** `AXUIElementCreateApplication` + enumerate
+  `kAXWindows` + match ids ≈ 25 ms. Cache AX window handles; never re-enumerate
+  on the hot path.
+- **Hung app (SIGSTOP):** `AXUIElementSetMessagingTimeout` is honored exactly —
+  0.25 s → gave up at 0.253 s, 1.0 s → 1.001 s (err -25204 kAXErrorCannotComplete).
+  **System default on macOS 27 ≈ 1.5 s** (not ~6 s as older sources say).
+- Caveat: an idle helper is a best case. Real apps (Electron, busy main threads)
+  will be slower; still to measure on 2–3 real apps with rift stopped.

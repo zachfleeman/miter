@@ -41,7 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for i in 0..<count {
             let rect = NSRect(x: 120 + i * 60, y: 120 + i * 40, width: 420, height: 320)
             let style: NSWindow.StyleMask = quiet
-                ? [.borderless]
+                ? (args.contains("--resizable") ? [.borderless, .resizable] : [.borderless])
                 : [.titled, .closable, .miniaturizable, .resizable]
             let w = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
             w.title = "probe-\(i)"
