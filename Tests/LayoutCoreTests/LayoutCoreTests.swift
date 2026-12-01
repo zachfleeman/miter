@@ -116,3 +116,45 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(Set(d.windowIDs) == Set([1, 2, 3, 4, 5]))
     #expect(d.frames(in: screen).count == 5)
 }
+
+@Test func splitFollowsShapeOfLeaf() {
+    // Tall screen: first split stacks; the bottom half is now wide → side by side.
+    let tall = Rect(x: 0, y: 0, width: 600, height: 1000)
+    let d = Dwindle()
+    d.insert(1, splitting: nil, in: tall)
+    d.insert(2, splitting: 1, in: tall)
+    var f = d.frames(in: tall)
+    #expect(f[1] == Rect(x: 0, y: 0, width: 600, height: 500))
+    #expect(f[2] == Rect(x: 0, y: 500, width: 600, height: 500))
+    d.insert(3, splitting: 2, in: tall)
+    f = d.frames(in: tall)
+    #expect(f[2] == Rect(x: 0, y: 500, width: 300, height: 500))
+    #expect(f[3] == Rect(x: 300, y: 500, width: 300, height: 500))
+}
+
+@Test func toggleSplitFlipsParentOrientation() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil, in: screen)
+    d.insert(2, splitting: 1, in: screen)   // side by side
+    d.toggleSplit(2)                        // now stacked
+    let f = d.frames(in: screen)
+    #expect(f[1] == Rect(x: 0, y: 0, width: 1000, height: 400))
+    #expect(f[2] == Rect(x: 0, y: 400, width: 1000, height: 400))
+}
+
+@Test func insertWithFocusOnAnotherTreeAppends() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil, in: screen)
+    d.insert(2, splitting: 999, in: screen) // focus not in this tree
+    #expect(Set(d.windowIDs) == [1, 2])
+}
+
+@Test func directionalTieBreakIsDeterministic() {
+    // 1 on the left; 2 and 3 stacked on the right with identical scores from 1's center.
+    let f: [WindowID: Rect] = [
+        1: Rect(x: 0, y: 0, width: 500, height: 800),
+        3: Rect(x: 500, y: 0, width: 500, height: 400),
+        2: Rect(x: 500, y: 400, width: 500, height: 400),
+    ]
+    #expect(Navigation.neighbor(of: 1, in: f, direction: .right) == 2)
+}

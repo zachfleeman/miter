@@ -50,7 +50,8 @@ public enum Navigation {
             // tiles always win over diagonal ones.
             let gap = max(0, primaryGap)
             let score = gap + perpDistance * 0.5 + (perpOverlap ? 0 : 10_000)
-            if score < bestScore {
+            // Ties broken by window id so the result is deterministic.
+            if score < bestScore || (score == bestScore && best.map { wid < $0 } == true) {
                 bestScore = score
                 best = wid
             }

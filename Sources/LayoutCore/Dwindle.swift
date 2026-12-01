@@ -34,19 +34,36 @@ public final class Dwindle {
 
     // MARK: Insert
 
-    /// Insert `new` by splitting the leaf holding `focused` (or the first leaf,
-    /// or the whole area if empty). Split orientation alternates with depth.
-    public func insert(_ new: WindowID, splitting focused: WindowID?) {
+    /// Insert `new` by splitting the leaf holding `focused` (or the last leaf,
+    /// or the whole area if empty). The new window always becomes the second
+    /// child — right or below (Hyprland `force_split = 2`).
+    ///
+    /// When `area` is given, the split direction follows the shape of the leaf
+    /// being split, as Hyprland does: wider than tall → side by side, else
+    /// stacked. The direction is then fixed (`preserve_split = true`). Without
+    /// an area it falls back to alternating by depth.
+    public func insert(_ new: WindowID, splitting focused: WindowID?,
+                       in area: Rect? = nil, gap: Double = 0) {
         guard let root else { self.root = .leaf(new); return }
-        self.root = insert(new, into: root, splitting: focused, depth: 0)
+        var forced: Orientation?
+        if let area {
+            let target = (focused.flatMap { contains($0) ? $0 : nil }) ?? windowIDs.last
+            if let target, let r = frames(in: area, gap: gap)[target] {
+                forced = r.width >= r.height ? .horizontal : .vertical
+            }
+        }
+        let hint = focused.flatMap { contains($0) ? $0 : nil }
+        self.root = insert(new, into: root, splitting: hint, depth: 0, forced: forced)
     }
 
     private func insert(_ new: WindowID, into node: Node,
-                        splitting focused: WindowID?, depth: Int) -> Node {
+                        splitting focused: WindowID?, depth: Int,
+                        forced: Orientation?) -> Node {
         switch node {
         case .leaf(let w):
             if focused == nil || focused == w {
-                let orientation: Orientation = depth.isMultiple(of: 2) ? .horizontal : .vertical
+                let orientation: Orientation = forced
+                    ?? (depth.isMultiple(of: 2) ? .horizontal : .vertical)
                 return .split(orientation, ratio: 0.5,
                               first: .leaf(w), second: .leaf(new))
             }
@@ -55,15 +72,15 @@ public final class Dwindle {
             // Descend toward the subtree that contains the focused window.
             if let focused, subtree(a, contains: focused) {
                 return .split(o, ratio: r,
-                              first: insert(new, into: a, splitting: focused, depth: depth + 1),
+                              first: insert(new, into: a, splitting: focused, depth: depth + 1, forced: forced),
                               second: b)
             } else if let focused, subtree(b, contains: focused) {
                 return .split(o, ratio: r, first: a,
-                              second: insert(new, into: b, splitting: focused, depth: depth + 1))
+                              second: insert(new, into: b, splitting: focused, depth: depth + 1, forced: forced))
             }
             // No focus hint: append into the deepest-right leaf.
             return .split(o, ratio: r, first: a,
-                          second: insert(new, into: b, splitting: nil, depth: depth + 1))
+                          second: insert(new, into: b, splitting: nil, depth: depth + 1, forced: forced))
         }
     }
 
@@ -123,6 +140,22 @@ public final class Dwindle {
             }
             return (.split(o, ratio: r, first: na, second: nb), false)
         }
+    }
+
+    // MARK: Toggle split
+
+    /// Flip the orientation of the split directly containing `w`
+    /// (Hyprland `togglesplit`, Omarchy Super+J).
+    public func toggleSplit(_ w: WindowID) {
+        guard let root else { return }
+        self.root = toggle(w, in: root)
+    }
+
+    private func toggle(_ w: WindowID, in node: Node) -> Node {
+        guard case .split(let o, let r, let a, let b) = node else { return node }
+        if case .leaf(let x) = a, x == w { return .split(o == .horizontal ? .vertical : .horizontal, ratio: r, first: a, second: b) }
+        if case .leaf(let x) = b, x == w { return .split(o == .horizontal ? .vertical : .horizontal, ratio: r, first: a, second: b) }
+        return .split(o, ratio: r, first: toggle(w, in: a), second: toggle(w, in: b))
     }
 
     // MARK: Swap
