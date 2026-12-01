@@ -181,12 +181,12 @@ public final class Dwindle {
 
     // MARK: Frames
 
-    /// Compute each window's frame within `area`, applying an inner `gap`
-    /// between tiles and around the edge.
-    public func frames(in area: Rect, gap: Double = 0) -> [WindowID: Rect] {
+    /// Compute each window's frame within `area`: `gap` between tiles and
+    /// `outer` (defaults to `gap`) around the edge.
+    public func frames(in area: Rect, gap: Double = 0, outer: Double? = nil) -> [WindowID: Rect] {
         var out: [WindowID: Rect] = [:]
         guard let root else { return out }
-        frames(root, in: area.inset(by: gap), gap: gap, into: &out)
+        frames(root, in: area.inset(by: outer ?? gap), gap: gap, into: &out)
         return out
     }
 

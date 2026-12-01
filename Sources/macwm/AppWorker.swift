@@ -7,6 +7,7 @@ struct DiscoveredWindow {
     let wid: WindowID
     let frame: Rect          // AX global coordinates (top-left origin)
     let resizable: Bool
+    let title: String
 }
 
 /// One per application. Every AX call for that app runs on its private serial
@@ -15,6 +16,7 @@ struct DiscoveredWindow {
 final class AppWorker {
     let pid: pid_t
     let name: String
+    let bundleID: String?
     private let queue: DispatchQueue
     private let axApp: AXUIElement
 
@@ -32,6 +34,7 @@ final class AppWorker {
     init(app: NSRunningApplication) {
         pid = app.processIdentifier
         name = app.localizedName ?? "pid \(app.processIdentifier)"
+        bundleID = app.bundleIdentifier
         queue = DispatchQueue(label: "ax.\(name)", qos: .userInteractive)
         axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, AppWorker.messagingTimeout)
@@ -74,7 +77,8 @@ final class AppWorker {
                     AXUIElementSetMessagingTimeout(w, AppWorker.messagingTimeout)
                     elements[wid] = w
                     seen.insert(wid)
-                    found.append(DiscoveredWindow(wid: wid, frame: frame, resizable: settable.boolValue))
+                    found.append(DiscoveredWindow(wid: wid, frame: frame, resizable: settable.boolValue,
+                                                  title: string(w, kAXTitleAttribute) ?? ""))
                 }
             }
             for gone in Set(elements.keys).subtracting(seen) {
@@ -162,6 +166,21 @@ final class AppWorker {
             if raise, let el = elements[wid] {
                 AXUIElementPerformAction(el, kAXRaiseAction as CFString)
             }
+        }
+    }
+
+    func raise(_ wid: WindowID) {
+        queue.async { [self] in
+            if let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
+        }
+    }
+
+    /// Native macOS fullscreen (the window moves to its own Space).
+    func toggleFullscreen(_ wid: WindowID) {
+        queue.async { [self] in
+            guard let el = elements[wid] else { return }
+            let on = bool(el, "AXFullScreen") == true
+            AXUIElementSetAttributeValue(el, "AXFullScreen" as CFString, (on ? kCFBooleanFalse : kCFBooleanTrue)!)
         }
     }
 

@@ -1,0 +1,341 @@
+import Carbon.HIToolbox
+import CoreGraphics
+import Foundation
+import LayoutCore
+
+// Reads ~/.config/macwm/config.toml, which uses rift's config format, so a
+// rift config can be copied over as-is. Only the parts macwm implements are
+// used; unsupported key actions are reported and left unbound so those keys
+// keep reaching apps.
+
+indirect enum TOMLValue {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case array([TOMLValue])
+    case table([String: TOMLValue])
+
+    var string: String? { if case .string(let s) = self { return s }; return nil }
+    var number: Double? { if case .number(let n) = self { return n }; return nil }
+    var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
+    var array: [TOMLValue]? { if case .array(let a) = self { return a }; return nil }
+    var table: [String: TOMLValue]? { if case .table(let t) = self { return t }; return nil }
+}
+
+/// Parser for the TOML subset rift configs use: [section] headers, quoted or
+/// bare keys, strings, numbers, booleans, (multi-line) arrays, inline tables.
+struct TOMLParser {
+    private let c: [Character]
+    private var i = 0
+    private(set) var entries: [(section: String, key: String, value: TOMLValue)] = []
+
+    init(_ text: String) { c = Array(text) }
+
+    struct ParseError: Error, CustomStringConvertible {
+        let message: String
+        var description: String { message }
+    }
+
+    mutating func parse() throws -> [(section: String, key: String, value: TOMLValue)] {
+        var section = ""
+        while true {
+            skipBlank(newlines: true)
+            guard i < c.count else { break }
+            if c[i] == "[" {
+                i += 1
+                var name = ""
+                while i < c.count, c[i] != "]" { name.append(c[i]); i += 1 }
+                i += 1
+                section = name.trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            let key = try parseKey()
+            skipBlank(newlines: false)
+            guard i < c.count, c[i] == "=" else { throw err("expected '=' after \(key)") }
+            i += 1
+            skipBlank(newlines: false)
+            entries.append((section, key, try parseValue()))
+        }
+        return entries
+    }
+
+    private func err(_ m: String) -> ParseError {
+        let line = c[0..<min(i, c.count)].filter { $0 == "\n" || $0 == "\r\n" }.count + 1
+        return ParseError(message: "config line \(line): \(m)")
+    }
+
+    private mutating func skipBlank(newlines: Bool) {
+        while i < c.count {
+            if c[i] == "#" { while i < c.count, c[i] != "\n" { i += 1 } }
+            else if c[i] == " " || c[i] == "\t" || c[i] == "\r" || (newlines && (c[i] == "\n" || c[i] == "\r\n")) { i += 1 }
+            else { break }
+        }
+    }
+
+    private mutating func parseKey() throws -> String {
+        if c[i] == "\"" || c[i] == "'" { return try parseString() }
+        var k = ""
+        while i < c.count, c[i].isLetter || c[i].isNumber || "_-.".contains(c[i]) { k.append(c[i]); i += 1 }
+        if k.isEmpty { throw err("bad key") }
+        return k
+    }
+
+    private mutating func parseString() throws -> String {
+        let quote = c[i]
+        i += 1
+        var s = ""
+        while i < c.count, c[i] != quote {
+            if quote == "\"", c[i] == "\\", i + 1 < c.count {
+                i += 1
+                switch c[i] { case "n": s.append("\n"); case "t": s.append("\t"); default: s.append(c[i]) }
+            } else { s.append(c[i]) }
+            i += 1
+        }
+        guard i < c.count else { throw err("unterminated string") }
+        i += 1
+        return s
+    }
+
+    private mutating func parseValue() throws -> TOMLValue {
+        guard i < c.count else { throw err("missing value") }
+        switch c[i] {
+        case "\"", "'":
+            return .string(try parseString())
+        case "[":
+            i += 1
+            var items: [TOMLValue] = []
+            while true {
+                skipBlank(newlines: true)
+                guard i < c.count else { throw err("unterminated array") }
+                if c[i] == "]" { i += 1; break }
+                items.append(try parseValue())
+                skipBlank(newlines: true)
+                if i < c.count, c[i] == "," { i += 1 }
+            }
+            return .array(items)
+        case "{":
+            i += 1
+            var t: [String: TOMLValue] = [:]
+            while true {
+                skipBlank(newlines: false)
+                guard i < c.count else { throw err("unterminated table") }
+                if c[i] == "}" { i += 1; break }
+                let k = try parseKey()
+                skipBlank(newlines: false)
+                guard i < c.count, c[i] == "=" else { throw err("expected '=' in table") }
+                i += 1
+                skipBlank(newlines: false)
+                t[k] = try parseValue()
+                skipBlank(newlines: false)
+                if i < c.count, c[i] == "," { i += 1 }
+            }
+            return .table(t)
+        default:
+            var w = ""
+            let stops: Set<Character> = [" ", "\t", "\r", "\n", "\r\n", ",", "}", "]", "#"]
+            while i < c.count, !stops.contains(c[i]) { w.append(c[i]); i += 1 }
+            if w == "true" { return .bool(true) }
+            if w == "false" { return .bool(false) }
+            if let n = Double(w) { return .number(n) }
+            throw err("bad value '\(w)'")
+        }
+    }
+}
+
+struct FloatRule {
+    var appID: String?
+    var appName: String?
+    var titleRegex: NSRegularExpression?
+
+    func matches(bundleID: String?, appName name: String, title: String) -> Bool {
+        if let appID, appID != bundleID { return false }
+        if let appName, appName != name { return false }
+        if let titleRegex,
+           titleRegex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)) == nil { return false }
+        return appID != nil || appName != nil || titleRegex != nil
+    }
+}
+
+struct KeyBinding {
+    let key: Int64
+    let mods: CGEventFlags
+    let command: Command
+    let repeats: Bool
+    let label: String
+}
+
+struct Config {
+    var innerGap = 10.0
+    var outerGap = 10.0
+    var focusFollowsMouse = true
+    var bindings: [KeyBinding] = []
+    var floatRules: [FloatRule] = []
+    var unsupported: [String] = []
+    var path: String?
+
+    static let defaultPath = NSString(string: "~/.config/macwm/config.toml").expandingTildeInPath
+
+    static func load(path: String = defaultPath, fallbackMod: CGEventFlags) -> Config {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+            var c = Config()
+            c.bindings = omarchyDefaults(mod: fallbackMod)
+            return c
+        }
+        var parser = TOMLParser(text)
+        let entries: [(section: String, key: String, value: TOMLValue)]
+        do { entries = try parser.parse() } catch {
+            print("⚠️  \(error) — using built-in Omarchy keys")
+            var c = Config()
+            c.bindings = omarchyDefaults(mod: fallbackMod)
+            return c
+        }
+
+        var c = Config()
+        c.path = path
+        for (section, key, value) in entries {
+            switch (section, key) {
+            case ("settings", "focus_follows_mouse"):
+                c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
+            case ("settings.layout.gaps.outer", "top"):
+                c.outerGap = value.number ?? c.outerGap
+            case ("settings.layout.gaps.inner", "horizontal"):
+                c.innerGap = value.number ?? c.innerGap
+            case ("virtual_workspaces", "app_rules"):
+                for rule in value.array ?? [] {
+                    guard let t = rule.table, t["floating"]?.bool == true else { continue }
+                    var r = FloatRule()
+                    r.appID = t["app_id"]?.string
+                    r.appName = t["app_name"]?.string
+                    if let re = t["title_regex"]?.string { r.titleRegex = try? NSRegularExpression(pattern: re) }
+                    // ax_role/ax_subrole dialog rules are already covered: only
+                    // AXStandardWindow windows are ever tiled.
+                    if r.appID != nil || r.appName != nil || r.titleRegex != nil { c.floatRules.append(r) }
+                }
+            case ("keys", _):
+                guard let (keyCode, mods) = parseCombo(key) else {
+                    c.unsupported.append("\(key) (unknown key)"); continue
+                }
+                if let cmd = command(from: value) {
+                    let repeats: Bool
+                    if case .resize = cmd { repeats = true } else { repeats = false }
+                    c.bindings.append(KeyBinding(key: keyCode, mods: mods, command: cmd, repeats: repeats, label: key))
+                } else {
+                    c.unsupported.append("\(key) = \(describe(value))")
+                }
+            default:
+                break
+            }
+        }
+        return c
+    }
+
+    // MARK: Actions (rift names → macwm commands)
+
+    private static func direction(_ s: String?) -> Direction? {
+        switch s { case "left": .left; case "right": .right; case "up": .up; case "down": .down; default: nil }
+    }
+
+    static func command(from value: TOMLValue) -> Command? {
+        if let s = value.string {
+            switch s {
+            case "close_window": return .close
+            case "toggle_orientation": return .toggleSplit
+            case "toggle_window_floating": return .toggleFloat
+            case "toggle_fullscreen_within_gaps": return .zoom
+            case "toggle_fullscreen": return .fullscreen
+            case "next_window": return .cycle(forward: true)
+            case "prev_window": return .cycle(forward: false)
+            case "reload_config": return .reload
+            default: return nil
+            }
+        }
+        guard let t = value.table, t.count == 1, let (name, arg) = t.first else { return nil }
+        switch name {
+        case "move_focus": return direction(arg.string).map(Command.focus)
+        case "move_node": return direction(arg.string).map(Command.swap)
+        case "resize_window_by":
+            return arg.table?["amount"]?.number.map { Command.resize(pixels: $0) }
+        case "resize_window_grow": return .resize(pixels: 50)
+        case "resize_window_shrink": return .resize(pixels: -50)
+        case "exec":
+            let argv = (arg.array ?? []).compactMap(\.string)
+            return argv.isEmpty ? nil : .exec(argv)
+        default: return nil
+        }
+    }
+
+    private static func describe(_ v: TOMLValue) -> String {
+        if let s = v.string { return s }
+        if let t = v.table { return t.keys.sorted().joined(separator: ",") }
+        return "…"
+    }
+
+    // MARK: Key combos
+
+    static func parseCombo(_ combo: String) -> (Int64, CGEventFlags)? {
+        var mods: CGEventFlags = []
+        var key: Int64?
+        for raw in combo.split(separator: "+") {
+            let part = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            switch part {
+            case "meta", "cmd", "command", "super": mods.insert(.maskCommand)
+            case "alt", "option", "opt": mods.insert(.maskAlternate)
+            case "ctrl", "control": mods.insert(.maskControl)
+            case "shift": mods.insert(.maskShift)
+            default:
+                guard let k = keyCodes[part] else { return nil }
+                key = Int64(k)
+            }
+        }
+        guard let key else { return nil }
+        return (key, mods)
+    }
+
+    private static let keyCodes: [String: Int] = {
+        var m: [String: Int] = [
+            "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D, "e": kVK_ANSI_E,
+            "f": kVK_ANSI_F, "g": kVK_ANSI_G, "h": kVK_ANSI_H, "i": kVK_ANSI_I, "j": kVK_ANSI_J,
+            "k": kVK_ANSI_K, "l": kVK_ANSI_L, "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O,
+            "p": kVK_ANSI_P, "q": kVK_ANSI_Q, "r": kVK_ANSI_R, "s": kVK_ANSI_S, "t": kVK_ANSI_T,
+            "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X, "y": kVK_ANSI_Y,
+            "z": kVK_ANSI_Z,
+            "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3, "4": kVK_ANSI_4,
+            "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9,
+            "left": kVK_LeftArrow, "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow,
+            "minus": kVK_ANSI_Minus, "equal": kVK_ANSI_Equal, "tab": kVK_Tab,
+            "enter": kVK_Return, "return": kVK_Return, "escape": kVK_Escape, "esc": kVK_Escape,
+            "space": kVK_Space, "bracketleft": kVK_ANSI_LeftBracket, "bracketright": kVK_ANSI_RightBracket,
+            "comma": kVK_ANSI_Comma, "period": kVK_ANSI_Period, "slash": kVK_ANSI_Slash,
+            "semicolon": kVK_ANSI_Semicolon, "quote": kVK_ANSI_Quote, "backslash": kVK_ANSI_Backslash,
+            "grave": kVK_ANSI_Grave, "backspace": kVK_Delete, "delete": kVK_ForwardDelete,
+            "home": kVK_Home, "end": kVK_End,
+        ]
+        for n in 1...12 {
+            let codes = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12]
+            m["f\(n)"] = codes[n - 1]
+        }
+        return m
+    }()
+
+    // MARK: Built-in keymap when there's no config file
+
+    static func omarchyDefaults(mod: CGEventFlags) -> [KeyBinding] {
+        let shift = mod.union(.maskShift)
+        var b: [KeyBinding] = []
+        let arrows: [(Int, Direction)] = [(kVK_LeftArrow, .left), (kVK_RightArrow, .right),
+                                          (kVK_UpArrow, .up), (kVK_DownArrow, .down)]
+        for (k, d) in arrows {
+            b.append(KeyBinding(key: Int64(k), mods: mod, command: .focus(d), repeats: false, label: "Super+\(d)"))
+            b.append(KeyBinding(key: Int64(k), mods: shift, command: .swap(d), repeats: false, label: "Super+Shift+\(d)"))
+        }
+        b += [
+            KeyBinding(key: Int64(kVK_ANSI_J), mods: mod, command: .toggleSplit, repeats: false, label: "Super+J"),
+            KeyBinding(key: Int64(kVK_ANSI_T), mods: mod, command: .toggleFloat, repeats: false, label: "Super+T"),
+            KeyBinding(key: Int64(kVK_ANSI_W), mods: mod, command: .close, repeats: false, label: "Super+W"),
+            KeyBinding(key: Int64(kVK_ANSI_Minus), mods: mod, command: .resize(pixels: -50), repeats: true, label: "Super+-"),
+            KeyBinding(key: Int64(kVK_ANSI_Equal), mods: mod, command: .resize(pixels: 50), repeats: true, label: "Super+="),
+            KeyBinding(key: Int64(kVK_ANSI_R), mods: shift, command: .retile, repeats: false, label: "Super+Shift+R"),
+        ]
+        return b
+    }
+}

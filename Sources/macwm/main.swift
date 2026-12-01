@@ -1,11 +1,12 @@
 import AppKit
 import ApplicationServices
 
-// macwm            run the daemon (Option stands in for Super)
-// macwm --mod cmd  use Command (or: alt, ctrl) as the Super key
-// macwm --quiet    no per-command logging
-// macwm ctl <cmd>  send a command to the running daemon, e.g.
-//                  `macwm ctl focus left`, `macwm ctl dump`, `macwm ctl quit`
+// macwm              run the daemon with ~/.config/macwm/config.toml
+//                    (rift's config format; without one, Omarchy's keys with Cmd as Super)
+// macwm --mod alt    Super key for the built-in keys when there's no config (default cmd)
+// macwm --quiet      no per-command logging
+// macwm ctl <cmd>    send a command to the running daemon, e.g.
+//                    `macwm ctl focus left`, `macwm ctl dump`, `macwm ctl quit`
 
 var signalSources: [DispatchSourceSignal] = []
 let commandNotification = Notification.Name("dev.macwm.command")
@@ -28,25 +29,34 @@ guard AXIsProcessTrusted() else {
     exit(1)
 }
 
-var mod: CGEventFlags = .maskAlternate
+var fallbackMod: CGEventFlags = .maskCommand
 if let i = args.firstIndex(of: "--mod"), i + 1 < args.count {
     switch args[i + 1] {
-    case "cmd": mod = .maskCommand
-    case "ctrl": mod = .maskControl
-    case "alt", "option": mod = .maskAlternate
-    default: print("unknown --mod \(args[i + 1]); using alt")
+    case "alt", "option": fallbackMod = .maskAlternate
+    case "ctrl": fallbackMod = .maskControl
+    default: fallbackMod = .maskCommand
     }
+}
+
+let config = Config.load(fallbackMod: fallbackMod)
+print(config.path.map { "config: \($0)" } ?? "no usable config at \(Config.defaultPath); using Omarchy keys")
+print("  \(config.bindings.count) key bindings, gaps \(Int(config.innerGap)) inner / \(Int(config.outerGap)) outer, "
+    + "\(config.floatRules.count) floating rules, focus follows mouse \(config.focusFollowsMouse ? "on" : "off")")
+if !config.unsupported.isEmpty {
+    print("  not yet supported (left unbound, keys pass through to apps):")
+    for u in config.unsupported { print("    \(u)") }
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
-manager = WindowManager(verbose: !args.contains("--quiet"))
+manager = WindowManager(config: config, verbose: !args.contains("--quiet"))
+let hotkeys = Hotkeys(bindings: config.bindings)
+manager.onConfigReload = { hotkeys.update($0.bindings) }
 manager.start()
 
-let hotkeys = Hotkeys(mod: mod)
 guard hotkeys.start() else {
-    print("could not create the keyboard event tap (Accessibility/Input Monitoring permission?)")
+    print("could not create the keyboard event tap (Accessibility permission?)")
     exit(1)
 }
 
@@ -64,8 +74,5 @@ for sig in [SIGINT, SIGTERM] {
     signalSources.append(src)
 }
 
-let modName = mod == .maskCommand ? "Cmd" : mod == .maskControl ? "Ctrl" : "Option"
-print("macwm running — \(modName)+arrows focus, \(modName)+Shift+arrows swap, "
-    + "\(modName)+J split, \(modName)+T float, \(modName)+W close, \(modName)+-/= resize, "
-    + "\(modName)+Shift+R retile, \(modName)+Shift+Esc quit")
+print("macwm running — emergency quit: Cmd+Alt+Ctrl+Shift+Escape, or `macwm ctl quit`")
 app.run()

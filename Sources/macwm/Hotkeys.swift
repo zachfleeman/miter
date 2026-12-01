@@ -1,72 +1,77 @@
 import ApplicationServices
 import Carbon.HIToolbox
-import LayoutCore
 
-/// Global hotkeys via a CGEventTap on the main run loop. The callback does a
-/// table lookup and runs the command synchronously (microseconds); only keys
-/// we bind are swallowed, everything else passes through untouched.
+/// Two event taps on the main run loop:
+/// - keys: an active tap. Table lookup, run the command synchronously
+///   (microseconds), swallow only keys we bind.
+/// - mouse: listen-only, so focus-follows-mouse can never delay the pointer.
 final class Hotkeys {
-    struct Binding {
-        let key: Int64
-        let mods: CGEventFlags
-        let command: Command
-        let repeats: Bool
-    }
-
-    private var bindings: [Binding] = []
-    private var tap: CFMachPort?
+    private var bindings: [KeyBinding]
+    private var keyTap: CFMachPort?
+    private var mouseTap: CFMachPort?
     private static let relevant: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
 
-    /// Omarchy's tiling keymap with `mod` standing in for Super.
-    init(mod: CGEventFlags) {
-        let shift = mod.union(.maskShift)
-        let arrows: [(Int, Direction)] = [(kVK_LeftArrow, .left), (kVK_RightArrow, .right),
-                                          (kVK_UpArrow, .up), (kVK_DownArrow, .down)]
-        for (key, dir) in arrows {
-            bindings.append(Binding(key: Int64(key), mods: mod, command: .focus(dir), repeats: false))
-            bindings.append(Binding(key: Int64(key), mods: shift, command: .swap(dir), repeats: false))
-        }
-        bindings += [
-            Binding(key: Int64(kVK_ANSI_J), mods: mod, command: .toggleSplit, repeats: false),
-            Binding(key: Int64(kVK_ANSI_T), mods: mod, command: .toggleFloat, repeats: false),
-            Binding(key: Int64(kVK_ANSI_W), mods: mod, command: .close, repeats: false),
-            Binding(key: Int64(kVK_ANSI_Minus), mods: mod, command: .resize(-0.05), repeats: true),
-            Binding(key: Int64(kVK_ANSI_Equal), mods: mod, command: .resize(0.05), repeats: true),
-            Binding(key: Int64(kVK_ANSI_R), mods: shift, command: .retile, repeats: false),
-            Binding(key: Int64(kVK_Escape), mods: shift, command: .quit, repeats: false),
-        ]
-    }
+    /// Always available, whatever the config says.
+    static let emergencyQuit = KeyBinding(
+        key: Int64(kVK_Escape), mods: [.maskCommand, .maskAlternate, .maskControl, .maskShift],
+        command: .quit, repeats: false, label: "Cmd+Alt+Ctrl+Shift+Escape")
+
+    init(bindings: [KeyBinding]) { self.bindings = bindings + [Hotkeys.emergencyQuit] }
+
+    func update(_ bindings: [KeyBinding]) { self.bindings = bindings + [Hotkeys.emergencyQuit] }
 
     func start() -> Bool {
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
         let me = Unmanaged.passUnretained(self).toOpaque()
-        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-                                          options: .defaultTap, eventsOfInterest: mask,
-                                          callback: tapCallback, userInfo: me) else { return false }
-        self.tap = tap
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        guard let keyTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue),
+            callback: keyCallback, userInfo: me) else { return false }
+        self.keyTap = keyTap
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, keyTap, 0), .commonModes)
+        CGEvent.tapEnable(tap: keyTap, enable: true)
+
+        if let mouseTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
+            eventsOfInterest: CGEventMask(1 << CGEventType.mouseMoved.rawValue),
+            callback: mouseCallback, userInfo: me) {
+            self.mouseTap = mouseTap
+            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, mouseTap, 0), .commonModes)
+            CGEvent.tapEnable(tap: mouseTap, enable: true)
+        }
         return true
     }
 
-    fileprivate func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+    fileprivate func handleKey(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            if let keyTap { CGEvent.tapEnable(tap: keyTap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
         guard type == .keyDown else { return Unmanaged.passUnretained(event) }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
         let mods = event.flags.intersection(Hotkeys.relevant)
-        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         guard let b = bindings.first(where: { $0.key == key && $0.mods == mods }) else {
             return Unmanaged.passUnretained(event)
         }
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         if !isRepeat || b.repeats { manager.run(b.command) }
         return nil
     }
+
+    fileprivate func handleMouse(_ type: CGEventType, _ event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let mouseTap { CGEvent.tapEnable(tap: mouseTap, enable: true) }
+            return
+        }
+        manager.mouseMoved(to: event.location)
+    }
 }
 
-private let tapCallback: CGEventTapCallBack = { _, type, event, userInfo in
+private let keyCallback: CGEventTapCallBack = { _, type, event, userInfo in
     guard let userInfo else { return Unmanaged.passUnretained(event) }
-    return Unmanaged<Hotkeys>.fromOpaque(userInfo).takeUnretainedValue().handle(type, event)
+    return Unmanaged<Hotkeys>.fromOpaque(userInfo).takeUnretainedValue().handleKey(type, event)
+}
+
+private let mouseCallback: CGEventTapCallBack = { _, type, event, userInfo in
+    if let userInfo { Unmanaged<Hotkeys>.fromOpaque(userInfo).takeUnretainedValue().handleMouse(type, event) }
+    return Unmanaged.passUnretained(event)
 }
