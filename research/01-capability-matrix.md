@@ -31,14 +31,43 @@ Result — identical for both window kinds:
 | observer | reads back |
 |---|---|
 | the **issuing** process, immediately | the requested new position (650,350) |
-| any **fresh** process, +0…250 ms | the **original** position, unchanged |
+| successive **fresh** processes (~30 ms apart) | the **original** position, unchanged |
+| an **independent watcher** polling 500 µs for a full **3 s hold** while the mover stayed alive | never left the original position; **no** CHG recorded |
 | the owning app's own `NSWindow.frame` | the original, unchanged |
+
+The 3-second hold (mover keeps its connection open) rules out
+"reverted-on-connection-close": an independent observer watching the whole time
+saw the window never move at all.
 
 **Conclusion: `SLSMoveWindow` (and the `SLSTransaction` move) returns 0 but is a
 no-op on a foreign-owned window with SIP enabled.** The issuing connection
 optimistically reflects its own requested position; WindowServer never makes it
 authoritative. This also invalidates an earlier "moves a frozen (SIGSTOP'd)
 app's window" result — that too was same-process optimistic readback.
+
+**Control:** the watcher is not blind — when the helper moved its *own* window
+via AppKit, the watcher recorded the CHG immediately. So the absence of a CHG
+during an SLS move is real, not a dead sensor.
+
+**Confound found and avoided:** rift is running and *does* grab and re-tile
+standard **titled** helper windows (it resized one to 852×1067 and snapped it
+back ~10 ms after each real move). So titled-window move tests are contaminated
+by rift fighting back. The clean tests above therefore used **borderless**
+helper windows, which rift ignores — there the only actor touching the window
+was the probe, and the SLS move still did nothing.
+
+### Render-property mutations are also no-ops on foreign windows (verified)
+With an independent `CGWindowListCopyWindowInfo` observer reading during a hold,
+on a borderless (rift-ignored) window:
+- `SLSSetWindowAlpha(wid, 0)` → ret 0, but observed `kCGWindowAlpha` stayed
+  **1.000**. No-op.
+- `SLSSetWindowLevel(wid, 20)` → ret 0, but observed `kCGWindowLayer` stayed
+  **3**. No-op.
+- `SLSOrderWindow(wid, out)` → ret **1000** (failed).
+
+So there is **no** fast single-call SLS path to hide, fade, or reorder another
+app's window with SIP on. This matters: it kills the idea of a one-WindowServer-
+call workspace hide/animation for foreign windows.
 
 This matches the known reason yabai needs SIP partially disabled plus a
 scripting addition (code running in a privileged/owning context) to move app
@@ -78,4 +107,14 @@ The "use fast private SLS calls to move/resize windows and beat the AX-based
 managers" premise does **not** hold on this OS with SIP on. Window *motion* of
 real apps is gated behind AX (or SIP-off + injection). The realistic
 performance opening is **not** the move primitive itself but everything around
-it — see 03-architecture.
+it — see `02-architecture-and-plan.md`.
+
+### Caveats on these results (honesty)
+- The Accessibility write path was **never exercised** here — this shell has no
+  AX trust (`AXIsProcessTrusted()==false`), so AX latency numbers are not
+  measured, only reasoned about from source.
+- Nothing was benchmarked head-to-head against rift or AeroSpace; "rift is near
+  the AX floor" is inference from reading rift's source, not a measurement.
+- SLS event-notification latency was not captured (the probe's notify listener
+  registered but received no deliveries — a registration detail still open; use
+  rift's `src/sys/window_notify.rs` as the working reference).

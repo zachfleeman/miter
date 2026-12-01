@@ -2,3 +2,6 @@ probes/slsprobe
 probes/helper
 probes/*.dylib
 probes/*.o
+
+.build/
+*.swiftmodule

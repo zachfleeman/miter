@@ -76,6 +76,51 @@ int main(int argc, char **argv) {
         printf("PMOVE exiting (connection closing) t=%llu\n", now_ns());
         return 0;
     }
+    // Independent, cross-process authoritative read via CGWindowList.
+    if (!strcmp(argv[1], "info") && argc >= 3) {
+        uint32_t wid = (uint32_t)strtoul(argv[2], NULL, 10);
+        CFArrayRef arr = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionIncludingWindow | kCGWindowListOptionAll, wid);
+        if (!arr || CFArrayGetCount(arr) == 0) {
+            printf("INFO wid=%u NOT_FOUND t=%llu\n", wid, now_ns());
+            return 1;
+        }
+        CFDictionaryRef w = CFArrayGetValueAtIndex(arr, 0);
+        double alpha = -1, layer = -1;
+        CFNumberRef a = CFDictionaryGetValue(w, kCGWindowAlpha);
+        CFNumberRef l = CFDictionaryGetValue(w, kCGWindowLayer);
+        if (a) CFNumberGetValue(a, kCFNumberDoubleType, &alpha);
+        if (l) CFNumberGetValue(l, kCFNumberDoubleType, &layer);
+        CGRect b = CGRectNull;
+        CFDictionaryRef bd = CFDictionaryGetValue(w, kCGWindowBounds);
+        if (bd) CGRectMakeWithDictionaryRepresentation(bd, &b);
+        printf("INFO wid=%u alpha=%.3f layer=%.0f bounds=(%.0f,%.0f %.0fx%.0f) t=%llu\n",
+               wid, alpha, layer, b.origin.x, b.origin.y, b.size.width,
+               b.size.height, now_ns());
+        CFRelease(arr);
+        return 0;
+    }
+    // Apply a render-property mutation, HOLD (external reader observes), restore.
+    if (!strcmp(argv[1], "phold") && argc >= 5) {
+        uint32_t wid = (uint32_t)strtoul(argv[2], NULL, 10);
+        const char *what = argv[3];
+        double v = atof(argv[4]);
+        uint64_t hold_ms = argc >= 6 ? strtoull(argv[5], NULL, 10) : 2000;
+        int r = -999;
+        if (!strcmp(what, "alpha")) r = pSLSSetWindowAlpha(g_cid, wid, (float)v);
+        else if (!strcmp(what, "level")) r = pSLSSetWindowLevel(g_cid, wid, (int)v);
+        else if (!strcmp(what, "orderout")) r = pSLSOrderWindow(g_cid, wid, 0, 0);
+        printf("PHOLD wid=%u %s=%g ret=%d holding=%llums t=%llu\n", wid, what, v,
+               r, hold_ms, now_ns());
+        fflush(stdout);
+        usleep((useconds_t)(hold_ms * 1000));
+        // restore
+        if (!strcmp(what, "alpha")) pSLSSetWindowAlpha(g_cid, wid, 1.0f);
+        else if (!strcmp(what, "level")) pSLSSetWindowLevel(g_cid, wid, 0);
+        else if (!strcmp(what, "orderout")) pSLSOrderWindow(g_cid, wid, 1, 0);
+        printf("PHOLD restored, exiting t=%llu\n", now_ns());
+        return 0;
+    }
     if (!strcmp(argv[1], "notify") && argc >= 3) {
         uint32_t wids[16];
         int n = 0;

@@ -58,7 +58,8 @@ tendency) feels sluggish here; getting it right is a clear, achievable edge.
   AXObservers + a full rescan of `kAXWindows`. The SLS path avoids per-app AX
   round-trips for discovery. (Note: my quick probe registered these but didn't
   capture deliveries — a registration detail to nail down during build; rift's
-  `src/sys/window_notify.rs` is the working reference.)
+  `src/sys/window_notify.rs` is the working reference. I therefore make **no**
+  claim about whether/when WindowServer broadcasts move events — unverified.)
 
 ### 3. A pure, synchronous, allocation-free layout engine
 Computing a new tiling layout for N windows is microseconds of arithmetic. Keep
@@ -88,6 +89,18 @@ For each relayout, per app, on that app's own thread (parallel across apps):
 5. Suppress the `kAXMoved/kAXResized` notifications your own writes generate, so
    you don't trigger a feedback relayout (AeroSpace doesn't filter these).
 
+## Window decorations: the title bar can't be removed (Hyprland "borderless" doesn't port)
+Hyprland can render tiled windows with no title bar because it *is* the Wayland
+compositor and owns decorations. A macOS third-party WM is **not** the
+compositor: it cannot remove or hide another app's title bar with SIP on. There
+is no AX attribute or public API to change another app's window style mask;
+yabai can do borderless-style effects only via its scripting addition (SIP off).
+So "default to borderless in tiled mode" for real apps (Safari, Finder, …) is
+**not achievable SIP-on**. What we *can* do: draw our own gaps/borders/overlays
+(our own windows, like rift's), honor per-app float rules, and keep the title
+bars. (The borderless windows in my probes were borderless only because my
+helper created them that way — a WM can't impose that on foreign apps.)
+
 ## Workspaces: the honest limitation
 Omarchy's instant workspace switch is, on macOS, **off-screen parking of the
 outgoing workspace's windows** (native Spaces are blocked by SIP and the 27
@@ -100,13 +113,22 @@ drag). Rift's "parking occluder" overlays (SLS-owned covers) are a nice trick to
 hide the park visually — and those DO use fast SLS moves because rift owns them.
 
 ## Recommendation on scope and language
-- **Language: Rust.** Rift proves Rust hits this target (no GC pauses, clean
-  SkyLight/AX FFI, cheap per-app OS threads, lock-free hot paths). Swift
-  (AeroSpace) is viable and has the nicest AppKit/AX ergonomics but carries ARC
-  overhead and less control. The win is architectural, not linguistic — but if
-  the goal is "fastest," Rust removes the most footguns. Zig/C++ are fine too;
-  you'll just reimplement FFI glue Rust already has crates for (`accessibility`,
-  and rift's `cgs` crate is a ready SkyLight binding).
+The performance ceiling is AX, and it is identical in any language — so this is
+a preference/ergonomics call, not a speed call.
+- **Swift** (AeroSpace's choice): best native ergonomics — `AXUIElement`,
+  AppKit, Core Graphics, `CGEventTap` are right there, no FFI glue, easiest to
+  draw our own overlay chrome. Cost: ARC retain/release overhead and less
+  control over allocation, which for a WM is almost always fine. `swiftc` is
+  already installed here.
+- **Rust** (rift's choice): no GC/ARC pauses, lock-free hot paths, mature FFI
+  (`accessibility` crate; rift's `cgs` crate is a ready SkyLight binding). Cost:
+  more FFI ceremony for AppKit, and **`cargo` is not installed on this machine**
+  (would need `rustup`).
+
+Given the user wants native APIs/libraries and `swiftc` is ready while `cargo`
+isn't, **Swift is the pragmatic default**; the AX ceiling makes the speed
+difference negligible. Keep the layout engine a pure, value-type core with no
+I/O so it stays trivially fast and testable regardless.
 - **Be clear-eyed about the baseline:** rift is already a strong, SLS-aware,
   near-AX-floor Rust implementation. A new WM's realistic edge over it is (a) a
   tighter focus/navigation hot path, (b) a leaner event loop, and (c) the
