@@ -168,6 +168,8 @@ struct Config {
     var innerGap = 10.0
     var outerGap = 10.0
     var focusFollowsMouse = true
+    var animate = true
+    var animationDuration = 0.303   // Omarchy: windows speed 3.03 (tenths of a second)
     var bindings: [KeyBinding] = []
     var floatRules: [FloatRule] = []
     var unsupported: [String] = []
@@ -196,6 +198,10 @@ struct Config {
             switch (section, key) {
             case ("settings", "focus_follows_mouse"):
                 c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
+            case ("settings", "animate"):
+                c.animate = value.bool ?? c.animate
+            case ("settings", "animation_duration"):
+                c.animationDuration = value.number ?? c.animationDuration
             case ("settings.layout.gaps.outer", "top"):
                 c.outerGap = value.number ?? c.outerGap
             case ("settings.layout.gaps.inner", "horizontal"):

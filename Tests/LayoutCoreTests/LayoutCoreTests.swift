@@ -158,3 +158,33 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     ]
     #expect(Navigation.neighbor(of: 1, in: f, direction: .right) == 2)
 }
+
+@Test func easeOutQuintEndpointsAndShape() {
+    let e = CubicBezier.easeOutQuint
+    #expect(e(0) == 0)
+    #expect(e(1) == 1)
+    // Front-loaded: most of the motion happens early, like Hyprland.
+    #expect(e(0.25) > 0.75)
+    #expect(e(0.5) > 0.9)
+    // Monotonic.
+    var prev = 0.0
+    for i in 1...100 {
+        let v = e(Double(i) / 100)
+        #expect(v >= prev - 1e-9)
+        prev = v
+    }
+}
+
+@Test func linearBezierIsIdentity() {
+    for x in stride(from: 0.0, through: 1.0, by: 0.1) {
+        #expect(abs(CubicBezier.linear(x) - x) < 1e-4)
+    }
+}
+
+@Test func rectLerp() {
+    let a = Rect(x: 0, y: 0, width: 100, height: 100)
+    let b = Rect(x: 100, y: 50, width: 300, height: 100)
+    #expect(a.lerp(to: b, 0) == a)
+    #expect(a.lerp(to: b, 1) == b)
+    #expect(a.lerp(to: b, 0.5) == Rect(x: 50, y: 25, width: 200, height: 100))
+}

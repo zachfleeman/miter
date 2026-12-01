@@ -109,44 +109,84 @@ final class AppWorker {
 
     // MARK: Applying frames
 
-    /// Apply a batch of frames for this app. Latest-wins per window, unchanged
-    /// frames skipped, position-only when the size didn't change (resizes cost
-    /// ~100× a move on real apps), one EnhancedUserInterface toggle per batch,
-    /// and a delayed size check because Chromium silently drops rapid resizes.
-    func apply(_ batch: [(WindowID, Rect)], onDone: ((UInt64) -> Void)? = nil) {
-        guard !batch.isEmpty else { return }
-        queue.async { [self] in
-            let t0 = nowNS()
-            let work = batch.compactMap { (wid, rect) -> (WindowID, Rect, AXUIElement, Int)? in
-                guard let el = elements[wid], lastApplied[wid] != rect else { return nil }
-                let g = (generation[wid] ?? 0) + 1
-                generation[wid] = g
-                return (wid, rect, el, g)
-            }
-            guard !work.isEmpty else { return }
+    // Mailbox: callers (main thread, animation ticks) overwrite the desired
+    // frame per window; the queue drains whatever is newest when it gets to
+    // it. A fast app sees every animation frame; a slow resizer (15–20 ms per
+    // size set) sees fewer, larger steps instead of falling behind — and the
+    // final frame always lands.
+    private let lock = NSLock()
+    private var pending: [WindowID: (rect: Rect, final: Bool)] = [:]
+    private var pendingDone: [(UInt64, Int) -> Void] = []
+    private var drainScheduled = false
+    private var stepsSinceFinal = 0   // queue-owned
 
+    /// Request frames. `final` marks the resting frame (end of an animation or
+    /// an unanimated layout): only finals get the delayed verify-and-retry.
+    /// `onDone(ns, steps)` fires after the drain that applies this request;
+    /// `steps` = drains (animation frames actually applied) since the last final.
+    func submit(_ batch: [(WindowID, Rect)], final: Bool, onDone: ((UInt64, Int) -> Void)? = nil) {
+        guard !batch.isEmpty else { return }
+        lock.lock()
+        for (wid, rect) in batch { pending[wid] = (rect, final) }
+        if let onDone { pendingDone.append(onDone) }
+        let schedule = !drainScheduled
+        drainScheduled = true
+        lock.unlock()
+        if schedule { queue.async { [self] in drain() } }
+    }
+
+    private func drain() {
+        lock.lock()
+        let batch = pending
+        let dones = pendingDone
+        pending = [:]
+        pendingDone = []
+        drainScheduled = false
+        lock.unlock()
+
+        let t0 = nowNS()
+        var finals: [(WindowID, Rect, AXUIElement, Int)] = []
+        let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool)? in
+            guard let el = elements[wid] else { return nil }
+            if lastApplied[wid] == req.rect {
+                return nil
+            }
+            return (wid, req.rect, el, req.final)
+        }
+        if !work.isEmpty {
+            // Position-only when the size didn't change (resize ≈ 100× a move),
+            // one EnhancedUserInterface toggle per drain.
             let eui = bool(axApp, "AXEnhancedUserInterface") == true
             if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
-            for (wid, rect, el, _) in work {
+            for (wid, rect, el, final) in work {
                 let previous = lastApplied[wid]
                 setPosition(el, rect)
                 if previous == nil || previous!.width != rect.width || previous!.height != rect.height {
                     setSize(el, rect)
                 }
                 lastApplied[wid] = rect
+                let g = (generation[wid] ?? 0) + 1
+                generation[wid] = g
+                if final { finals.append((wid, rect, el, g)) }
             }
             if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
-            onDone?(nowNS() - t0)
+            stepsSinceFinal += 1
+        }
+        let steps = stepsSinceFinal
+        if batch.values.contains(where: \.final) { stepsSinceFinal = 0 }
+        let elapsed = nowNS() - t0
+        for done in dones { done(elapsed, steps) }
 
-            // Verify sizes once things settle; re-apply if the app ignored us.
-            queue.asyncAfter(deadline: .now() + 0.15) { [self] in
-                for (wid, rect, el, g) in work where generation[wid] == g {
-                    guard let actual = frame(of: el) else { continue }
-                    if abs(actual.width - rect.width) > 1 || abs(actual.height - rect.height) > 1
-                        || abs(actual.x - rect.x) > 1 || abs(actual.y - rect.y) > 1 {
-                        setPosition(el, rect)
-                        setSize(el, rect)
-                    }
+        // Chromium silently drops rapid resizes: check resting frames once
+        // things settle and re-apply if the app ignored us.
+        guard !finals.isEmpty else { return }
+        queue.asyncAfter(deadline: .now() + 0.15) { [self] in
+            for (wid, rect, el, g) in finals where generation[wid] == g {
+                guard let actual = frame(of: el) else { continue }
+                if abs(actual.width - rect.width) > 1 || abs(actual.height - rect.height) > 1
+                    || abs(actual.x - rect.x) > 1 || abs(actual.y - rect.y) > 1 {
+                    setPosition(el, rect)
+                    setSize(el, rect)
                 }
             }
         }

@@ -5,23 +5,30 @@ speed. Swift, SIP stays on. Research and measurements live in `research/`.
 
 ## Run
     swift build
-    .build/debug/macwm                # Option is the Super key
-    .build/debug/macwm --mod cmd      # or use Command / ctrl
+    .build/debug/macwm
 
 Needs Accessibility permission for the app that launches it (your terminal).
 Stop any other tiling WM first (`rift service stop`).
+Emergency quit: Cmd+Alt+Ctrl+Shift+Escape.
 
-## Keys (Omarchy's tiling keymap, Super = Option by default)
-| Keys | Action |
-|---|---|
-| Super + arrows | focus left/right/up/down (crosses displays) |
-| Super + Shift + arrows | swap with neighbour |
-| Super + J | toggle split direction |
-| Super + T | toggle floating |
-| Super + W | close window |
-| Super + − / = | shrink / grow |
-| Super + Shift + R | retile |
-| Super + Shift + Esc | quit |
+## Config
+`~/.config/macwm/config.toml`, in rift's config format — a rift config can be
+copied over as-is. On startup macwm prints which key actions it doesn't support
+yet; those stay unbound so the keys keep working in apps. Reload with the
+`reload_config` binding or `macwm ctl reload`.
+
+Supported now: `move_focus`, `move_node`, `close_window`, `toggle_orientation`,
+`toggle_window_floating`, `toggle_fullscreen_within_gaps`, `toggle_fullscreen`,
+`next_window`/`prev_window`, `resize_window_by`/`_grow`/`_shrink`, `exec`,
+`reload_config`; settings `focus_follows_mouse`, `animate`,
+`animation_duration`, inner/outer gaps, and floating `app_rules`.
+
+Without a config file: Omarchy's tiling keys with Cmd as Super
+(`--mod alt` to use Option).
+
+Animations follow Omarchy: 303 ms easeOutQuint. Moves run at display rate;
+resizes run as fast as each app can redraw (slow apps get fewer, larger steps
+and always land on the final frame).
 
 ## Control from the shell
     .build/debug/macwm ctl focus left
@@ -29,5 +36,5 @@ Stop any other tiling WM first (`rift service stop`).
     .build/debug/macwm ctl quit
 
 ## Not yet
-Workspaces, borders, snapping back user-dragged windows, floating-window
-navigation, animation.
+Workspaces, window grouping/stacks, monitor focus keys, borders, snapping back
+user-dragged windows, floating-window navigation.

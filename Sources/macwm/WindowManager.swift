@@ -78,6 +78,16 @@ final class WindowManager {
     private var focused: WindowID?
     private var pendingRescan = Set<pid_t>()
     private var mouseRejected: (wid: WindowID, at: UInt64)?
+
+    // Animation (main thread). `shown` is the frame each window was last sent
+    // — a target or an in-between frame — so a new animation starts from
+    // wherever the window visibly is, even mid-animation.
+    private struct Anim { var from: Rect; var to: Rect; var start: UInt64; let pid: pid_t }
+    private var anims: [WindowID: Anim] = [:]
+    private var shown: [WindowID: Rect] = [:]
+    private var openedAt: [WindowID: Rect] = [:]   // where a new window first appeared
+    private var ticker: DispatchSourceTimer?
+    private let curve = CubicBezier.easeOutQuint
     var onConfigReload: ((Config) -> Void)?
     let verbose: Bool
 
@@ -184,6 +194,7 @@ final class WindowManager {
             }
             let floating = !w.resizable || ruled
             windows[w.wid] = Managed(pid: pid, display: display.id, floating: floating)
+            openedAt[w.wid] = w.frame
             if !floating {
                 trees[display.id]?.insert(w.wid, splitting: focused, in: display.visible, gap: config.innerGap)
                 touched.insert(display.id)
@@ -203,6 +214,9 @@ final class WindowManager {
             trees[m.display]?.remove(wid)
             if zoomed[m.display] == wid { zoomed[m.display] = nil }
             lastFrames[wid] = nil
+            anims[wid] = nil
+            shown[wid] = nil
+            openedAt[wid] = nil
             touched.insert(m.display)
             if focused == wid { focused = nil }
             log("- window \(wid)")
@@ -230,21 +244,73 @@ final class WindowManager {
             }
             for (wid, rect) in frames {
                 lastFrames[wid] = rect
-                if let pid = windows[wid]?.pid { perApp[pid, default: []].append((wid, rect)) }
+                guard let pid = windows[wid]?.pid else { continue }
+                if anims[wid]?.to == rect { continue }   // already heading there
+                let from = shown[wid] ?? openedAt[wid]
+                if config.animate, config.animationDuration > 0, let from, from != rect {
+                    anims[wid] = Anim(from: from, to: rect, start: nowNS(), pid: pid)
+                } else {
+                    anims[wid] = nil
+                    shown[wid] = rect
+                    perApp[pid, default: []].append((wid, rect))
+                }
+                openedAt[wid] = nil
             }
         }
         for (pid, batch) in perApp {
             let name = workers[pid]?.name ?? "?"
-            workers[pid]?.apply(batch) { [weak self] ns in
+            workers[pid]?.submit(batch, final: true) { [weak self] ns, _ in
                 self?.log(String(format: "  applied %d frame(s) to %@ in %.1f ms", batch.count, name, Double(ns) / 1e6))
             }
         }
+        if !anims.isEmpty { startTicker() }
         for d in displays where which.contains(d.id) {
             if let z = zoomed[d.id], let m = windows[z] { workers[m.pid]?.raise(z) }
         }
     }
 
     private func layoutAll() { layout(Set(displays.map(\.id))) }
+
+    // MARK: Animation
+
+    private func startTicker() {
+        guard ticker == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))  // ~120 Hz
+        t.setEventHandler { [weak self] in self?.tick() }
+        ticker = t
+        t.resume()
+    }
+
+    private func tick() {
+        let now = nowNS()
+        let duration = config.animationDuration * 1e9
+        var moving: [pid_t: [(WindowID, Rect)]] = [:]
+        var landed: [pid_t: [(WindowID, Rect)]] = [:]
+        for (wid, a) in anims {
+            let progress = min(1, Double(now - a.start) / duration)
+            if progress >= 1 {
+                shown[wid] = a.to
+                landed[a.pid, default: []].append((wid, a.to))
+                anims[wid] = nil
+            } else {
+                let r = a.from.lerp(to: a.to, curve(progress)).rounded
+                shown[wid] = r
+                moving[a.pid, default: []].append((wid, r))
+            }
+        }
+        for (pid, batch) in moving { workers[pid]?.submit(batch, final: false) }
+        for (pid, batch) in landed {
+            let name = workers[pid]?.name ?? "?"
+            workers[pid]?.submit(batch, final: true) { [weak self] _, steps in
+                self?.log("  animated \(batch.count) window(s) of \(name): \(steps) frame(s) applied")
+            }
+        }
+        if anims.isEmpty {
+            ticker?.cancel()
+            ticker = nil
+        }
+    }
 
     // MARK: Displays
 
