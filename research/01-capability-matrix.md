@@ -137,3 +137,46 @@ Target: borderless+resizable helper window (rift ignores it), idle trivial app,
   **System default on macOS 27 ≈ 1.5 s** (not ~6 s as older sources say).
 - Caveat: an idle helper is a best case. Real apps (Electron, busy main threads)
   will be slower; still to measure on 2–3 real apps with rift stopped.
+
+## Real apps, rift stopped — measured 2026-12-01
+Probes: `probes/axbench.c` (100 iters, 1 s timeout), `probes/focusbench.swift`
+(15 round trips = 30 switches per method). Windows restored afterwards.
+
+### Frame writes
+| App | set_position med | set_size med | first contact |
+|---|---|---|---|
+| Finder (AppKit) | 118 µs | **15.8 ms** | 22 ms |
+| Brave (Chromium) | 270 µs | **14.8 ms** (one 528 ms) | 34 ms |
+| Battle.net (CEF) | 455 µs | **20.6 ms** | 42 ms |
+
+- **Resize ≈ 100× a move** on real apps (the set blocks while the app
+  re-lays-out). Moves are sub-millisecond. → Workspace switches, swaps between
+  equal-size tiles, and scrolling layouts should be position-only; batch
+  resizes across apps in parallel; never resize when the size is unchanged.
+- **Chromium apps silently drop a size set that follows another too closely**
+  (returned success, size unchanged — Brave/Battle.net ended 8 px narrower until
+  re-set with a 150 ms settle). → After a resize, confirm via `SLSGetWindowBounds`
+  and retry; don't trust the AX return code.
+- **Transient `_AXUIElementGetWindow` failures** (err -25201) hit every app for
+  ~1 min after the private-API focus runs, then cleared. → Treat id-lookup
+  failure as retryable, keep cached elements.
+
+### Focus (time from command until target is frontmost / topmost)
+| Method | call blocks | frontmost med (p95) | on top med (p95) |
+|---|---|---|---|
+| AX: AXMain + AXRaise + `activate()` (AeroSpace) | 7–12 ms | 21–28 ms (39–65) | 39–45 ms (66–72) |
+| rift: AXMain → SLPS make-key → AXRaise | 28 ms | 29 ms (71) | 54 ms (74) |
+| SLPS make-key alone | 17–18 ms | **19 ms (23–29)** | only 15/30 raised |
+| hybrid: SLPS make-key + AXRaise on bg queue | 17–18 ms | **19–20 ms (23–24)** | 35–51 ms (63–74) |
+
+- The **private make-key call gives the fastest and most consistent
+  frontmost/key** (~19 ms, tight tail) but doesn't reliably raise.
+- In a tiling layout windows don't overlap, so **raise is irrelevant for tiled
+  windows** — keyboard focus is what matters. → Tiled focus: SLPS make-key only,
+  issued off the input thread. Floating windows: add an async AXRaise.
+- ~19 ms looks like the floor (WindowServer/app activation), not our overhead.
+- rift's own sequence is the slowest measured: its AX calls run synchronously
+  around the private call.
+
+Note: an external 4K display was connected during the session; rift re-tiled
+across both displays on restart.

@@ -71,6 +71,23 @@ static void report(const char *name, uint64_t *s, int n, int errs) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 8 && !strcmp(argv[1], "set")) {
+        pid_t pid = atoi(argv[2]);
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        AXUIElementSetMessagingTimeout(app, 1.0);
+        AXUIElementRef w = find_window(app, (CGWindowID)strtoul(argv[3], NULL, 10));
+        if (!w) return 1;
+        CGPoint p = CGPointMake(atof(argv[4]), atof(argv[5]));
+        CGSize z = CGSizeMake(atof(argv[6]), atof(argv[7]));
+        for (int attempt = 1; attempt <= 5; attempt++) {
+            set_pos(w, p); set_size(w, z);
+            usleep(150000);
+            CGPoint gp; CGSize gs; get_pos(w, &gp); get_size(w, &gs);
+            printf("SET attempt=%d now=(%.0f,%.0f %.0fx%.0f)\n", attempt, gp.x, gp.y, gs.width, gs.height);
+            if (gp.x == p.x && gp.y == p.y && gs.width == z.width && gs.height == z.height) return 0;
+        }
+        return 1;
+    }
     if (argc >= 7 && !strcmp(argv[1], "hold")) {
         pid_t pid = atoi(argv[2]);
         AXUIElementRef app = AXUIElementCreateApplication(pid);
