@@ -215,3 +215,43 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(!d.resize(1, by: 100, axis: .vertical, in: screen))
     #expect(d.frames(in: screen)[1] == Rect(x: 0, y: 0, width: 500, height: 800))
 }
+
+@Test func workspaceActivateTracksPrevious() {
+    let ws = WorkspaceSet(count: 10)
+    #expect(ws.active == 0)
+    #expect(ws.activate(3) == 0)
+    #expect(ws.active == 3 && ws.previous == 0)
+    #expect(ws.activate(3) == nil)                       // already there, no back-and-forth
+    #expect(ws.activate(3, backAndForth: true) == 3)     // back-and-forth → previous
+    #expect(ws.active == 0 && ws.previous == 3)
+    #expect(ws.activate(42) == nil)
+}
+
+@Test func workspaceStepSkipsEmptyAndWraps() {
+    let ws = WorkspaceSet(count: 5)
+    ws.trees[0].insert(1, splitting: nil)
+    ws.trees[3].insert(2, splitting: nil)
+    #expect(ws.step(forward: true, skipEmpty: false, wrap: true) == 1)
+    #expect(ws.step(forward: true, skipEmpty: true, wrap: true) == 3)
+    #expect(ws.step(forward: false, skipEmpty: true, wrap: true) == 3)   // wraps backwards to 3
+    #expect(ws.step(forward: false, skipEmpty: false, wrap: false) == nil)
+    ws.activate(3)
+    #expect(ws.step(forward: true, skipEmpty: true, wrap: true) == 0)
+    #expect(ws.step(forward: true, skipEmpty: true, wrap: false) == nil)
+}
+
+@Test func workspaceMoveWindow() {
+    let ws = WorkspaceSet(count: 3)
+    ws.trees[0].insert(1, splitting: nil)
+    ws.trees[0].insert(2, splitting: 1)
+    ws.lastFocused[0] = 2
+    ws.move(2, to: 1)
+    #expect(ws.workspace(of: 2) == 1)
+    #expect(ws.trees[0].windowIDs == [1])
+    #expect(ws.lastFocused[0] == 1)                      // focus memory falls back
+    ws.move(2, to: 1)                                    // no-op
+    #expect(ws.trees[1].windowIDs == [2])
+    ws.remove(1)
+    #expect(ws.isEmpty(0))
+    #expect(Set(ws.allWindows) == [2])
+}

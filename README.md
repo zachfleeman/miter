@@ -35,6 +35,26 @@ and always land on the final frame).
     .build/debug/macwm ctl dump        # print the layout in the daemon's log
     .build/debug/macwm ctl quit
 
+## Workspaces
+Every display has its own workspaces (10 by default, Omarchy-style). Switching
+moves the incoming windows back into their tiles and parks the outgoing ones
+just off the bottom corner of the display — position changes only, no resizes,
+no animation (~20 ms for a whole workspace). macOS keeps a sliver of a parked
+window's title bar on screen (1 px for most apps, up to 40×32 px for strict
+AppKit apps). Quitting (including Ctrl-C and the emergency key) brings every
+parked window back on screen; a window found off-screen at startup is laid out
+again. When an app brings forward a window on a hidden workspace (Cmd+Tab, a
+notification), that workspace is shown.
+
+rift actions supported: `switch_to_workspace`, `move_window_to_workspace`
+(`follow` true/false), `next_workspace` / `prev_workspace` (`= true` skips empty
+ones), `switch_to_last_workspace`; settings `default_workspace_count`,
+`workspace_auto_back_and_forth`, `prevent_wrapping`.
+
+    macwm ctl workspace 3        # show workspace 3
+    macwm ctl move 2 nofollow    # send the focused window to workspace 2
+    macwm ctl nextws skip | prevws | lastws
+
 ## Not yet
-Workspaces, window grouping/stacks, monitor focus keys, borders, snapping back
-user-dragged windows, floating-window navigation.
+Window grouping/stacks, monitor focus keys, covering the parked-window sliver,
+borders, snapping back user-dragged windows, floating-window navigation.

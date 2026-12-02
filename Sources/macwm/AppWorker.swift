@@ -367,6 +367,29 @@ final class AppWorker {
         return children(menuEl).first { string($0, kAXTitleAttribute) == item }
     }
 
+    private var parkedFrom: [WindowID: Rect] = [:]   // queue-owned: floating windows' frames before parking
+
+    /// Park a floating window off-screen, remembering where it was.
+    func park(_ wid: WindowID, display: Rect, others: [Rect]) {
+        urgent { [self] in
+            guard let el = elements[wid], let f = frame(of: el) else { return }
+            if parkedFrom[wid] == nil { parkedFrom[wid] = f }
+            let r = WindowManager.parkRect(display: display, width: f.width, height: f.height, others: others)
+            setPosition(el, r)
+            lastApplied[wid] = nil
+        }
+    }
+
+    /// Put a parked floating window back where it was.
+    func unpark(_ wid: WindowID, done: (() -> Void)? = nil) {
+        urgent { [self] in
+            if let el = elements[wid], let f = parkedFrom.removeValue(forKey: wid) {
+                setPosition(el, f)
+            }
+            done?()
+        }
+    }
+
     /// Native macOS fullscreen (the window moves to its own Space).
     func toggleFullscreen(_ wid: WindowID) {
         urgent { [self] in

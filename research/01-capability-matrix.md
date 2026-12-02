@@ -286,3 +286,18 @@ created event; 10/10 rapid focus switches delivered immediately. The
 display-synced pacing change was also reverted (looked inconsistent by eye).
 The verify-and-retry now allows 4 px, so apps that snap to a cell grid
 (Ghostty) aren't fought.
+
+## Workspaces — parking and switch timing (2026-12-01)
+- How far off-screen AX can move a window: a borderless window goes anywhere;
+  titled windows are clamped so part of the title bar stays visible. My strict
+  AppKit test window kept 40 px × 32 px; **Ghostty accepted x = screen edge − 1
+  (a 1 px column) but y was clamped to keep 32 px**. rift parks at
+  `screen.max − 1` and covers the exposed strip with its own windows.
+- macwm parks at the display's bottom-right (or bottom-left if another display
+  is to the right), position-only.
+- Switch timing (2 Ghostty + 2 test windows, independent WindowServer watcher):
+  every window moves once; the whole workspace is in place **~20–23 ms** after
+  the command; hot path ~70–160 µs.
+- Verified: move with/without follow, next (skipping empty), last, app
+  activation of a hidden window switches workspace, empty workspace hands focus
+  to Finder, focus memory per workspace, quit restores parked windows.

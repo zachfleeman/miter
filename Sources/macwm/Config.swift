@@ -168,6 +168,9 @@ struct Config {
     var innerGap = 10.0
     var outerGap = 10.0
     var focusFollowsMouse = true
+    var workspaceCount = 10
+    var backAndForth = false      // switching to the showing workspace goes to the previous one
+    var wrapWorkspaces = true
     var animate = true
     var animationDuration = 0.303   // Omarchy: windows speed 3.03 (tenths of a second)
     var bindings: [KeyBinding] = []
@@ -198,6 +201,12 @@ struct Config {
             switch (section, key) {
             case ("settings", "focus_follows_mouse"):
                 c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
+            case ("virtual_workspaces", "default_workspace_count"):
+                c.workspaceCount = Int(value.number ?? 10)
+            case ("virtual_workspaces", "workspace_auto_back_and_forth"):
+                c.backAndForth = value.bool ?? c.backAndForth
+            case ("virtual_workspaces", "prevent_wrapping"):
+                c.wrapWorkspaces = !(value.bool ?? false)
             case ("settings", "animate"):
                 c.animate = value.bool ?? c.animate
             case ("settings", "animation_duration"):
@@ -252,6 +261,9 @@ struct Config {
             case "next_window": return .cycle(forward: true)
             case "prev_window": return .cycle(forward: false)
             case "reload_config": return .reload
+            case "next_workspace": return .stepWorkspace(forward: true, skipEmpty: false)
+            case "prev_workspace": return .stepWorkspace(forward: false, skipEmpty: false)
+            case "switch_to_last_workspace": return .lastWorkspace
             default: return nil
             }
         }
@@ -263,6 +275,16 @@ struct Config {
             return arg.table?["amount"]?.number.map { Command.resize(pixels: $0, axis: nil, window: nil) }
         case "resize_window_grow": return .resize(pixels: 50, axis: arg.string == "vertical" ? .vertical : .horizontal, window: nil)
         case "resize_window_shrink": return .resize(pixels: -50, axis: arg.string == "vertical" ? .vertical : .horizontal, window: nil)
+        case "switch_to_workspace":
+            return arg.number.map { .switchWorkspace(Int($0)) }
+        case "move_window_to_workspace":
+            if let n = arg.number { return .moveToWorkspace(Int(n), follow: true) }
+            guard let t = arg.table, let n = t["workspace"]?.number else { return nil }
+            return .moveToWorkspace(Int(n), follow: t["follow"]?.bool ?? true)
+        case "next_workspace":   // { next_workspace = true } skips empty workspaces
+            return .stepWorkspace(forward: true, skipEmpty: arg.bool ?? false)
+        case "prev_workspace":
+            return .stepWorkspace(forward: false, skipEmpty: arg.bool ?? false)
         case "new_window":
             // { new_window = "default_browser" } or
             // { new_window = { app = "com.mitchellh.ghostty", menu = "File", item = "New Window" } }
