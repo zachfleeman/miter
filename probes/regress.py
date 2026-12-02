@@ -137,13 +137,50 @@ def main():
                       and abs(frames()[b][0] - fa[0]) <= 4 and abs(frames()[b][1] - fa[1]) <= 4, 3)
     check("drag A onto B swaps them", bool(ok), f"A {frames()[a]} B {frames()[b]}")
 
-    # 5. Quit restores parked windows
+    # 5. Stacks (rift's toggle_stack / join_window / unjoin_windows)
+    def overlap(f, g):
+        w = min(f[0] + f[2], g[0] + g[2]) - max(f[0], g[0])
+        h = min(f[1] + f[3], g[1] + g[3]) - max(f[1], g[1])
+        return max(0, w) * max(0, h) / min(f[2] * f[3], g[2] * g[3])
+    tiled = lambda: [w for w in frames() if w in (a, b, c) or w in frames()]
+    def any_overlap():
+        fr = frames(); ws = [w for w in fr if not parked(fr[w])]
+        return max([overlap(fr[x], fr[y]) for i, x in enumerate(ws) for y in ws[i + 1:]] or [0])
+    time.sleep(0.6)
+    ctl("focus", a); time.sleep(0.3); ctl("stack")
+    stacked = wait(lambda: any_overlap() > 0.5, 2)
+    time.sleep(0.6)                       # let the layout animation finish
+    fr = frames()
+    mates = [w for w in fr if w != a and overlap(fr[a], fr[w]) > 0.5]
+    check("stack: the focused window and its neighbour cascade", bool(stacked and mates),
+          f"A {fr[a]}, stacked with {mates}")
+    if mates:
+        group = sorted([a] + mates, key=lambda w: (fr[w][0], fr[w][1]))
+        steps = [max(abs(fr[x][0] - fr[y][0]), abs(fr[x][1] - fr[y][1])) for x, y in zip(group, group[1:])]
+        check("stack: members offset by the stack offset (30 px)", all(28 <= d <= 32 for d in steps),
+              f"steps {steps}")
+    ctl("stack")
+    check("stack again: back to separate tiles", bool(wait(lambda: any_overlap() < 0.05, 2)))
+    time.sleep(0.4)
+    fr = frames(); fc, fb = fr[c], fr[b]
+    dxc, dyc = (fb[0] + fb[2] / 2) - (fc[0] + fc[2] / 2), (fb[1] + fb[3] / 2) - (fc[1] + fc[3] / 2)
+    direction = ("right" if dxc > 0 else "left") if abs(dxc) > abs(dyc) else ("down" if dyc > 0 else "up")
+    ctl("focus", c); time.sleep(0.3); ctl("join", direction)
+    ok = wait(lambda: overlap(frames()[c], frames()[b]) > 0.5, 2)
+    order = [int(l.split()[0]) for l in wm("list").splitlines()]
+    check(f"join {direction}: C stacks with B, in front", bool(ok) and order.index(c) < order.index(b),
+          f"C {frames()[c]} B {frames()[b]}")
+    ctl("unjoin")
+    check("unjoin: C back in its own tile", bool(wait(lambda: overlap(frames()[c], frames()[b]) < 0.05, 2)))
+    time.sleep(0.4)
+
+    # 6. Quit restores parked windows
     ctl("focus", a); time.sleep(0.3); ctl("move", 2, "nofollow")
     wait(lambda: parked(frames()[a]), 2)
     stop_daemon()
     check("quitting brings parked windows back on screen", not parked(frames()[a]), f"A at {frames()[a]}")
 
-    # 6. Restart: A goes back to workspace 2 (hidden), B and C stay on 1.
+    # 7. Restart: A goes back to workspace 2 (hidden), B and C stay on 1.
     start_daemon()
     wait(lambda: all(registered(w) for w in (a, b, c)), 5)
     ok = wait(lambda: parked(frames()[a]) and not parked(frames()[b]) and not parked(frames()[c]), 3)

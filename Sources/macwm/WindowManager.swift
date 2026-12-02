@@ -22,6 +22,10 @@ enum Command {
     case cycle(forward: Bool)
     case exec([String])
     case swallow                  // consume the key, do nothing
+    case focusDisplay(Direction)
+    case toggleStack
+    case join(Direction)
+    case unjoin
     case newWindow(app: String, menu: String, item: String)
     case retile
     case reload
@@ -49,6 +53,10 @@ enum Command {
             self = .focus(d)
         case "swap": guard let d = dir(1) else { return nil }; self = .swap(d)
         case "togglesplit": self = .toggleSplit
+        case "stack": self = .toggleStack
+        case "display": guard let d = dir(1) else { return nil }; self = .focusDisplay(d)
+        case "join": guard let d = dir(1) else { return nil }; self = .join(d)
+        case "unjoin": self = .unjoin
         case "float": self = .toggleFloat
         case "zoom": self = .zoom
         case "fullscreen": self = .fullscreen
@@ -347,7 +355,7 @@ final class WindowManager {
         var perApp: [pid_t: [(WindowID, Rect)]] = [:]
         for d in displays where which.contains(d.id) {
             guard let tree = trees[d.id] else { continue }
-            var frames = tree.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap)
+            var frames = tree.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap, stackOffset: config.stackOffset)
             if let z = zoomed[d.id], frames[z] != nil {
                 frames[z] = d.visible.inset(by: config.outerGap).rounded
             }
@@ -509,7 +517,7 @@ final class WindowManager {
            let r = lastFrames[z], contains(r, p) {
             hit = z
         } else {
-            hit = lastFrames.first { contains($0.value, p) }?.key
+            hit = frontFrames().first { contains($0.value, p) }?.key
         }
         guard let hit, hit != focused, let m = windows[hit], !m.floating else { return }
         if let r = mouseRejected, r.wid == hit, nowNS() - r.at < 150_000_000 { return }
@@ -749,6 +757,56 @@ final class WindowManager {
 
         case .swallow:
             return
+
+        case .focusDisplay(let dir):
+            // Untested: needs a second display.
+            guard let current = commandDisplay(), let from = displays.first(where: { $0.id == current }) else { break }
+            let others = displays.filter { d in
+                switch dir {
+                case .right: return d.frame.midX > from.frame.midX
+                case .left: return d.frame.midX < from.frame.midX
+                case .down: return d.frame.midY > from.frame.midY
+                case .up: return d.frame.midY < from.frame.midY
+                }
+            }
+            guard let target = others.min(by: { abs($0.frame.midX - from.frame.midX) + abs($0.frame.midY - from.frame.midY)
+                                              < abs($1.frame.midX - from.frame.midX) + abs($1.frame.midY - from.frame.midY) }),
+                  let set = spaces[target.id] else { what = "focus display \(dir): none"; break }
+            if let w = set.lastFocused[set.active].flatMap({ windows[$0]?.workspace == set.active ? $0 : nil })
+                ?? set.activeTree.windowIDs.first {
+                focus(w)
+                what = "focus display \(target.id) → \(w) \(name(w))"
+            } else {
+                // Nothing to focus there: move the pointer, so the next command acts on that display.
+                focused = nil
+                CGWarpMouseCursorPosition(CGPoint(x: target.visible.midX, y: target.visible.midY))
+                what = "focus display \(target.id) (empty)"
+            }
+
+        case .toggleStack:
+            guard let f = focused, let m = windows[f], !m.floating,
+                  let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display],
+                  tree.toggleStack(f, in: d.visible, gap: config.innerGap) else { what = "stack: nothing"; break }
+            layout([m.display])
+            focus(f)
+            what = tree.stack(of: f).map { "stacked \($0.count) windows" } ?? "unstacked"
+
+        case .join(let dir):
+            guard let f = focused, let m = windows[f], !m.floating, let target = neighbor(dir),
+                  let tm = windows[target], tm.display == m.display, !tm.floating,
+                  let d = displays.first(where: { $0.id == m.display }) else { what = "join: nothing"; break }
+            trees[m.display]?.join(f, into: target, in: d.visible, gap: config.innerGap)
+            layout([m.display])
+            focus(f)
+            what = "joined \(f) into \(target)'s stack"
+
+        case .unjoin:
+            guard let f = focused, let m = windows[f], let d = displays.first(where: { $0.id == m.display }),
+                  trees[m.display]?.stack(of: f) != nil else { what = "unjoin: not stacked"; break }
+            trees[m.display]?.unjoin(f, in: d.visible, gap: config.innerGap)
+            layout([m.display])
+            focus(f)
+            what = "unjoined \(f)"
 
         case .exec(let argv):
             let p = Process()
@@ -1013,7 +1071,7 @@ final class WindowManager {
             guard let d = displays.first(where: { $0.id == id }) else { continue }
             for i in 0..<set.count where i != set.active {
                 var perApp: [pid_t: [(WindowID, Rect)]] = [:]
-                for (wid, r) in set.trees[i].frames(in: d.visible, gap: config.innerGap, outer: config.outerGap) {
+                for (wid, r) in set.trees[i].frames(in: d.visible, gap: config.innerGap, outer: config.outerGap, stackOffset: config.stackOffset) {
                     if let pid = windows[wid]?.pid { perApp[pid, default: []].append((wid, r)) }
                 }
                 for (pid, batch) in perApp {
@@ -1058,17 +1116,32 @@ final class WindowManager {
     private func focus(_ target: WindowID, afterFrames: Bool = false) {
         focused = target
         if let m = windows[target] {
-            // Tiled windows don't overlap, so no raise unless one is zoomed.
-            workers[m.pid]?.focus(target, raise: m.floating || zoomed[m.display] != nil, afterFrames: afterFrames)
+            // Tiled windows don't overlap, so no raise unless zoomed or stacked.
+            let stacked = trees[m.display]?.stack(of: target) != nil
+            if stacked { trees[m.display]?.activate(target) }
+            workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil,
+                                  afterFrames: afterFrames)
         }
     }
 
     private func name(_ wid: WindowID) -> String { windows[wid].flatMap { workers[$0.pid]?.name } ?? "" }
 
     private func neighbor(_ dir: Direction) -> WindowID? {
-        guard let f = focused, lastFrames[f] != nil else { return lastFrames.keys.sorted().first }
+        let frames = frontFrames()
+        guard let f = focused, frames[f] != nil || lastFrames[f] != nil else { return frames.keys.sorted().first }
         // Frames are global coordinates, so navigation crosses displays.
-        return Navigation.neighbor(of: f, in: lastFrames, direction: dir)
+        var candidates = frames
+        candidates[f] = lastFrames[f]
+        // Stack members behind the focused one are the same tile: skip them.
+        for w in trees[windows[f]?.display ?? 0]?.stack(of: f) ?? [] where w != f { candidates[w] = nil }
+        return Navigation.neighbor(of: f, in: candidates, direction: dir)
+    }
+
+    /// Visible tiles: every stack counts as its front window only.
+    private func frontFrames() -> [WindowID: Rect] {
+        var behind = Set<WindowID>()
+        for d in displays { behind.formUnion(trees[d.id]?.stackedBehind ?? []) }
+        return lastFrames.filter { !behind.contains($0.key) }
     }
 
     private func dump() {
@@ -1128,7 +1201,7 @@ final class WindowManager {
         case kAXWindowCreatedNotification:
             if let bid = worker.bundleID, let slot = slots[bid]?.first,
                let d = displays.first(where: { $0.id == slot.display }),
-               let rect = trees[slot.display]?.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap)[slot.id] {
+               let rect = trees[slot.display]?.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap, stackOffset: config.stackOffset)[slot.id] {
                 // A window we asked for: drop it into its slot straight from
                 // the event, then register it with a normal (undebounced) rescan.
                 let t0 = nowNS()

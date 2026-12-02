@@ -171,6 +171,7 @@ struct Config {
     var workspaceCount = 10
     var backAndForth = false      // switching to the showing workspace goes to the previous one
     var wrapWorkspaces = true
+    var stackOffset = 30.0
     var animate = true
     var animationDuration = 0.303   // Omarchy: windows speed 3.03 (tenths of a second)
     var bindings: [KeyBinding] = []
@@ -207,6 +208,8 @@ struct Config {
                 c.backAndForth = value.bool ?? c.backAndForth
             case ("virtual_workspaces", "prevent_wrapping"):
                 c.wrapWorkspaces = !(value.bool ?? false)
+            case ("settings.layout.stack", "stack_offset"):
+                c.stackOffset = value.number ?? c.stackOffset
             case ("settings", "animate"):
                 c.animate = value.bool ?? c.animate
             case ("settings", "animation_duration"):
@@ -265,12 +268,16 @@ struct Config {
             case "prev_workspace": return .stepWorkspace(forward: false, skipEmpty: false)
             case "switch_to_last_workspace": return .lastWorkspace
             case "swallow": return .swallow
+            case "toggle_stack": return .toggleStack
+            case "unjoin_windows": return .unjoin
             default: return nil
             }
         }
         guard let t = value.table, t.count == 1, let (name, arg) = t.first else { return nil }
         switch name {
         case "move_focus": return direction(arg.string).map(Command.focus)
+        case "join_window": return direction(arg.string).map(Command.join)
+        case "focus_display": return direction(arg.string).map(Command.focusDisplay)
         case "move_node": return direction(arg.string).map(Command.swap)
         case "resize_window_by":
             return arg.table?["amount"]?.number.map { Command.resize(pixels: $0, axis: nil, window: nil) }

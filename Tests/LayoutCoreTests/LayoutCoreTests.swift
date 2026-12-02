@@ -239,3 +239,59 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(ws.isEmpty(0))
     #expect(Set(ws.allWindows) == [2])
 }
+
+// Stacks (rift's toggle_stack / join_window / unjoin_windows), 30 px offset.
+
+@Test func toggleStackCascadesTheParentSplit() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil, in: screen)
+    d.insert(2, splitting: 1, in: screen)
+    d.insert(3, splitting: 2, in: screen)      // 1 | [2 / 3]
+    #expect(d.toggleStack(3, in: screen))      // stacks 2 and 3 in the right half
+    #expect(d.stack(of: 3) == [2, 3])
+    let f = d.frames(in: screen)
+    // Right half is 500x800 (taller than wide) → cascade vertically.
+    #expect(f[2] == Rect(x: 500, y: 0, width: 500, height: 770))
+    #expect(f[3] == Rect(x: 500, y: 30, width: 500, height: 770))
+    #expect(f[1] == Rect(x: 0, y: 0, width: 500, height: 800))
+    #expect(d.stackedBehind == [2])            // 3 was focused, so it's in front
+}
+
+@Test func toggleStackTwiceUnstacks() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil, in: screen)
+    d.insert(2, splitting: 1, in: screen)
+    d.toggleStack(2, in: screen)
+    #expect(d.stack(of: 1) == [1, 2])
+    d.toggleStack(2, in: screen)
+    #expect(d.stack(of: 1) == nil)
+    let f = d.frames(in: screen)
+    #expect(f[1] == Rect(x: 0, y: 0, width: 500, height: 800))
+    #expect(f[2] == Rect(x: 500, y: 0, width: 500, height: 800))
+}
+
+@Test func joinAndUnjoin() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil, in: screen)
+    d.insert(2, splitting: 1, in: screen)
+    d.insert(3, splitting: 2, in: screen)      // 1 | [2 / 3]
+    d.join(1, into: 2, in: screen)              // 1 joins 2's tile
+    #expect(d.stack(of: 2) == [2, 1])
+    #expect(d.stackedBehind == [2])            // the joining window is in front
+    #expect(Set(d.windowIDs) == [1, 2, 3])
+    d.unjoin(1, in: screen)
+    #expect(d.stack(of: 2) == nil)
+    #expect(Set(d.windowIDs) == [1, 2, 3])
+}
+
+@Test func removingFromAStackCollapsesIt() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil, in: screen)
+    d.insert(2, splitting: 1, in: screen)
+    d.toggleStack(1, in: screen)
+    d.activate(2)
+    #expect(d.stackedBehind == [1])
+    d.remove(2)
+    #expect(d.stack(of: 1) == nil)
+    #expect(d.frames(in: screen)[1] == screen)
+}

@@ -5,6 +5,9 @@
 public final class Dwindle {
     indirect enum Node {
         case leaf(WindowID)
+        /// Several windows sharing one tile as a cascade (rift's stacks):
+        /// each is offset along `axis` so every member's edge stays visible.
+        case stack([WindowID], active: Int, axis: Orientation)
         case split(Orientation, ratio: Double, first: Node, second: Node)
     }
 
@@ -24,6 +27,7 @@ public final class Dwindle {
     private func collect(_ node: Node, into out: inout [WindowID]) {
         switch node {
         case .leaf(let w): out.append(w)
+        case .stack(let ws, _, _): out.append(contentsOf: ws)
         case .split(_, _, let a, let b):
             collect(a, into: &out); collect(b, into: &out)
         }
@@ -59,12 +63,11 @@ public final class Dwindle {
                         splitting focused: WindowID?, depth: Int,
                         forced: Orientation?) -> Node {
         switch node {
-        case .leaf(let w):
-            if focused == nil || focused == w {
+        case .leaf, .stack:
+            if focused == nil || node.holds(focused!) {
                 let orientation: Orientation = forced
                     ?? (depth.isMultiple(of: 2) ? .horizontal : .vertical)
-                return .split(orientation, ratio: 0.5,
-                              first: .leaf(w), second: .leaf(new))
+                return .split(orientation, ratio: 0.5, first: node, second: .leaf(new))
             }
             return node
         case .split(let o, let r, let a, let b):
@@ -86,6 +89,7 @@ public final class Dwindle {
     private func subtree(_ node: Node, contains w: WindowID) -> Bool {
         switch node {
         case .leaf(let x): return x == w
+        case .stack(let ws, _, _): return ws.contains(w)
         case .split(_, _, let a, let b):
             return subtree(a, contains: w) || subtree(b, contains: w)
         }
@@ -103,6 +107,11 @@ public final class Dwindle {
         switch node {
         case .leaf(let x):
             return x == w ? nil : node
+        case .stack(var ws, let active, let axis):
+            guard let i = ws.firstIndex(of: w) else { return node }
+            ws.remove(at: i)
+            if ws.count == 1 { return .leaf(ws[0]) }
+            return .stack(ws, active: min(active > i ? active - 1 : active, ws.count - 1), axis: axis)
         case .split(let o, let r, let a, let b):
             if let na = remove(w, from: a) {
                 if let nb = remove(w, from: b) {
@@ -133,8 +142,8 @@ public final class Dwindle {
     private func resize(_ w: WindowID, _ px: Double, _ axis: Orientation, _ node: Node,
                         _ area: Rect, _ gap: Double) -> (Node, Bool, Bool) {
         switch node {
-        case .leaf(let x):
-            return (node, x == w, false)
+        case .leaf, .stack:
+            return (node, node.holds(w), false)
         case .split(let o, let r, let a, let b):
             let (aRect, bRect) = childRects(o, r, area, gap)
             let (na, aHas, aDone) = resize(w, px, axis, a, aRect, gap)
@@ -161,6 +170,153 @@ public final class Dwindle {
         }
     }
 
+    // MARK: Stacks
+
+    /// The members of the stack holding `w`, or nil if `w` isn't stacked.
+    public func stack(of w: WindowID) -> [WindowID]? {
+        guard let root, case .stack(let ws, _, _)? = tile(holding: w, in: root) else { return nil }
+        return ws
+    }
+
+    /// Stacked windows that aren't the active (front) one of their stack.
+    public var stackedBehind: Set<WindowID> {
+        var out = Set<WindowID>()
+        func walk(_ n: Node) {
+            switch n {
+            case .leaf: break
+            case .stack(let ws, let active, _): for (i, w) in ws.enumerated() where i != active { out.insert(w) }
+            case .split(_, _, let a, let b): walk(a); walk(b)
+            }
+        }
+        if let root { walk(root) }
+        return out
+    }
+
+    /// Make `w` the front window of its stack (no-op if it isn't stacked).
+    public func activate(_ w: WindowID) {
+        guard let root else { return }
+        self.root = map(root) { node in
+            guard case .stack(let ws, _, let axis) = node, let i = ws.firstIndex(of: w) else { return node }
+            return .stack(ws, active: i, axis: axis)
+        }
+    }
+
+    /// rift's toggle_stack: if `w` is stacked, unstack its stack back into
+    /// tiles; otherwise stack every window under `w`'s parent split. The stack
+    /// cascades along the longer side of its tile.
+    @discardableResult
+    public func toggleStack(_ w: WindowID, in area: Rect, gap: Double = 0) -> Bool {
+        guard let root else { return false }
+        if let members = stack(of: w) {
+            self.root = map(root) { node in
+                guard case .stack(let ws, _, _) = node, ws == members else { return node }
+                return Dwindle.chain(ws)
+            }
+            return true
+        }
+        guard let parent = parentSplit(of: w, in: root) else { return false }
+        var ws: [WindowID] = []
+        collect(parent, into: &ws)
+        let tileRect = rects(in: area, gap: gap)[parentKey(parent)] ?? area
+        let axis: Orientation = tileRect.width > tileRect.height ? .horizontal : .vertical
+        let stacked = Node.stack(ws, active: ws.firstIndex(of: w) ?? 0, axis: axis)
+        self.root = replace(parent, with: stacked, in: root)
+        return true
+    }
+
+    /// rift's join_window: move `w` into `target`'s tile, as the front window
+    /// of its stack (creating the stack if needed).
+    public func join(_ w: WindowID, into target: WindowID, in area: Rect, gap: Double = 0) {
+        guard w != target, contains(w), contains(target), stack(of: target)?.contains(w) != true else { return }
+        let targetRect = frames(in: area, gap: gap)[target] ?? area
+        remove(w)
+        guard let root else { self.root = .leaf(w); return }
+        self.root = map(root) { node in
+            switch node {
+            case .leaf(let x) where x == target:
+                let axis: Orientation = targetRect.width > targetRect.height ? .horizontal : .vertical
+                return .stack([x, w], active: 1, axis: axis)
+            case .stack(var ws, _, let axis) where ws.contains(target):
+                ws.append(w)
+                return .stack(ws, active: ws.count - 1, axis: axis)
+            default:
+                return node
+            }
+        }
+    }
+
+    /// rift's unjoin_windows: take `w` out of its stack into its own tile
+    /// beside the stack.
+    public func unjoin(_ w: WindowID, in area: Rect, gap: Double = 0) {
+        guard let members = stack(of: w), members.count > 1 else { return }
+        let rest = members.filter { $0 != w }
+        let anchor = rest[0]
+        remove(w)
+        insert(w, splitting: anchor, in: area, gap: gap)
+    }
+
+    // MARK: Tree helpers
+
+    private func tile(holding w: WindowID, in node: Node) -> Node? {
+        switch node {
+        case .leaf, .stack: return node.holds(w) ? node : nil
+        case .split(_, _, let a, let b): return tile(holding: w, in: a) ?? tile(holding: w, in: b)
+        }
+    }
+
+    private func parentSplit(of w: WindowID, in node: Node) -> Node? {
+        guard case .split(_, _, let a, let b) = node else { return nil }
+        if a.isTile && a.holds(w) || b.isTile && b.holds(w) { return node }
+        return parentSplit(of: w, in: a) ?? parentSplit(of: w, in: b)
+    }
+
+    private func map(_ node: Node, _ f: (Node) -> Node) -> Node {
+        switch node {
+        case .leaf, .stack: return f(node)
+        case .split(let o, let r, let a, let b):
+            return f(.split(o, ratio: r, first: map(a, f), second: map(b, f)))
+        }
+    }
+
+    /// Replace the subtree whose windows are exactly `old`'s with `new`.
+    private func replace(_ old: Node, with new: Node, in node: Node) -> Node {
+        if parentKey(node) == parentKey(old) { return new }
+        guard case .split(let o, let r, let a, let b) = node else { return node }
+        return .split(o, ratio: r, first: replace(old, with: new, in: a), second: replace(old, with: new, in: b))
+    }
+
+    /// Identify a subtree by its windows (each window is in exactly one place).
+    private func parentKey(_ node: Node) -> [WindowID] {
+        var ws: [WindowID] = []
+        collect(node, into: &ws)
+        return ws
+    }
+
+    /// Rect of every subtree, keyed by its windows.
+    private func rects(in area: Rect, gap: Double) -> [[WindowID]: Rect] {
+        var out: [[WindowID]: Rect] = [:]
+        func walk(_ n: Node, _ r: Rect) {
+            out[parentKey(n)] = r
+            if case .split(let o, let ratio, let a, let b) = n {
+                let (ar, br) = childRects(o, ratio, r, gap)
+                walk(a, ar); walk(b, br)
+            }
+        }
+        if let root { walk(root, area.inset(by: gap)) }
+        return out
+    }
+
+    /// Windows laid out dwindle-style: w0 | (w1 / (w2 | …)).
+    private static func chain(_ ws: [WindowID]) -> Node {
+        guard ws.count > 1 else { return .leaf(ws[0]) }
+        func build(_ i: Int, _ depth: Int) -> Node {
+            if i == ws.count - 1 { return .leaf(ws[i]) }
+            return .split(depth.isMultiple(of: 2) ? .horizontal : .vertical, ratio: 0.5,
+                          first: .leaf(ws[i]), second: build(i + 1, depth + 1))
+        }
+        return build(0, 0)
+    }
+
     // MARK: Toggle split
 
     /// Flip the orientation of the split directly containing `w`
@@ -172,8 +328,9 @@ public final class Dwindle {
 
     private func toggle(_ w: WindowID, in node: Node) -> Node {
         guard case .split(let o, let r, let a, let b) = node else { return node }
-        if case .leaf(let x) = a, x == w { return .split(o == .horizontal ? .vertical : .horizontal, ratio: r, first: a, second: b) }
-        if case .leaf(let x) = b, x == w { return .split(o == .horizontal ? .vertical : .horizontal, ratio: r, first: a, second: b) }
+        if a.isTile && a.holds(w) || b.isTile && b.holds(w) {
+            return .split(o == .horizontal ? .vertical : .horizontal, ratio: r, first: a, second: b)
+        }
         return .split(o, ratio: r, first: toggle(w, in: a), second: toggle(w, in: b))
     }
 
@@ -192,6 +349,8 @@ public final class Dwindle {
             if w == x { return .leaf(y) }
             if w == y { return .leaf(x) }
             return node
+        case .stack(let ws, let active, let axis):
+            return .stack(ws.map { $0 == x ? y : $0 == y ? x : $0 }, active: active, axis: axis)
         case .split(let o, let r, let a, let b):
             return .split(o, ratio: r,
                           first: swap(x, y, in: a),
@@ -203,22 +362,47 @@ public final class Dwindle {
 
     /// Compute each window's frame within `area`: `gap` between tiles and
     /// `outer` (defaults to `gap`) around the edge.
-    public func frames(in area: Rect, gap: Double = 0, outer: Double? = nil) -> [WindowID: Rect] {
+    public func frames(in area: Rect, gap: Double = 0, outer: Double? = nil,
+                       stackOffset: Double = 30) -> [WindowID: Rect] {
         var out: [WindowID: Rect] = [:]
         guard let root else { return out }
-        frames(root, in: area.inset(by: outer ?? gap), gap: gap, into: &out)
+        frames(root, in: area.inset(by: outer ?? gap), gap: gap, offset: stackOffset, into: &out)
         return out
     }
 
-    private func frames(_ node: Node, in area: Rect, gap: Double,
+    private func frames(_ node: Node, in area: Rect, gap: Double, offset: Double,
                         into out: inout [WindowID: Rect]) {
         switch node {
         case .leaf(let w):
             out[w] = area.rounded
+        case .stack(let ws, _, let axis):
+            // rift's cascade: each window is shorter along `axis` by the total
+            // offset and shifted by its index, clamped to stay in the tile.
+            let horizontal = axis == .horizontal
+            let extent = horizontal ? area.width : area.height
+            let length = min(extent, max(100, extent - Double(ws.count - 1) * offset))
+            for (i, w) in ws.enumerated() {
+                let shift = min(Double(i) * offset, extent - length)
+                out[w] = (horizontal
+                    ? Rect(x: area.x + shift, y: area.y, width: length, height: area.height)
+                    : Rect(x: area.x, y: area.y + shift, width: area.width, height: length)).rounded
+            }
         case .split(let o, let r, let a, let b):
             let (aRect, bRect) = childRects(o, r, area, gap)
-            frames(a, in: aRect, gap: gap, into: &out)
-            frames(b, in: bRect, gap: gap, into: &out)
+            frames(a, in: aRect, gap: gap, offset: offset, into: &out)
+            frames(b, in: bRect, gap: gap, offset: offset, into: &out)
         }
     }
+}
+
+extension Dwindle.Node {
+    func holds(_ w: WindowID) -> Bool {
+        switch self {
+        case .leaf(let x): return x == w
+        case .stack(let ws, _, _): return ws.contains(w)
+        case .split: return false
+        }
+    }
+
+    var isTile: Bool { if case .split = self { return false } else { return true } }
 }

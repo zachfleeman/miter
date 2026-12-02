@@ -36,12 +36,12 @@ Actions: `move_focus`, `move_node`, `close_window`, `toggle_orientation`,
 `next_window` / `prev_window`, `resize_window_by` / `_grow` / `_shrink`,
 `switch_to_workspace`, `move_window_to_workspace` (`follow` true/false),
 `next_workspace` / `prev_workspace` (`= true` skips empty ones),
-`switch_to_last_workspace`, `new_window` (macwm: press File › New Window in an
-app, e.g. `{ new_window = "default_browser" }`), `exec`, `swallow`,
-`reload_config`.
+`switch_to_last_workspace`, `toggle_stack`, `join_window`, `unjoin_windows`,
+`focus_display`, `new_window` (macwm: press File › New Window in an app, e.g.
+`{ new_window = "default_browser" }`), `exec`, `swallow`, `reload_config`.
 
 Settings: `focus_follows_mouse`, `animate`, `animation_duration`, inner/outer
-gaps, floating `app_rules`, `default_workspace_count`,
+gaps, `stack_offset`, floating `app_rules`, `default_workspace_count`,
 `workspace_auto_back_and_forth`, `prevent_wrapping`.
 
 ## Behaviour
@@ -54,10 +54,14 @@ gaps, floating `app_rules`, `default_workspace_count`,
 - **Dragging:** drop a tiled window on another to swap them, on an empty
   display to move it there, anywhere else to snap back. Dragging an edge moves
   the divider.
+- **Stacks** (rift's): windows share a tile as a cascade, each offset by
+  `stack_offset` so every edge stays visible; the focused one is in front.
+  Navigation and focus-follows-mouse treat a stack as one tile.
 - **Focus follows mouse**, ignoring menus, popovers and notification overlays.
 
 ## Control from the shell
     macwm ctl focus left | swap right | togglesplit | float | close [<wid>]
+    macwm ctl stack | join left | unjoin | display right
     macwm ctl workspace 3 | move 2 [nofollow] | nextws [skip] | prevws | lastws
     macwm ctl newwindow <app> | retile | reload | dump | quit
 
@@ -66,5 +70,6 @@ gaps, floating `app_rules`, `default_workspace_count`,
     python3 probes/regress.py     # the running daemon, end to end (uses test windows)
 
 ## Not yet
-Window grouping/stacks, monitor focus keys, borders, scratchpad, floating-window
-navigation.
+Borders, scratchpad, master-stack layout, floating-window navigation.
+Untested until a second display is connected: `focus_display`, dragging to
+another display, parking on the bottom-left corner.
