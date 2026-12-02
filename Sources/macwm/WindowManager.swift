@@ -117,6 +117,7 @@ final class WindowManager {
     private var focused: WindowID?
     private var pendingRescan = Set<pid_t>()
     private var mouseRejected: (wid: WindowID, at: UInt64)?
+    static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
     private var lastBlocker = ""
     private var lastBlockerLogged: UInt64 = 0
 
@@ -517,6 +518,15 @@ final class WindowManager {
             // The software cursor is a WindowServer window that sits under the
             // pointer whenever macOS draws the cursor itself; it never takes clicks.
             if layer >= cursorLevel { continue }
+            // Notification Center (and Siri) put up a see-through, click-through
+            // window covering the whole display whenever a banner shows; the
+            // banner is drawn inside it. Treating it as covering would block
+            // focus-follows-mouse everywhere until the notification goes away.
+            if layer != 0, let owner = w[kCGWindowOwnerName as String] as? String,
+               WindowManager.screenWideOverlayOwners.contains(owner),
+               displays.contains(where: { rect.width >= $0.frame.width * 0.9 && rect.height >= $0.frame.height * 0.9 }) {
+                continue
+            }
             if layer == 0 { return (w[kCGWindowNumber as String] as? WindowID, nil) }
             let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
             let name = w[kCGWindowName as String] as? String ?? ""

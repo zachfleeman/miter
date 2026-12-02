@@ -301,3 +301,10 @@ The verify-and-retry now allows 4 px, so apps that snap to a cell grid
 - Verified: move with/without follow, next (skipping empty), last, app
   activation of a hidden window switches workspace, empty workspace hands focus
   to Finder, focus memory per workspace, quit restores parked windows.
+
+## Notifications vs focus-follows-mouse (2026-12-01)
+Recorded with an overlay watcher during real notifications: while a banner is
+showing, Notification Center owns a layer-23 window covering the **whole
+display** (3360×1890, alpha 1); the banner is drawn inside it and the rest is
+click-through. Siri does the same. The covered-window check now ignores
+screen-wide overlays from those two owners (and anything at the cursor level).
