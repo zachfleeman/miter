@@ -121,7 +121,7 @@ observer sees the result. macwm animation off; rift's config has
     a frame ~1 app frame after the AX call returns, and skips frames);
   - border replaying sent frames delayed by the app's measured latency:
     median 8–18 px off, worst 100–170 px (the skipped frames);
-  - border following the window's actual bounds (SLS read every 2 ms):
+  - border following the window's actual bounds (SLS read each 8 ms tick; ~0.5 ms a read while windows move, not the 12 µs measured idle):
     never ahead, one refresh **behind**, median ~10 px, worst ~100–200 px in
     the fastest first 50 ms. Moving our window via SLSMoveWindow instead of
     AppKit didn't change that. Kept this one.
