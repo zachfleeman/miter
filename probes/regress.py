@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Daemon regression checks, run against the live desktop.
+
+Restarts the daemon, adds test windows (two helper apps), checks behaviour
+through an independent observer (wmtool / the WindowServer / the apps
+themselves), closes every test window by id, and leaves the daemon running.
+
+    python3 probes/regress.py [path/to/macwm]
+"""
+import os, re, subprocess, sys, tempfile, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MACWM = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else f"{ROOT}/.build/debug/macwm"
+PROBES = f"{ROOT}/probes"
+TMP = tempfile.mkdtemp(prefix="macwm-regress-")
+LOG = f"{TMP}/macwm.log"
+results = []
+
+def run(*a, **kw): return subprocess.run(list(map(str, a)), capture_output=True, text=True, **kw).stdout
+def ctl(*a): run(MACWM, "ctl", *a)
+def wm(*a): return run(f"{PROBES}/wmtool", *a)
+def log(): return open(LOG).read() if os.path.exists(LOG) else ""
+
+def wait(pred, timeout=3.0, step=0.05):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = pred()
+        if v: return v
+        time.sleep(step)
+    return pred()
+
+def check(name, ok, detail=""):
+    results.append((name, ok))
+    print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
+
+def frames():
+    out = {}
+    for line in wm("list").splitlines():
+        wid, pid, owner, x, y, w, h = line.split()
+        out[int(wid)] = (int(x), int(y), int(w), int(h))
+    return out
+
+DISPLAYS = []
+def parked(f):
+    """Hidden = at most a sliver on every display."""
+    x, y, w, h = f
+    for dx, dy, dw, dh in DISPLAYS:
+        vw = min(x + w, dx + dw) - max(x, dx)
+        vh = min(y + h, dy + dh) - max(y, dy)
+        if vw > 45 and vh > 40: return False
+    return True
+
+def start_daemon():
+    subprocess.Popen(f"nohup '{MACWM}' > '{LOG}' 2>&1 &", shell=True)
+    return wait(lambda: "macwm running" in log(), 5)
+
+def stop_daemon():
+    ctl("quit")
+    wait(lambda: not run("pgrep", "-f", re.escape(MACWM) + "$").strip(), 4)
+
+def helper(count, cmdfile, logfile):
+    open(cmdfile, "w").close()
+    subprocess.Popen(f"nohup '{PROBES}/helper' {count} '{cmdfile}' > '{logfile}' 2>&1 &", shell=True)
+    wait(lambda: "READY" in open(logfile).read() if os.path.exists(logfile) else False, 5)
+    text = open(logfile).read()
+    pid = int(re.search(r"READY pid=(\d+)", text)[1])
+    return pid, [int(w) for w in re.findall(r"WIN idx=\d+ wid=(\d+)", text)]
+
+def registered(wid): return re.search(rf"\+ window {wid} ", log())
+
+def main():
+    subprocess.run(["make", "-s", "-C", PROBES, "helper", "wmtool"], check=True)
+    DISPLAYS.extend(tuple(map(int, l.split())) for l in wm("displays").splitlines())
+    stop_daemon()
+    assert start_daemon(), "daemon didn't start"
+    ctl("ffm", "off")
+    h1, (a, b) = helper(2, f"{TMP}/h1.cmd", f"{TMP}/h1.log")
+    h2, (c,) = helper(1, f"{TMP}/h2.cmd", f"{TMP}/h2.log")
+    assert wait(lambda: all(registered(w) for w in (a, b, c)), 5), "test windows not registered"
+    time.sleep(0.6)
+    print(f"test windows: A={a} B={b} (app {h1}), C={c} (app {h2})")
+
+    # 1. Focus
+    def focused(pid): return tuple(map(int, wm("focused", pid).split()))
+    ctl("focus", c); ok = wait(lambda: focused(h2)[0] == h2 and focused(h2)[1] == c, 2)
+    check("focus across apps (A's app → C)", bool(ok), f"front/focused/main = {focused(h2)}")
+    ctl("focus", a); ok = wait(lambda: focused(h1)[0] == h1 and focused(h1)[1] == a, 2)
+    check("focus across apps (C's app → A)", bool(ok), f"{focused(h1)}")
+    ctl("focus", b); ok = wait(lambda: focused(h1)[1] == b, 2)
+    check("focus within one app (A → B)", bool(ok), f"{focused(h1)}")
+    ctl("focus", a); ok = wait(lambda: focused(h1)[1] == a, 2)
+    check("focus within one app (B → A)", bool(ok), f"{focused(h1)}")
+
+    # 2. New-window placement (Ghostty: has File › New Window)
+    if "Ghostty.app/Contents/MacOS/ghostty" in run("ps", "-axo", "comm"):
+        times = []
+        for i in range(6):
+            mark = len(log())
+            watch = subprocess.Popen([f"{PROBES}/wmtool", "watchnew", "Ghostty", "1500"], stdout=subprocess.PIPE, text=True)
+            time.sleep(0.25)
+            ctl("newwindow", "com.mitchellh.ghostty")
+            out, _ = watch.communicate()
+            new = log()[mark:]
+            m = re.search(r"fast-placed window (\d+) in its slot: ([\d.]+) ms after the event", new)
+            took = re.search(r"window (\d+) took its reserved slot", new)
+            wid = int(m[1]) if m else (int(took[1]) if took else None)
+            if m: times.append(float(m[2]))
+            check(f"new window {i + 1}: placed in its reserved slot", bool(m and took), m[0] if m else new.strip()[-160:])
+            if wid:
+                wait(lambda: registered(wid), 2)
+                ctl("close", wid)
+                wait(lambda: re.search(rf"- window {wid}\b", log()), 2)
+            time.sleep(0.6)
+        if times:
+            check("new windows placed promptly (all < 60 ms after the app's event)", max(times) < 60, f"{min(times):.1f}–{max(times):.1f} ms")
+    else:
+        print("  SKIP  new-window placement (Ghostty isn't running)")
+
+    # 3. Workspaces
+    ctl("focus", a); time.sleep(0.3)
+    ctl("move", 2, "nofollow")
+    check("move A to workspace 2 (no follow) parks it", bool(wait(lambda: parked(frames()[a]), 2)), f"A at {frames().get(a)}")
+    ctl("workspace", 2)
+    ok = wait(lambda: not parked(frames()[a]) and parked(frames()[b]) and parked(frames()[c]), 2)
+    check("switch to workspace 2: A shown, B and C parked", bool(ok), f"A {frames()[a]}, B {frames()[b]}")
+    ctl("workspace", 1)
+    ok = wait(lambda: parked(frames()[a]) and not parked(frames()[b]) and not parked(frames()[c]), 2)
+    check("back to workspace 1: B and C shown, A parked", bool(ok))
+    ctl("workspace", 2); time.sleep(0.4); ctl("focus", a); time.sleep(0.3); ctl("move", 1)
+    check("move A back to workspace 1 (follow)", bool(wait(lambda: not parked(frames()[a]) and not parked(frames()[b]), 2)))
+
+    # 4. Drag swap
+    time.sleep(0.6)
+    fa, fb = frames()[a], frames()[b]
+    wm("drag", fa[0] + fa[2] // 2, fa[1] + 14, fb[0] + fb[2] // 2, fb[1] + fb[3] // 2)
+    ok = wait(lambda: abs(frames()[a][0] - fb[0]) <= 4 and abs(frames()[a][1] - fb[1]) <= 4
+                      and abs(frames()[b][0] - fa[0]) <= 4 and abs(frames()[b][1] - fa[1]) <= 4, 3)
+    check("drag A onto B swaps them", bool(ok), f"A {frames()[a]} B {frames()[b]}")
+
+    # 5. Quit restores parked windows
+    ctl("focus", a); time.sleep(0.3); ctl("move", 2, "nofollow")
+    wait(lambda: parked(frames()[a]), 2)
+    stop_daemon()
+    check("quitting brings parked windows back on screen", not parked(frames()[a]), f"A at {frames()[a]}")
+
+    # Clean up: restart, close test windows by id, stop the helpers.
+    start_daemon()
+    wait(lambda: all(registered(w) for w in (a, b, c)), 5)
+    for w in (a, b, c): ctl("close", w)
+    time.sleep(0.6)
+    for f in ("h1.cmd", "h2.cmd"): open(f"{TMP}/{f}", "a").write("stop\n")
+    time.sleep(1)
+    ctl("ffm", "on")
+    left = [w for w in (a, b, c) if w in frames()]
+    check("test windows cleaned up", not left, f"left: {left}" if left else "")
+
+    failed = [n for n, ok in results if not ok]
+    print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))
+    print(f"daemon log: {LOG}")
+    sys.exit(1 if failed else 0)
+
+if __name__ == "__main__":
+    main()

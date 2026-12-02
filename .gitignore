@@ -7,3 +7,4 @@ probes/*.o
 *.swiftmodule
 axbench
 probes/snapdemo
+probes/wmtool
