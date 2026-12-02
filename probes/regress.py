@@ -57,7 +57,7 @@ def start_daemon():
 
 def stop_daemon():
     ctl("quit")
-    wait(lambda: not run("pgrep", "-f", re.escape(MACWM) + "$").strip(), 4)
+    wait(lambda: not run("pgrep", "-f", re.escape(MACWM) + "( |$)").strip(), 4)   # with or without flags
 
 def helper(count, cmdfile, logfile, extra=()):
     open(cmdfile, "w").close()
@@ -204,7 +204,9 @@ def main():
         dx, dy, dw, dh = map(int, wm("displays").split()[:4])
         fr = frames(); ws = [w for w in fr if not parked(fr[w])]
         full = [w for w in ws if fr[w][3] > 0.85 * dh and fr[w][0] < dx + 20]
-        return len(full) == 1 and 0.50 < fr[full[0]][2] / dw < 0.60
+        # A learned minimum in the stack column (e.g. Music open) narrows the master.
+        lo = 0.30 if "won't go below" in log() else 0.50
+        return len(full) == 1 and lo < fr[full[0]][2] / dw < 0.60
     time.sleep(0.6)
     check("master-stack: one master on the left, ~55% wide", bool(wait(master_ok, 2)),
           f"{ {w: frames()[w] for w in frames()} }")
@@ -231,8 +233,10 @@ def main():
 
     # 9. Minimum size: a window that won't shrink below 900 px wide gets at
     # least that, and no tile overlaps another or leaves the screen.
-    h3, (m,) = helper(1, f"{TMP}/h3.cmd", f"{TMP}/h3.log", extra=["--min", "900x400"])
-    wait(lambda: registered(m), 5)
+    # On an empty workspace, so the user's own windows (and their minimums) don't count.
+    ctl("workspace", 9); time.sleep(0.5)
+    h3, (m, m2, m3) = helper(3, f"{TMP}/h3.cmd", f"{TMP}/h3.log", extra=["--min", "900x400"])
+    wait(lambda: all(registered(w) for w in (m, m2, m3)), 5)
     def min_ok():
         fr = frames(); dx, dy, dw, dh = map(int, wm("displays").split()[:4])
         vis = {w: r for w, r in fr.items() if not parked(r)}
@@ -243,8 +247,10 @@ def main():
         return not overl and not off
     check("min size: 900 px window keeps 900 px, no overlap or overflow", bool(wait(min_ok, 4)),
           f"{ {w: r for w, r in frames().items() if not parked(r)} }")
-    ctl("close", m); time.sleep(0.4)
+    for w in (m, m2, m3): ctl("close", w)
+    time.sleep(0.6)
     open(f"{TMP}/h3.cmd", "a").write("stop\n")
+    ctl("workspace", 1); time.sleep(0.5)
 
     # Clean up: close test windows by id, stop the helpers.
     for w in (a, b, c): ctl("close", w)
@@ -254,6 +260,11 @@ def main():
     ctl("ffm", "on")
     left = [w for w in (a, b, c) if w in frames()]
     check("test windows cleaned up", not left, f"left: {left}" if left else "")
+
+    # Hand back to one quiet daemon (never leave the --verbose test daemon running).
+    stop_daemon()
+    subprocess.Popen(f"nohup '{MACWM}' >> ~/Library/Logs/macwm.log 2>&1 &", shell=True)
+    time.sleep(1.5)
 
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))
