@@ -312,6 +312,12 @@ final class AppWorker {
     func focus(_ wid: WindowID, raise: Bool, delivered: (() -> Void)? = nil) {
         urgent { [self] in
             if let delivered { DispatchQueue.main.async(execute: delivered) }
+            // Mark it the app's main window first: the private make-key call
+            // brings the app forward but doesn't switch between two windows of
+            // the same app on its own (verified with two Ghostty windows).
+            if let el = elements[wid] {
+                AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue)
+            }
             SkyLight.makeKeyWindow(pid: pid, wid: wid)
             if raise, let el = elements[wid] {
                 AXUIElementPerformAction(el, kAXRaiseAction as CFString)
