@@ -30,7 +30,6 @@ final class StatusBar: NSObject {
             title.append(NSAttributedString(string: "\(i + 1)", attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: isActive ? .bold : .regular),
                 .foregroundColor: isActive ? NSColor.labelColor : NSColor.secondaryLabelColor,
-                .underlineStyle: isActive ? NSUnderlineStyle.single.rawValue : 0,
             ]))
         }
         item.button?.attributedTitle = title
