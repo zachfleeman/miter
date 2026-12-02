@@ -55,6 +55,14 @@ ones), `switch_to_last_workspace`; settings `default_workspace_count`,
     macwm ctl move 2 nofollow    # send the focused window to workspace 2
     macwm ctl nextws skip | prevws | lastws
 
+## Dragging windows
+Drag a tiled window by its title bar and drop it on another tiled window to
+swap them (works across displays); drop it on a display with no tiled windows
+to move it there; drop it anywhere else and it snaps back. Drag a tiled
+window's edge to resize: the divider moves and the neighbours follow. The
+daemon never writes to a window while you're dragging it; floating windows are
+left alone.
+
 ## Not yet
 Window grouping/stacks, monitor focus keys, covering the parked-window sliver,
-borders, snapping back user-dragged windows, floating-window navigation.
+borders, floating-window navigation.

@@ -118,6 +118,7 @@ final class WindowManager {
     private var pendingRescan = Set<pid_t>()
     private var mouseRejected: (wid: WindowID, at: UInt64)?
     static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
+    private var dragging = Set<WindowID>()   // tiled windows the user is dragging (button down)
     private var lastBlocker = ""
     private var lastBlockerLogged: UInt64 = 0
 
@@ -325,6 +326,7 @@ final class WindowManager {
             }
             for (wid, rect) in frames {
                 guard let pid = windows[wid]?.pid else { continue }   // placeholder slot
+                if dragging.contains(wid) { lastFrames[wid] = rect; continue }   // don't fight the user
                 lastFrames[wid] = rect
                 if anims[wid]?.to == rect { continue }   // already heading there
                 // New windows go straight into their tile (Omarchy pops them in
@@ -498,6 +500,56 @@ final class WindowManager {
         focused = hit
         workers[m.pid]?.focus(hit, raise: zoomed[m.display] != nil)
         log("mouse → focus \(hit) \(workers[m.pid]?.name ?? "")")
+    }
+
+    /// Left button released: settle any drag. Size changed → move that
+    /// window's dividers by the difference. Only moved → swap with the tile
+    /// under the pointer, or move to a display with no tiles, else snap back.
+    func mouseUp(at p: CGPoint) {
+        guard !dragging.isEmpty else { return }
+        let dragged = dragging
+        dragging.removeAll()
+        for wid in dragged {
+            guard let m = windows[wid], !m.floating, let tile = lastFrames[wid],
+                  let b = SkyLight.bounds(wid) else { continue }
+            let t0 = nowNS()
+            var touched: Set<CGDirectDisplayID> = [m.display]
+            var what: String
+            let dw = b.width - tile.width, dh = b.height - tile.height
+            if abs(dw) > 4 || abs(dh) > 4 {
+                // Resized by an edge: shift the nearest divider on each axis.
+                if let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] {
+                    if abs(dw) > 4 { tree.resize(wid, by: dw, axis: .horizontal, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
+                    if abs(dh) > 4 { tree.resize(wid, by: dh, axis: .vertical, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
+                }
+                what = "resized \(wid) \(name(wid)) by \(Int(dw))×\(Int(dh)) px → split adjusted"
+            } else if let target = lastFrames.first(where: { $0.key != wid && contains($0.value, p) })?.key,
+                      let tm = windows[target], !tm.floating {
+                trees[m.display]?.swap(wid, target)
+                if tm.display != m.display { trees[tm.display]?.swap(wid, target) }
+                windows[wid]?.display = tm.display
+                windows[target]?.display = m.display
+                touched.insert(tm.display)
+                what = "dropped \(wid) \(name(wid)) on \(target) \(name(target)) → swapped"
+            } else if let d = displays.first(where: { contains($0.frame, p) }), d.id != m.display,
+                      trees[d.id]?.isEmpty == true, let set = spaces[d.id] {
+                spaces[m.display]?.remove(wid)
+                set.activeTree.insert(wid, splitting: nil, in: d.visible, gap: config.innerGap)
+                windows[wid]?.display = d.id
+                windows[wid]?.workspace = set.active
+                lastFrames[wid] = nil
+                touched.insert(d.id)
+                what = "dropped \(wid) \(name(wid)) on display \(d.id) → moved there"
+            } else {
+                what = "dropped \(wid) \(name(wid)) → back to its tile"
+            }
+            // The window is wherever the user left it now; forget what we last
+            // wrote so the layout pass really moves it.
+            shown[wid] = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
+            workers[m.pid]?.invalidate(wid)
+            layout(touched)
+            log(String(format: "%@  [%.0f µs]", what, Double(nowNS() - t0) / 1e3))
+        }
     }
 
     private func contains(_ r: Rect, _ p: CGPoint) -> Bool {
@@ -950,7 +1002,8 @@ final class WindowManager {
         let ref = Unmanaged.passUnretained(worker).toOpaque()
         for n in [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification,
                   kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification,
-                  kAXWindowDeminiaturizedNotification] {
+                  kAXWindowDeminiaturizedNotification,
+                  kAXWindowMovedNotification, kAXWindowResizedNotification] {
             AXObserverAddNotification(obs, worker.appElement, n as CFString, ref)
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
@@ -959,6 +1012,17 @@ final class WindowManager {
 
     fileprivate func handle(_ notification: String, element: AXUIElement, worker: AppWorker) {
         switch notification {
+        case kAXWindowMovedNotification, kAXWindowResizedNotification:
+            // Our own writes fire these too; only a held left button means the
+            // user is dragging. Act on mouse-up (see mouseUp).
+            guard NSEvent.pressedMouseButtons & 1 != 0 else { return }
+            var wid: CGWindowID = 0
+            guard _AXUIElementGetWindow(element, &wid) == .success, let m = windows[wid], !m.floating,
+                  lastFrames[wid] != nil else { return }
+            if dragging.insert(wid).inserted {
+                anims[wid] = nil
+                log("drag started: \(wid) \(name(wid))")
+            }
         case kAXFocusedWindowChangedNotification:
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == worker.pid {
                 refreshFocus(pid: worker.pid)
