@@ -96,6 +96,8 @@ final class WindowManager {
     private var focused: WindowID?
     private var pendingRescan = Set<pid_t>()
     private var mouseRejected: (wid: WindowID, at: UInt64)?
+    private var lastBlocker = ""
+    private var lastBlockerLogged: UInt64 = 0
 
     // Animation (main thread). `shown` is the frame each window was last sent
     // — a target or an in-between frame — so a new animation starts from
@@ -438,8 +440,14 @@ final class WindowManager {
         if let r = mouseRejected, r.wid == hit, nowNS() - r.at < 150_000_000 { return }
         // Something else under the pointer (menu, popover, Dock, floating
         // window)? Then leave focus alone.
-        guard topWindow(at: p) == hit else {
+        let top = topWindow(at: p)
+        guard top.wid == hit else {
             mouseRejected = (hit, nowNS())
+            if let blocker = top.blocker, blocker != lastBlocker || nowNS() - lastBlockerLogged > 2_000_000_000 {
+                log("mouse focus blocked by \(blocker)")
+                lastBlocker = blocker
+                lastBlockerLogged = nowNS()
+            }
             return
         }
         focused = hit
@@ -451,17 +459,26 @@ final class WindowManager {
         p.x >= r.x && p.x < r.maxX && p.y >= r.y && p.y < r.maxY
     }
 
-    private func topWindow(at p: CGPoint) -> WindowID? {
+    /// The topmost window under `p` that could take the click: a normal-layer
+    /// window id, or nil plus a description of whatever overlay covers it.
+    private func topWindow(at p: CGPoint) -> (wid: WindowID?, blocker: String?) {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                    kCGNullWindowID) as? [[String: Any]] else { return nil }
+                                                    kCGNullWindowID) as? [[String: Any]] else { return (nil, "no window list") }
+        let cursorLevel = Int(CGWindowLevelForKey(.cursorWindow))
         for w in list {
             guard let b = w[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: b as CFDictionary), rect.contains(p) else { continue }
             if (w[kCGWindowAlpha as String] as? Double ?? 1) < 0.01 { continue }
-            guard (w[kCGWindowLayer as String] as? Int) == 0 else { return nil }
-            return w[kCGWindowNumber as String] as? WindowID
+            let layer = w[kCGWindowLayer as String] as? Int ?? 0
+            // The software cursor is a WindowServer window that sits under the
+            // pointer whenever macOS draws the cursor itself; it never takes clicks.
+            if layer >= cursorLevel { continue }
+            if layer == 0 { return (w[kCGWindowNumber as String] as? WindowID, nil) }
+            let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
+            let name = w[kCGWindowName as String] as? String ?? ""
+            return (nil, "\(owner) “\(name)” layer \(layer) at \(Int(rect.minX)),\(Int(rect.minY)) \(Int(rect.width))x\(Int(rect.height))")
         }
-        return nil
+        return (nil, "nothing under the pointer")
     }
 
     // MARK: Commands
