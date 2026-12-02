@@ -9,11 +9,17 @@ public final class WorkspaceSet {
     public private(set) var previous: Int?
     /// Window to focus when coming back to each workspace.
     public var lastFocused: [WindowID?]
+    /// Layout of each workspace (Omarchy cycles these per workspace).
+    public var modes: [LayoutMode]
+    /// Master width in master-stack mode, per workspace.
+    public var masterRatio: [Double]
 
     public init(count: Int = 10) {
         self.count = max(1, count)
         trees = (0..<self.count).map { _ in Dwindle() }
         lastFocused = Array(repeating: nil, count: self.count)
+        modes = Array(repeating: .dwindle, count: self.count)
+        masterRatio = Array(repeating: 0.55, count: self.count)
     }
 
     public var activeTree: Dwindle { trees[active] }

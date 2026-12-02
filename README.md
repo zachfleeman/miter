@@ -37,11 +37,13 @@ Actions: `move_focus`, `move_node`, `close_window`, `toggle_orientation`,
 `switch_to_workspace`, `move_window_to_workspace` (`follow` true/false),
 `next_workspace` / `prev_workspace` (`= true` skips empty ones),
 `switch_to_last_workspace`, `toggle_stack`, `join_window`, `unjoin_windows`,
-`focus_display`, `new_window` (macwm: press File › New Window in an app, e.g.
+`focus_display`, `cycle_layout`, `toggle_scratchpad`, `move_to_scratchpad`,
+`new_window` (macwm: press File › New Window in an app, e.g.
 `{ new_window = "default_browser" }`), `exec`, `swallow`, `reload_config`.
 
 Settings: `focus_follows_mouse`, `animate`, `animation_duration`, inner/outer
-gaps, `stack_offset`, floating `app_rules`, `default_workspace_count`,
+gaps, `stack_offset`, `[settings.border]` (`enabled`, `width`, `radius`),
+floating `app_rules`, `default_workspace_count`,
 `workspace_auto_back_and_forth`, `prevent_wrapping`.
 
 ## Behaviour
@@ -57,11 +59,16 @@ gaps, `stack_offset`, floating `app_rules`, `default_workspace_count`,
 - **Stacks** (rift's): windows share a tile as a cascade, each offset by
   `stack_offset` so every edge stays visible; the focused one is in front.
   Navigation and focus-follows-mouse treat a stack as one tile.
+- **Border:** Omarchy's cyan → green outline around the focused window.
+- **Master-stack layout** per workspace (`cycle_layout`): one master on the
+  left, the rest stacked on the right; resize changes the master width.
+- **Scratchpad:** `move_to_scratchpad` hides a window there; `toggle_scratchpad`
+  shows it centred over the current workspace and hides it again.
 - **Focus follows mouse**, ignoring menus, popovers and notification overlays.
 
 ## Control from the shell
     macwm ctl focus left | swap right | togglesplit | float | close [<wid>]
-    macwm ctl stack | join left | unjoin | display right
+    macwm ctl stack | join left | unjoin | display right | layout | scratchpad | toscratch
     macwm ctl workspace 3 | move 2 [nofollow] | nextws [skip] | prevws | lastws
     macwm ctl newwindow <app> | retile | reload | dump | quit
 
@@ -70,6 +77,6 @@ gaps, `stack_offset`, floating `app_rules`, `default_workspace_count`,
     python3 probes/regress.py     # the running daemon, end to end (uses test windows)
 
 ## Not yet
-Borders, scratchpad, master-stack layout, floating-window navigation.
+Floating-window navigation.
 Untested until a second display is connected: `focus_display`, dragging to
 another display, parking on the bottom-left corner.

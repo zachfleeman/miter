@@ -172,6 +172,9 @@ struct Config {
     var backAndForth = false      // switching to the showing workspace goes to the previous one
     var wrapWorkspaces = true
     var stackOffset = 30.0
+    var border = false              // Omarchy's active-window border
+    var borderWidth = 2.0
+    var borderRadius = 12.0
     var animate = true
     var animationDuration = 0.303   // Omarchy: windows speed 3.03 (tenths of a second)
     var bindings: [KeyBinding] = []
@@ -208,6 +211,12 @@ struct Config {
                 c.backAndForth = value.bool ?? c.backAndForth
             case ("virtual_workspaces", "prevent_wrapping"):
                 c.wrapWorkspaces = !(value.bool ?? false)
+            case ("settings.border", "enabled"):
+                c.border = value.bool ?? c.border
+            case ("settings.border", "width"):
+                c.borderWidth = value.number ?? c.borderWidth
+            case ("settings.border", "radius"):
+                c.borderRadius = value.number ?? c.borderRadius
             case ("settings.layout.stack", "stack_offset"):
                 c.stackOffset = value.number ?? c.stackOffset
             case ("settings", "animate"):
@@ -269,6 +278,9 @@ struct Config {
             case "switch_to_last_workspace": return .lastWorkspace
             case "swallow": return .swallow
             case "toggle_stack": return .toggleStack
+            case "cycle_layout": return .cycleLayout
+            case "toggle_scratchpad": return .toggleScratchpad
+            case "move_to_scratchpad": return .moveToScratchpad
             case "unjoin_windows": return .unjoin
             default: return nil
             }

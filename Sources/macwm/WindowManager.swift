@@ -23,6 +23,9 @@ enum Command {
     case exec([String])
     case swallow                  // consume the key, do nothing
     case focusDisplay(Direction)
+    case cycleLayout
+    case toggleScratchpad
+    case moveToScratchpad
     case toggleStack
     case join(Direction)
     case unjoin
@@ -55,6 +58,9 @@ enum Command {
         case "togglesplit": self = .toggleSplit
         case "stack": self = .toggleStack
         case "display": guard let d = dir(1) else { return nil }; self = .focusDisplay(d)
+        case "layout": self = .cycleLayout
+        case "scratchpad": self = .toggleScratchpad
+        case "toscratch": self = .moveToScratchpad
         case "join": guard let d = dir(1) else { return nil }; self = .join(d)
         case "unjoin": self = .unjoin
         case "float": self = .toggleFloat
@@ -128,7 +134,10 @@ final class WindowManager {
     private var mouseRejected: (wid: WindowID, at: UInt64)?
     static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
     private let covers = ParkingCovers()
-    private var dragging = Set<WindowID>()   // tiled windows the user is dragging (button down)
+    private var dragging = Set<WindowID>()
+    private lazy var border: Border? = config.border ? Border(width: config.borderWidth, radius: config.borderRadius) : nil
+    static let scratchpad = -1              // Managed.workspace of scratchpad windows
+    private var scratchVisible = false   // tiled windows the user is dragging (button down)
     private var lastBlocker = ""
     private var lastBlockerLogged: UInt64 = 0
 
@@ -334,6 +343,7 @@ final class WindowManager {
         workers[pid]?.readFocused { [weak self] wid in
             guard let self, let wid, let m = self.windows[wid] else { return }
             self.focused = wid
+            self.updateBorder()
             // An app brought forward a window that lives on a hidden workspace
             // (Cmd+Tab, a notification, a Dock click): show that workspace, like
             // Omarchy. Ignored briefly after our own switches, whose parking
@@ -354,8 +364,8 @@ final class WindowManager {
         guard !which.isEmpty else { return }
         var perApp: [pid_t: [(WindowID, Rect)]] = [:]
         for d in displays where which.contains(d.id) {
-            guard let tree = trees[d.id] else { continue }
-            var frames = tree.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap, stackOffset: config.stackOffset)
+            guard trees[d.id] != nil else { continue }
+            var frames = tileFrames(d)
             if let z = zoomed[d.id], frames[z] != nil {
                 frames[z] = d.visible.inset(by: config.outerGap).rounded
             }
@@ -405,6 +415,7 @@ final class WindowManager {
                 self?.log(String(format: "  applied %d frame(s) to %@ in %.1f ms", batch.count, name, Double(ns) / 1e6))
             }
         }
+        updateBorder()
         if !anims.isEmpty {
             tick()            // first frame goes out with the key press
             if !anims.isEmpty { startTicker() }
@@ -415,6 +426,18 @@ final class WindowManager {
     }
 
     private func layoutAll() { layout(Set(displays.map(\.id))) }
+
+    /// Tile frames for workspace `ws` (default: the showing one) of display `d`.
+    private func tileFrames(_ d: Display, workspace ws: Int? = nil) -> [WindowID: Rect] {
+        guard let set = spaces[d.id] else { return [:] }
+        let i = ws ?? set.active
+        let tree = set.trees[i]
+        if set.modes[i] == .master {
+            return MasterStack.frames(tree.windowIDs, in: d.visible, gap: config.innerGap,
+                                      outer: config.outerGap, ratio: set.masterRatio[i])
+        }
+        return tree.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap, stackOffset: config.stackOffset)
+    }
 
     // MARK: Animation
 
@@ -445,6 +468,7 @@ final class WindowManager {
             }
         }
         for (pid, batch) in moving { workers[pid]?.submit(batch, final: false) }
+        if let f = focused, landed.values.contains(where: { $0.contains { $0.0 == f } }) { updateBorder() }
         for (pid, batch) in landed {
             let name = workers[pid]?.name ?? "?"
             workers[pid]?.submit(batch, final: true) { [weak self] _, steps in
@@ -534,6 +558,7 @@ final class WindowManager {
             return
         }
         focused = hit
+        updateBorder()
         workers[m.pid]?.focus(hit, raise: zoomed[m.display] != nil)
         log("mouse → focus \(hit) \(workers[m.pid]?.name ?? "")")
     }
@@ -603,6 +628,7 @@ final class WindowManager {
             guard let b = w[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: b as CFDictionary), rect.contains(p) else { continue }
             if (w[kCGWindowAlpha as String] as? Double ?? 1) < 0.01 { continue }
+            if (w[kCGWindowOwnerPID as String] as? Int32) == getpid() { continue }   // our border and covers
             let layer = w[kCGWindowLayer as String] as? Int ?? 0
             // The software cursor is a WindowServer window that sits under the
             // pointer whenever macOS draws the cursor itself; it never takes clicks.
@@ -691,6 +717,13 @@ final class WindowManager {
         case .resize(let px, let axis, let window):
             guard let f = window ?? focused, let m = windows[f], !m.floating,
                   let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] else { break }
+            if let set = spaces[m.display], set.modes[set.active] == .master, axis != .vertical {
+                let grow = tree.windowIDs.first == f ? px : -px
+                set.masterRatio[set.active] = min(0.9, max(0.1, set.masterRatio[set.active] + grow / d.visible.width))
+                layout([m.display])
+                what = "master width \(Int(set.masterRatio[set.active] * 100))%"
+                break
+            }
             // Rift's resize_window_by has no axis: try width, then height.
             let axes: [Orientation] = axis.map { [$0] } ?? [.horizontal, .vertical]
             let done = axes.first { tree.resize(f, by: px, axis: $0, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
@@ -782,6 +815,51 @@ final class WindowManager {
                 CGWarpMouseCursorPosition(CGPoint(x: target.visible.midX, y: target.visible.midY))
                 what = "focus display \(target.id) (empty)"
             }
+
+        case .cycleLayout:
+            guard let d = commandDisplay(), let set = spaces[d] else { break }
+            set.modes[set.active] = set.modes[set.active] == .dwindle ? .master : .dwindle
+            layout([d])
+            what = "layout → \(set.modes[set.active] == .master ? "master-stack" : "dwindle")"
+
+        case .moveToScratchpad:
+            guard let f = focused, let m = windows[f] else { break }
+            if !m.floating {
+                spaces[m.display]?.remove(f)
+                lastFrames[f] = nil
+                layout([m.display])
+            }
+            windows[f]?.floating = true
+            windows[f]?.workspace = WindowManager.scratchpad
+            if !scratchVisible { hide(f) }
+            stateChanged()
+            what = "moved \(f) \(name(f)) to the scratchpad"
+
+        case .toggleScratchpad:
+            let scratch = windows.filter { $0.value.workspace == WindowManager.scratchpad }.map(\.key).sorted()
+            guard !scratch.isEmpty, let d = displays.first(where: { $0.id == commandDisplay() }) ?? displays.first else {
+                what = "scratchpad: empty"; break
+            }
+            scratchVisible.toggle()
+            if scratchVisible {
+                // Over the current workspace, centred, cascading if there are several.
+                for (i, wid) in scratch.enumerated() {
+                    guard let m = windows[wid] else { continue }
+                    windows[wid]?.display = d.id
+                    let w = (d.visible.width * 0.7).rounded(), h = (d.visible.height * 0.7).rounded()
+                    let r = Rect(x: d.visible.midX - w / 2 + Double(i) * 30, y: d.visible.midY - h / 2 + Double(i) * 30,
+                                 width: w, height: h).rounded
+                    shown[wid] = r
+                    workers[m.pid]?.invalidate(wid)
+                    workers[m.pid]?.submit([(wid, r)], final: true)
+                }
+                if let last = scratch.last { focus(last) }
+            } else {
+                for wid in scratch { hide(wid) }
+                let set = spaces[d.id]
+                if let set, let back = set.lastFocused[set.active] ?? set.activeTree.windowIDs.first { focus(back) }
+            }
+            what = "scratchpad \(scratchVisible ? "shown" : "hidden")"
 
         case .toggleStack:
             guard let f = focused, let m = windows[f], !m.floating,
@@ -1065,13 +1143,14 @@ final class WindowManager {
     /// Ctrl-C, or the emergency key) never strands windows off-screen.
     func restoreAndExit() -> Never {
         currentState().save()
+        border?.show(around: nil, above: 0)
         covers.hideAll()
         let group = DispatchGroup()
         for (id, set) in spaces {
             guard let d = displays.first(where: { $0.id == id }) else { continue }
             for i in 0..<set.count where i != set.active {
                 var perApp: [pid_t: [(WindowID, Rect)]] = [:]
-                for (wid, r) in set.trees[i].frames(in: d.visible, gap: config.innerGap, outer: config.outerGap, stackOffset: config.stackOffset) {
+                for (wid, r) in tileFrames(d, workspace: i) {
                     if let pid = windows[wid]?.pid { perApp[pid, default: []].append((wid, r)) }
                 }
                 for (pid, batch) in perApp {
@@ -1113,8 +1192,25 @@ final class WindowManager {
         return hit
     }
 
+    /// Move the border to the focused window's resting frame, just after the
+    /// command. A window still animating gets it when it lands (see tick).
+    private func updateBorder() {
+        guard let border else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard let f = self.focused, let m = self.windows[f], self.anims[f] == nil,
+                  m.workspace == self.spaces[m.display]?.active || (m.workspace == WindowManager.scratchpad && self.scratchVisible)
+            else { border.show(around: nil, above: 0); return }
+            let frame = self.lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+                ?? self.shown[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+                ?? SkyLight.bounds(f)
+            border.show(around: frame, above: f)
+        }
+    }
+
     private func focus(_ target: WindowID, afterFrames: Bool = false) {
         focused = target
+        updateBorder()
         if let m = windows[target] {
             // Tiled windows don't overlap, so no raise unless zoomed or stacked.
             let stacked = trees[m.display]?.stack(of: target) != nil
@@ -1201,7 +1297,7 @@ final class WindowManager {
         case kAXWindowCreatedNotification:
             if let bid = worker.bundleID, let slot = slots[bid]?.first,
                let d = displays.first(where: { $0.id == slot.display }),
-               let rect = trees[slot.display]?.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap, stackOffset: config.stackOffset)[slot.id] {
+               let rect = tileFrames(d)[slot.id] {
                 // A window we asked for: drop it into its slot straight from
                 // the event, then register it with a normal (undebounced) rescan.
                 let t0 = nowNS()

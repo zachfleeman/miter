@@ -37,6 +37,7 @@ def frames():
     out = {}
     for line in wm("list").splitlines():
         wid, pid, owner, x, y, w, h = line.split()
+        if owner == "macwm": continue          # the border and covers are ours
         out[int(wid)] = (int(x), int(y), int(w), int(h))
     return out
 
@@ -174,13 +175,46 @@ def main():
     check("unjoin: C back in its own tile", bool(wait(lambda: overlap(frames()[c], frames()[b]) < 0.05, 2)))
     time.sleep(0.4)
 
-    # 6. Quit restores parked windows
+    # 6. Omarchy extras: border, master-stack, scratchpad
+    def border_frame():
+        own = os.getpid()
+        out = run("swift", "-e", "import CoreGraphics; for w in (CGWindowListCopyWindowInfo([.optionOnScreenOnly], "
+                  "kCGNullWindowID) as! [[String:Any]]) where (w[kCGWindowOwnerName as String] as? String) == \"macwm\" "
+                  "&& (w[kCGWindowLayer as String] as? Int) == 0 { let b = w[kCGWindowBounds as String] as! [String:Any]; "
+                  "print(b[\"X\"]!, b[\"Y\"]!, b[\"Width\"]!, b[\"Height\"]!) }")
+        rows = [tuple(int(float(v)) for v in l.split()) for l in out.splitlines() if l.strip()]
+        return rows[0] if rows else None
+    def around(bf, f):
+        return bf and all(abs(x - y) <= 4 for x, y in zip(bf, (f[0] - 2, f[1] - 2, f[2] + 4, f[3] + 4)))
+    for w in (b, a):
+        ctl("focus", w)
+        ok = wait(lambda: around(border_frame(), frames()[w]), 2)
+        check(f"border surrounds the focused window ({'A' if w == a else 'B'})", bool(ok),
+              f"border {border_frame()} window {frames()[w]}")
+    ctl("layout")
+    def master_ok():
+        fr = frames(); ws = [w for w in fr if not parked(fr[w])]
+        full = [w for w in ws if fr[w][3] > 1700 and fr[w][0] < 20]
+        return len(full) == 1 and 0.50 < fr[full[0]][2] / 3344 < 0.60
+    time.sleep(0.6)
+    check("master-stack: one master on the left, ~55% wide", bool(wait(master_ok, 2)),
+          f"{ {w: frames()[w] for w in frames()} }")
+    ctl("layout"); time.sleep(0.6)
+    ctl("focus", c); time.sleep(0.3); ctl("toscratch")
+    check("move C to the scratchpad hides it", bool(wait(lambda: parked(frames()[c]), 2)))
+    ctl("scratchpad")
+    check("scratchpad shows C over the workspace", bool(wait(lambda: not parked(frames()[c]), 2)), f"C {frames()[c]}")
+    ctl("scratchpad")
+    check("scratchpad hides C again", bool(wait(lambda: parked(frames()[c]), 2)))
+    time.sleep(0.4)
+
+    # 7. Quit restores parked windows
     ctl("focus", a); time.sleep(0.3); ctl("move", 2, "nofollow")
     wait(lambda: parked(frames()[a]), 2)
     stop_daemon()
     check("quitting brings parked windows back on screen", not parked(frames()[a]), f"A at {frames()[a]}")
 
-    # 7. Restart: A goes back to workspace 2 (hidden), B and C stay on 1.
+    # 8. Restart: A goes back to workspace 2 (hidden), B and C stay on 1.
     start_daemon()
     wait(lambda: all(registered(w) for w in (a, b, c)), 5)
     ok = wait(lambda: parked(frames()[a]) and not parked(frames()[b]) and not parked(frames()[c]), 3)

@@ -295,3 +295,14 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(d.stack(of: 1) == nil)
     #expect(d.frames(in: screen)[1] == screen)
 }
+
+@Test func masterStackLayout() {
+    #expect(MasterStack.frames([1], in: screen)[1] == screen)
+    let f = MasterStack.frames([1, 2, 3], in: screen, ratio: 0.6)
+    #expect(f[1] == Rect(x: 0, y: 0, width: 600, height: 800))
+    #expect(f[2] == Rect(x: 600, y: 0, width: 400, height: 400))
+    #expect(f[3] == Rect(x: 600, y: 400, width: 400, height: 400))
+    let g = MasterStack.frames([1, 2], in: screen, gap: 10, ratio: 0.5)
+    #expect(g[1] == Rect(x: 10, y: 10, width: 485, height: 780))
+    #expect(g[2] == Rect(x: 505, y: 10, width: 485, height: 780))
+}
