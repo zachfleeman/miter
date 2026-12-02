@@ -32,5 +32,4 @@ after every step; a step isn't done until it passes.
 All six steps done (2026-12-02). Left for the user to decide: installing the
 login item (`macwm service install` from build/macwm.app, after removing
 rift's), and a signing identity so rebuilds keep the Accessibility grant.
-Open: minimum-size-aware layout (apps that can't shrink overflow their tile);
-second-display behaviour untested.
+Open: second-display behaviour untested. (Minimum sizes: done 2026-12-02.)

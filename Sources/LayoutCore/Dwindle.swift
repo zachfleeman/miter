@@ -13,7 +13,35 @@ public final class Dwindle {
 
     private(set) var root: Node?
 
+    /// The minimum size of a window, if it has one (see Constraints.swift).
+    public var minSize: ((WindowID) -> MinSize?)?
+    /// The stack cascade offset last laid out with; stacks need that much more room.
+    private var stackOffset: Double = 30
+
     public init() {}
+
+    /// The least room `node` needs: a split adds its children along its axis
+    /// (plus the gap) and takes the larger across it.
+    func minimum(_ node: Node, gap: Double) -> MinSize {
+        switch node {
+        case .leaf(let w):
+            return minSize?(w) ?? .zero
+        case .stack(let ws, _, let axis):
+            var m = MinSize.zero
+            for w in ws {
+                let s = minSize?(w) ?? .zero
+                m.width = max(m.width, s.width); m.height = max(m.height, s.height)
+            }
+            let extra = Double(max(0, ws.count - 1)) * stackOffset
+            if axis == .horizontal { m.width += m.width > 0 ? extra : 0 } else { m.height += m.height > 0 ? extra : 0 }
+            return m
+        case .split(let o, _, let a, let b):
+            let ma = minimum(a, gap: gap), mb = minimum(b, gap: gap)
+            return o == .horizontal
+                ? MinSize(width: ma.width + mb.width + (ma.width + mb.width > 0 ? gap : 0), height: max(ma.height, mb.height))
+                : MinSize(width: max(ma.width, mb.width), height: ma.height + mb.height + (ma.height + mb.height > 0 ? gap : 0))
+        }
+    }
 
     public var windowIDs: [WindowID] {
         guard let root else { return [] }
@@ -145,7 +173,7 @@ public final class Dwindle {
         case .leaf, .stack:
             return (node, node.holds(w), false)
         case .split(let o, let r, let a, let b):
-            let (aRect, bRect) = childRects(o, r, area, gap)
+            let (aRect, bRect) = childRects(o, r, area, gap, a, b)
             let (na, aHas, aDone) = resize(w, px, axis, a, aRect, gap)
             let (nb, bHas, bDone) = resize(w, px, axis, b, bRect, gap)
             guard aHas || bHas else { return (node, false, false) }
@@ -153,21 +181,35 @@ public final class Dwindle {
             let span = (o == .horizontal ? area.width : area.height) - gap
             guard span > 0 else { return (node, true, false) }
             let delta = (aHas ? px : -px) / span
-            return (.split(o, ratio: min(0.9, max(0.1, r + delta)), first: na, second: nb), true, true)
+            // Start from where the divider is drawn (a minimum may hold it away
+            // from the stored ratio), so every press moves it.
+            let shown = (o == .horizontal ? aRect.width : aRect.height) / span
+            let ratio = min(0.9, max(0.1, shown + delta))
+            // Minimums can pin this divider: keep the new ratio (so room gained
+            // further out goes to this window) and let the next divider out move.
+            let moved = childRects(o, ratio, area, gap, na, nb).0
+            if abs((o == .horizontal ? moved.width - aRect.width : moved.height - aRect.height)) < 1 {
+                return (.split(o, ratio: ratio, first: na, second: nb), true, false)
+            }
+            return (.split(o, ratio: ratio, first: na, second: nb), true, true)
         }
     }
 
-    private func childRects(_ o: Orientation, _ r: Double, _ area: Rect, _ gap: Double) -> (Rect, Rect) {
-        switch o {
-        case .horizontal:
-            let aw = (area.width - gap) * r
-            return (Rect(x: area.x, y: area.y, width: aw, height: area.height),
-                    Rect(x: area.x + aw + gap, y: area.y, width: (area.width - gap) * (1 - r), height: area.height))
-        case .vertical:
-            let ah = (area.height - gap) * r
-            return (Rect(x: area.x, y: area.y, width: area.width, height: ah),
-                    Rect(x: area.x, y: area.y + ah + gap, width: area.width, height: (area.height - gap) * (1 - r)))
-        }
+    /// The two halves of a split: `r` of the room to the first child, but each
+    /// child at least its minimum along the split's axis.
+    private func childRects(_ o: Orientation, _ r: Double, _ area: Rect, _ gap: Double,
+                            _ a: Node, _ b: Node) -> (Rect, Rect) {
+        let horizontal = o == .horizontal
+        let room = (horizontal ? area.width : area.height) - gap
+        let ma = minimum(a, gap: gap), mb = minimum(b, gap: gap)
+        let parts = distribute(room, want: [r, 1 - r],
+                               min: horizontal ? [ma.width, mb.width] : [ma.height, mb.height])
+        let first = parts[0], second = parts[1]
+        return horizontal
+            ? (Rect(x: area.x, y: area.y, width: first, height: area.height),
+               Rect(x: area.x + first + gap, y: area.y, width: second, height: area.height))
+            : (Rect(x: area.x, y: area.y, width: area.width, height: first),
+               Rect(x: area.x, y: area.y + first + gap, width: area.width, height: second))
     }
 
     // MARK: Stacks
@@ -298,7 +340,7 @@ public final class Dwindle {
         func walk(_ n: Node, _ r: Rect) {
             out[parentKey(n)] = r
             if case .split(let o, let ratio, let a, let b) = n {
-                let (ar, br) = childRects(o, ratio, r, gap)
+                let (ar, br) = childRects(o, ratio, r, gap, a, b)
                 walk(a, ar); walk(b, br)
             }
         }
@@ -366,6 +408,7 @@ public final class Dwindle {
                        stackOffset: Double = 30) -> [WindowID: Rect] {
         var out: [WindowID: Rect] = [:]
         guard let root else { return out }
+        self.stackOffset = stackOffset
         frames(root, in: area.inset(by: outer ?? gap), gap: gap, offset: stackOffset, into: &out)
         return out
     }
@@ -388,7 +431,7 @@ public final class Dwindle {
                     : Rect(x: area.x, y: area.y + shift, width: area.width, height: length)).rounded
             }
         case .split(let o, let r, let a, let b):
-            let (aRect, bRect) = childRects(o, r, area, gap)
+            let (aRect, bRect) = childRects(o, r, area, gap, a, b)
             frames(a, in: aRect, gap: gap, offset: offset, into: &out)
             frames(b, in: bRect, gap: gap, offset: offset, into: &out)
         }

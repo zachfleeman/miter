@@ -306,3 +306,88 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(g[1] == Rect(x: 10, y: 10, width: 485, height: 780))
     #expect(g[2] == Rect(x: 505, y: 10, width: 485, height: 780))
 }
+
+// MARK: Minimum sizes
+
+@Test func distributeRespectsMinimums() {
+    #expect(distribute(1000, want: [0.5, 0.5], min: [0, 0]) == [500, 500])
+    #expect(distribute(1000, want: [0.5, 0.5], min: [700, 0]) == [700, 300])
+    #expect(distribute(1000, want: [1, 1, 1, 1], min: [0, 400, 0, 0]) == [200, 400, 200, 200])
+    // Minimums that don't fit: everyone gets the same share of theirs.
+    #expect(distribute(1000, want: [0.5, 0.5], min: [900, 600]) == [600, 400])
+    #expect(distribute(0, want: [1], min: [10]) == [0])
+}
+
+@Test func leafWithMinimumWidensItsTile() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1)          // 1 | 2
+    d.minSize = { $0 == 2 ? MinSize(width: 700) : nil }
+    let f = d.frames(in: screen)
+    #expect(f[2] == Rect(x: 300, y: 0, width: 700, height: 800))
+    #expect(f[1] == Rect(x: 0, y: 0, width: 300, height: 800))
+}
+
+@Test func nestedMinimumWidensAncestorSplit() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1); d.insert(3, splitting: 2)   // 1 | (2 / 3)
+    d.minSize = { $0 == 3 ? MinSize(width: 800) : nil }
+    let f = d.frames(in: screen)
+    #expect(f[3]!.width == 800)
+    #expect(f[2]!.width == 800)      // shares the column with 3
+    #expect(f[1]!.width == 200)
+}
+
+@Test func minimumsThatDontFitShareTheShortfall() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1)
+    d.minSize = { _ in MinSize(width: 600) }
+    let f = d.frames(in: screen)
+    #expect(f[1]!.width == 500 && f[2]!.width == 500)
+    #expect(f.values.allSatisfy { $0.width > 0 && $0.height > 0 })
+}
+
+@Test func storedRatioComesBackWhenTheMinimumGoes() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1)
+    var mins: [WindowID: MinSize] = [2: MinSize(width: 700)]
+    d.minSize = { mins[$0] }
+    #expect(d.frames(in: screen)[1]!.width == 300)
+    mins = [:]
+    #expect(d.frames(in: screen)[1]!.width == 500)
+}
+
+@Test func resizeStartsFromTheDrawnDivider() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1)
+    d.minSize = { $0 == 2 ? MinSize(width: 700) : nil }       // divider drawn at 300, stored at 500
+    #expect(d.resize(2, by: 100, axis: .horizontal, in: screen))
+    #expect(d.frames(in: screen)[2]!.width == 800)            // moved at once, not after 2 presses
+}
+
+@Test func stackMinimumIncludesCascade() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1); d.insert(3, splitting: 2)
+    #expect(d.toggleStack(2, in: screen))
+    d.minSize = { $0 == 3 ? MinSize(height: 300) : nil }
+    let stacked = d.stack(of: 3)!
+    let f = d.frames(in: screen, stackOffset: 30)
+    for w in stacked { #expect(f[w]!.width >= 300 || f[w]!.height >= 300) }
+}
+
+@Test func masterStackRespectsMinimums() {
+    let f = MasterStack.frames([1, 2, 3], in: screen, ratio: 0.55,
+                               minSize: { $0 == 2 ? MinSize(width: 600, height: 600) : nil })
+    #expect(f[2]!.width == 600 && f[3]!.width == 600)
+    #expect(f[1]!.width == 400)
+    #expect(f[2]!.height == 600 && f[3]!.height == 200)
+}
+
+@Test func resizePassesToTheNextDividerWhenPinned() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1); d.insert(3, splitting: 1)   // (1 / 3) | 2 … then split 1
+    d.insert(4, splitting: 3)                     // 3 splits → (1 / (3 | 4)) | 2
+    d.minSize = { $0 == 4 ? MinSize(width: 480) : MinSize(width: 10) }
+    let before = d.frames(in: screen)[4]!.width
+    #expect(d.resize(4, by: 100, axis: .horizontal, in: screen))
+    #expect(d.frames(in: screen)[4]!.width > before)
+}

@@ -59,9 +59,10 @@ def stop_daemon():
     ctl("quit")
     wait(lambda: not run("pgrep", "-f", re.escape(MACWM) + "$").strip(), 4)
 
-def helper(count, cmdfile, logfile):
+def helper(count, cmdfile, logfile, extra=()):
     open(cmdfile, "w").close()
-    subprocess.Popen(f"nohup '{PROBES}/helper' {count} '{cmdfile}' > '{logfile}' 2>&1 &", shell=True)
+    flags = " ".join(extra)
+    subprocess.Popen(f"nohup '{PROBES}/helper' {count} '{cmdfile}' {flags} > '{logfile}' 2>&1 &", shell=True)
     wait(lambda: "READY" in open(logfile).read() if os.path.exists(logfile) else False, 5)
     text = open(logfile).read()
     pid = int(re.search(r"READY pid=(\d+)", text)[1])
@@ -227,6 +228,23 @@ def main():
     wait(lambda: all(registered(w) for w in (a, b, c)), 5)
     ok = wait(lambda: parked(frames()[a]) and not parked(frames()[b]) and not parked(frames()[c]), 3)
     check("restart puts windows back on their workspaces", bool(ok), f"A {frames()[a]}")
+
+    # 9. Minimum size: a window that won't shrink below 900 px wide gets at
+    # least that, and no tile overlaps another or leaves the screen.
+    h3, (m,) = helper(1, f"{TMP}/h3.cmd", f"{TMP}/h3.log", extra=["--min", "900x400"])
+    wait(lambda: registered(m), 5)
+    def min_ok():
+        fr = frames(); dx, dy, dw, dh = map(int, wm("displays").split()[:4])
+        vis = {w: r for w, r in fr.items() if not parked(r)}
+        if m not in vis or vis[m][2] < 900: return False
+        ws = list(vis)
+        overl = any(overlap(vis[x], vis[y]) > 0.01 for i, x in enumerate(ws) for y in ws[i + 1:])
+        off = any(r[0] < dx - 2 or r[0] + r[2] > dx + dw + 2 for r in vis.values())
+        return not overl and not off
+    check("min size: 900 px window keeps 900 px, no overlap or overflow", bool(wait(min_ok, 4)),
+          f"{ {w: r for w, r in frames().items() if not parked(r)} }")
+    ctl("close", m); time.sleep(0.4)
+    open(f"{TMP}/h3.cmd", "a").write("stop\n")
 
     # Clean up: close test windows by id, stop the helpers.
     for w in (a, b, c): ctl("close", w)

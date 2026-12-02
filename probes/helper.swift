@@ -1,11 +1,12 @@
 // helper — opens test windows and runs commands appended to a command file
 // (polled, so any script can drive it). Prints machine-readable lines.
 //
-//   helper <count> <cmdfile> [--quiet [--resizable]] [--slow-resize <ms>]
+//   helper <count> <cmdfile> [--quiet [--resizable]] [--slow-resize <ms>] [--min <W>x<H>]
 //
 //   default        titled windows, so a tiling WM manages them
 //   --quiet        borderless floating panels, which tiling WMs ignore
 //   --slow-resize  block the main thread on every size change, like a heavy app
+//   --min          give window 0 a minimum size (like Music's 980 px width)
 //
 // Commands, one per line appended to <cmdfile>:
 //   move <idx> <x> <y>   setFrameOrigin (AppKit coordinates)
@@ -27,6 +28,11 @@ let cmdfile = args[2]
 let quiet = args.contains("--quiet")
 var slowResizeMS: Double = 0
 if let i = args.firstIndex(of: "--slow-resize"), i + 1 < args.count { slowResizeMS = Double(args[i + 1]) ?? 0 }
+var minSize: NSSize? = nil
+if let i = args.firstIndex(of: "--min"), i + 1 < args.count {
+    let p = args[i + 1].split(separator: "x").compactMap { Double($0) }
+    if p.count == 2 { minSize = NSSize(width: p[0], height: p[1]) }
+}
 
 final class SlowContent: NSView {
     override func setFrameSize(_ newSize: NSSize) {
@@ -53,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.isReleasedWhenClosed = false
             w.backgroundColor = colors[i % colors.count].withAlphaComponent(0.9)
             if slowResizeMS > 0 { w.contentView = SlowContent() }
+            if i == 0, let minSize { w.minSize = minSize }
             if quiet {
                 w.level = .floating
                 w.collectionBehavior = [.ignoresCycle, .stationary]

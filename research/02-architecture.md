@@ -42,6 +42,13 @@ and the easing curve. No system calls.
   Activating a window on a hidden workspace shows that workspace. Quit and
   signals restore every parked window; off-screen windows found at startup are
   brought back.
+- **Minimum sizes:** learned when a window stays bigger than its tile after a
+  second try (24 px slack, so terminal cell snapping doesn't count). Splits and
+  master-stack give each side at least its minimum (and every tile 150×100),
+  taking room from neighbours; if they can't all fit, all shrink in proportion.
+  Stored ratios are untouched, so the layout springs back when the window
+  leaves; resize starts from the drawn divider and moves the next one out if
+  minimums pin it. Cleared on close and on retile.
 - **Dragging:** moved/resized events count only while the left button is down;
   on release, a size change moves the nearest dividers, a move swaps with the
   tile under the pointer (or moves to an empty display), else snaps back.

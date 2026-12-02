@@ -118,6 +118,12 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
     private var deferred: [() -> Void] = []     // lock-guarded; runs after the next frames
     private var stepsSinceFinal = 0   // queue-owned
     private var enhancedUI: Bool?     // queue-owned; the app's AXEnhancedUserInterface
+    /// Called (on this queue) when a window stays larger than its resting frame
+    /// after a second try: the width and/or height it won't go below. Set once
+    /// at creation.
+    var onMinSize: (@Sendable (WindowID, Double?, Double?) -> Void)?
+    /// More than a terminal's cell snapping (the 4 px slack below).
+    static let minSizeSlack = 24.0
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
 
     /// How long this app takes to apply a size change (moving average, ms).
@@ -248,6 +254,16 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                     || abs(actual.x - rect.x) > 4 || abs(actual.y - rect.y) > 4 {
                     setPosition(el, rect)
                     setSize(el, rect)
+                    let wider = actual.width > rect.width + AppWorker.minSizeSlack
+                    let taller = actual.height > rect.height + AppWorker.minSizeSlack
+                    guard wider || taller, onMinSize != nil else { continue }
+                    // Still bigger after the second try (not just slow): that's its minimum.
+                    queue.asyncAfter(deadline: .now() + 0.3) { [self] in
+                        guard generation[wid] == g, let now = frame(of: el) else { return }
+                        let w = now.width > rect.width + AppWorker.minSizeSlack ? now.width : nil
+                        let h = now.height > rect.height + AppWorker.minSizeSlack ? now.height : nil
+                        if w != nil || h != nil { onMinSize?(wid, w, h) }
+                    }
                 }
             }
         }

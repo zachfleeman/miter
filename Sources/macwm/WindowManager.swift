@@ -138,6 +138,8 @@ final class WindowManager {
     private var dragging = Set<WindowID>()
     private lazy var border: Border? = config.border ? Border(width: config.borderWidth, radius: config.borderRadius) : nil
     static let scratchpad = -1              // Managed.workspace of scratchpad windows
+    /// Sizes windows refused to shrink below (learned from AppWorker.onMinSize).
+    private var minSizes: [WindowID: MinSize] = [:]
     private var fullscreenHome: [WindowID: (display: CGDirectDisplayID, workspace: Int)] = [:]
     private var scratchVisible = false   // tiled windows the user is dragging (button down)
     private var lastBlocker = ""
@@ -187,7 +189,7 @@ final class WindowManager {
     func start() {
         displays = WindowManager.readDisplays()
         for d in displays {
-            let set = WorkspaceSet(count: config.workspaceCount)
+            let set = newWorkspaceSet()
             if let a = restored.active[String(d.id)] { set.activate(a) }
             spaces[d.id] = set
         }
@@ -238,6 +240,9 @@ final class WindowManager {
         let pid = app.processIdentifier
         guard app.activationPolicy == .regular, pid != getpid(), workers[pid] == nil else { return }
         let worker = AppWorker(app: app)
+        worker.onMinSize = { [weak self] wid, w, h in
+            DispatchQueue.main.async { self?.learnMinSize(wid, width: w, height: h) }
+        }
         workers[pid] = worker
         installObserver(worker)
         rescan(pid)
@@ -345,6 +350,7 @@ final class WindowManager {
             spaces[m.display]?.remove(wid)
             if zoomed[m.display] == wid { zoomed[m.display] = nil }
             lastFrames[wid] = nil
+            minSizes[wid] = nil
             anims[wid] = nil
             shown[wid] = nil
             openedAt[wid] = nil
@@ -445,6 +451,44 @@ final class WindowManager {
 
     private func layoutAll() { layout(Set(displays.map(\.id))) }
 
+    // MARK: Minimum sizes
+
+    /// Every tile keeps at least this much, so a neighbour's minimum can't
+    /// squeeze it to nothing.
+    static let tileFloor = MinSize(width: 150, height: 100)
+
+    private var minSizeLookup: (WindowID) -> MinSize? {
+        { [weak self] wid in
+            MainActor.assumeIsolated {   // layout runs on main
+                let learned = self?.minSizes[wid] ?? .zero
+                return MinSize(width: max(learned.width, WindowManager.tileFloor.width),
+                               height: max(learned.height, WindowManager.tileFloor.height))
+            }
+        }
+    }
+
+    private func newWorkspaceSet() -> WorkspaceSet {
+        let set = WorkspaceSet(count: config.workspaceCount)
+        for tree in set.trees { tree.minSize = minSizeLookup }
+        return set
+    }
+
+    /// A tiled window stayed bigger than its tile: lay out again giving it at
+    /// least that much (capped at its display), taken from its neighbours.
+    private func learnMinSize(_ wid: WindowID, width: Double?, height: Double?) {
+        guard let m = windows[wid], !m.floating, !dragging.contains(wid),
+              let d = displays.first(where: { $0.id == m.display }) else { return }
+        let room = d.visible.inset(by: config.outerGap)
+        let old = minSizes[wid] ?? .zero
+        var new = old
+        if let width { new.width = max(old.width, min(width, room.width)) }
+        if let height { new.height = max(old.height, min(height, room.height)) }
+        guard new != old else { return }
+        minSizes[wid] = new
+        log("\(wid) \(name(wid)) won't go below \(Int(new.width))×\(Int(new.height)); laying out around it")
+        layout([m.display])
+    }
+
     /// Tile frames for workspace `ws` (default: the showing one) of display `d`.
     private func tileFrames(_ d: Display, workspace ws: Int? = nil) -> [WindowID: Rect] {
         guard let set = spaces[d.id] else { return [:] }
@@ -452,7 +496,7 @@ final class WindowManager {
         let tree = set.trees[i]
         if set.modes[i] == .master {
             return MasterStack.frames(tree.windowIDs, in: d.visible, gap: config.innerGap,
-                                      outer: config.outerGap, ratio: set.masterRatio[i])
+                                      outer: config.outerGap, ratio: set.masterRatio[i], minSize: minSizeLookup)
         }
         return tree.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap, stackOffset: config.stackOffset)
     }
@@ -550,7 +594,7 @@ final class WindowManager {
         let primary = new.first?.id ?? 0
         for (id, set) in spaces where !newIDs.contains(id) {
             // Display went away: its workspaces merge into the primary display's.
-            let target = spaces[primary] ?? WorkspaceSet(count: config.workspaceCount)
+            let target = spaces[primary] ?? newWorkspaceSet()
             spaces[primary] = target
             for i in 0..<set.count {
                 let j = min(i, target.count - 1)
@@ -564,7 +608,7 @@ final class WindowManager {
             spaces[id] = nil
             zoomed[id] = nil
         }
-        for d in new where spaces[d.id] == nil { spaces[d.id] = WorkspaceSet(count: config.workspaceCount) }
+        for d in new where spaces[d.id] == nil { spaces[d.id] = newWorkspaceSet() }
         displays = new
         log("displays changed: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
         updateCovers()
@@ -955,6 +999,7 @@ final class WindowManager {
             catch { what = "exec failed: \(error.localizedDescription)" }
 
         case .retile:
+            minSizes.removeAll()          // relearned if they still apply
             for (wid, m) in windows { workers[m.pid]?.invalidate(wid) }
             for pid in workers.keys { rescan(pid) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.layoutAll() }

@@ -88,8 +88,13 @@ WindowServer, never the process that made the change.
   make it drop its window from AX (tested 2026-12-02); the earlier loss had
   another cause, still unknown.
 - An app with a minimum size overflows a tile narrower than that minimum
-  (Music stayed 980 px wide and ran ~640 px off the screen edge). rift solves
-  the layout with each window's size constraints; macwm doesn't yet.
+  (Music stayed 980 px wide and ran ~640 px off the screen edge).
+- Reading minimums from the WindowServer, as rift does, isn't reliable here:
+  `SLSPackagesGetWindowConstraints` returned zeros for every window, and the
+  `SLSWindowIteratorGetConstraints` path reported a test window's *current*
+  size (420×352) instead of its 900×400 minimum, zeros for another, and
+  took 10 ms. So macwm learns minimums: a window still >24 px bigger than
+  its tile after a re-apply and 0.3 s has that as its minimum on that axis.
 
 ## Head-to-head (2026-12-02, `probes/bench.py`, release build)
 Same machine and test windows; each WM alone with its own config and keys.
