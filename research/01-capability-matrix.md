@@ -262,3 +262,27 @@ the refresh at which that app will show it; size changes under 8 px are applied
 once instead of interpolated (each costs a full re-layout — a 1–2 px width
 difference was causing 22–37 ms stalls mid-swap). Remaining limit: frame timing
 is set by each app's redraw, so resize gaps stay ~16–21 ms (p90) for fast apps.
+
+**Reverted (2026-12-01).** In real use the user found the display-synced,
+per-app-paced version *worse* — "everything is very inconsistent" — despite the
+better off-curve numbers. Likely cause: windows of different apps advanced at
+different paces (every 1, 2 or 4 refreshes, chosen from moving per-app cost
+averages that vary run to run), so neighbours visibly moved out of step and the
+same action looked different each time. Lesson: smoothness metrics per window
+don't capture *consistency between windows and between runs*; judge animation
+changes by eye with the user before keeping them. Back to the previous 8 ms
+timer behaviour.
+
+**Real cause of "everything is inconsistent" (2026-12-01): a queue race.** Since
+the "jump ahead of animation" change, each app's queue had a "drain scheduled"
+flag that was cleared only after running urgent work. Work added *while* an
+urgent job ran (e.g. new-window placement arriving during a 0.25 s focus read of
+Ghostty) saw the flag still set, so it sat unstarted until some later event
+scheduled a drain — the slot expiring 1.5 s later. Timing-dependent, so focus,
+close and new-window placement were all intermittently late. Fixed: the drain
+loops until it finds nothing left under the lock, and only then clears the
+flag. After the fix: 6/6 new Ghostty windows fast-placed 17–18 ms after the
+created event; 10/10 rapid focus switches delivered immediately. The
+display-synced pacing change was also reverted (looked inconsistent by eye).
+The verify-and-retry now allows 4 px, so apps that snap to a cell grid
+(Ghostty) aren't fought.

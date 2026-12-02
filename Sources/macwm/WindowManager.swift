@@ -100,18 +100,11 @@ final class WindowManager {
     // Animation (main thread). `shown` is the frame each window was last sent
     // — a target or an in-between frame — so a new animation starts from
     // wherever the window visibly is, even mid-animation.
-    private struct Anim {
-        var from: Rect; var to: Rect; var start: UInt64; let pid: pid_t
-        var nextFrame = 0          // display refresh count at which this window gets its next frame
-        var resizing: Bool { from.width != to.width || from.height != to.height }
-    }
+    private struct Anim { var from: Rect; var to: Rect; var start: UInt64; let pid: pid_t }
     private var anims: [WindowID: Anim] = [:]
     private var shown: [WindowID: Rect] = [:]
     private var openedAt: [WindowID: Rect] = [:]   // where a new window first appeared
-    private let ticker = DisplayTicker()
-    private var refresh = 0                       // display refreshes since animations started
-    private var refreshPeriod: UInt64 = 8_333_333
-    private var idleRefreshes = 0
+    private var ticker: DispatchSourceTimer?
     private let curve = CubicBezier.easeOutQuint
 
     /// Apps slower than this per resize get one resize instead of a stutter.
@@ -312,18 +305,14 @@ final class WindowManager {
                         from = Rect(x: rightFixed ? rect.x : from.x, y: bottomFixed ? rect.y : from.y,
                                     width: rect.width, height: rect.height)
                     }
-                    // A size change of a few pixels (rounding, gap tweaks) costs a
-                    // full app re-layout per step for no visible benefit: apply it
-                    // once on the first frame and animate only the position.
-                    if abs(from.width - rect.width) < 8 && abs(from.height - rect.height) < 8 {
-                        from = Rect(x: from.x, y: from.y, width: rect.width, height: rect.height)
-                    }
                     if from == rect {
                         anims[wid] = nil
                         shown[wid] = rect
                         perApp[pid, default: []].append((wid, rect))
                     } else {
-                        anims[wid] = Anim(from: from, to: rect, start: nowNS(), pid: pid)
+                        // Start one display frame in, so the first frame is a
+                        // visible step sent right now, not ~8 ms later.
+                        anims[wid] = Anim(from: from, to: rect, start: nowNS() &- 8_333_333, pid: pid)
                         if resizing, from.width == rect.width, from.height == rect.height {
                             shown[wid] = from
                             workers[pid]?.submit([(wid, from)], final: false)   // the one resize, now
@@ -344,8 +333,7 @@ final class WindowManager {
             }
         }
         if !anims.isEmpty {
-            // First frame goes out with the key press, aimed at the next refresh.
-            frame(target: nowNS() + refreshPeriod, period: refreshPeriod)
+            tick()            // first frame goes out with the key press
             if !anims.isEmpty { startTicker() }
         }
         for d in displays where which.contains(d.id) {
@@ -358,45 +346,27 @@ final class WindowManager {
     // MARK: Animation
 
     private func startTicker() {
-        guard !ticker.running else { return }
-        ticker.onFrame = { [weak self] target, period in self?.frame(target: target, period: period) }
-        tickerStartedAt = nowNS()
-        firstRefreshLogged = false
-        ticker.start()
+        guard ticker == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))  // ~120 Hz
+        t.setEventHandler { [weak self] in self?.tick() }
+        ticker = t
+        t.resume()
     }
 
-    /// One display refresh. Each window gets a frame only every N refreshes,
-    /// where N is what its app can actually keep up with (a steady 60 fps
-    /// beats an erratic 80), and each frame is computed for the refresh at
-    /// which that app will actually show it.
-    private var tickerStartedAt: UInt64 = 0
-    private var firstRefreshLogged = false
-
-    private func frame(target: UInt64, period: UInt64) {
-        refresh += 1
-        if refresh == 2, !firstRefreshLogged, tickerStartedAt > 0 {
-            log(String(format: "  display link: first refresh %.1f ms after start", Double(nowNS() - tickerStartedAt) / 1e6))
-            firstRefreshLogged = true
-        }
-        refreshPeriod = period
-        let periodMs = Double(period) / 1e6
+    private func tick() {
+        let now = nowNS()
         let duration = config.animationDuration * 1e9
         var moving: [pid_t: [(WindowID, Rect)]] = [:]
         var landed: [pid_t: [(WindowID, Rect)]] = [:]
         for (wid, a) in anims {
-            guard refresh >= a.nextFrame, let worker = workers[a.pid] else { continue }
-            // How long until this app shows a frame we send now.
-            let cost = (a.resizing ? worker.resizeCostMs : 0) + worker.moveCostMs
-            let every = max(1, min(4, Int(((cost * 1.15) / periodMs).rounded(.up))))
-            anims[wid]?.nextFrame = refresh + every
-            let shownAt = Double(target) + Double(every - 1) * Double(period)
-            let progress = (shownAt - Double(a.start)) / duration
+            let progress = min(1, Double(now - a.start) / duration)
             if progress >= 1 {
                 shown[wid] = a.to
                 landed[a.pid, default: []].append((wid, a.to))
                 anims[wid] = nil
             } else {
-                let r = a.from.lerp(to: a.to, curve(max(0, progress))).rounded
+                let r = a.from.lerp(to: a.to, curve(progress)).rounded
                 shown[wid] = r
                 moving[a.pid, default: []].append((wid, r))
             }
@@ -409,13 +379,8 @@ final class WindowManager {
             }
         }
         if anims.isEmpty {
-            idleRefreshes += 1
-            if idleRefreshes > 30 {        // ~0.25 s: back-to-back actions skip the link's startup
-                ticker.stop()
-                refresh = 0
-            }
-        } else {
-            idleRefreshes = 0
+            ticker?.cancel()
+            ticker = nil
         }
     }
 

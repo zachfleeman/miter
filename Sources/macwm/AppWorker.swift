@@ -121,14 +121,6 @@ final class AppWorker {
     private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
     private var stepsSinceFinal = 0   // queue-owned
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
-    private var moveCostEMA: Double = 0     // ms; guarded by `lock`
-
-    /// How long this app takes to apply a position change (moving average, ms).
-    /// Usually <1 ms, but a busy app (Music) can take 30–80 ms even to move.
-    var moveCostMs: Double {
-        lock.lock(); defer { lock.unlock() }
-        return moveCostEMA
-    }
 
     /// How long this app takes to apply a size change (moving average, ms).
     /// Real apps range from ~10 ms (Ghostty) to ~100 ms (Music).
@@ -174,16 +166,31 @@ final class AppWorker {
         if schedule { queue.async { [self] in drain() } }
     }
 
+    /// Queue only. Keeps going until it finds nothing left under the lock, and
+    /// only then clears `drainScheduled` — so work added while a job is running
+    /// (urgent placement during a slow focus read, say) is never stranded until
+    /// some later event happens to schedule another drain.
     private func drain() {
-        runPriority()
-        lock.lock()
-        let batch = pending
-        let dones = pendingDone
-        pending = [:]
-        pendingDone = []
-        drainScheduled = false
-        lock.unlock()
+        while true {
+            lock.lock()
+            let urgent = priority
+            let batch = pending
+            let dones = pendingDone
+            priority = []
+            pending = [:]
+            pendingDone = []
+            if urgent.isEmpty && batch.isEmpty && dones.isEmpty {
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+            for w in urgent { w() }
+            applyFrames(batch, dones)
+        }
+    }
 
+    private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool)], _ dones: [(UInt64, Int) -> Void]) {
         let t0 = nowNS()
         var finals: [(WindowID, Rect, AXUIElement, Int)] = []
         let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool)? in
@@ -239,8 +246,10 @@ final class AppWorker {
         queue.asyncAfter(deadline: .now() + 0.15) { [self] in
             for (wid, rect, el, g) in finals where generation[wid] == g {
                 guard let actual = frame(of: el) else { continue }
-                if abs(actual.width - rect.width) > 1 || abs(actual.height - rect.height) > 1
-                    || abs(actual.x - rect.x) > 1 || abs(actual.y - rect.y) > 1 {
+                // 4 px slack: terminals snap their size to whole cells (Ghostty
+                // lands on 1670x920 for 1668x918), and fighting that wiggles.
+                if abs(actual.width - rect.width) > 4 || abs(actual.height - rect.height) > 4
+                    || abs(actual.x - rect.x) > 4 || abs(actual.y - rect.y) > 4 {
                     setPosition(el, rect)
                     setSize(el, rect)
                 }
@@ -376,13 +385,9 @@ final class AppWorker {
 
     private func setPosition(_ el: AXUIElement, _ r: Rect) {
         var p = CGPoint(x: r.x, y: r.y)
-        guard let v = AXValueCreate(.cgPoint, &p) else { return }
-        let t0 = nowNS()
-        AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, v)
-        let ms = Double(nowNS() - t0) / 1e6
-        lock.lock()
-        moveCostEMA = moveCostEMA == 0 ? ms : moveCostEMA * 0.7 + ms * 0.3
-        lock.unlock()
+        if let v = AXValueCreate(.cgPoint, &p) {
+            AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, v)
+        }
     }
 
     private func setSize(_ el: AXUIElement, _ r: Rect) {
