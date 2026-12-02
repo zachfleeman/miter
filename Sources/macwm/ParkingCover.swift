@@ -1,69 +1,107 @@
 import AppKit
+import ImageIO
 import LayoutCore
 
 /// Covers the sliver macOS leaves visible of a parked window (usually a 1 px
 /// column, 32 px tall, at the display's bottom corner) with a thin window of
 /// our own showing the desktop wallpaper behind it. The wallpaper comes from
 /// the wallpaper image file, laid out the way macOS draws it — no screen capture.
-/// The strip sits inside the outer gap, so it never covers a tiled window.
+/// Only the strip's pixels are kept. The strip sits inside the outer gap, so it
+/// never covers a tiled window.
 final class ParkingCovers {
     static let stripWidth: Double = 2
     static let stripHeight: Double = 34
 
     private var covers: [CGDirectDisplayID: NSWindow] = [:]
-    private var wallpapers: [CGDirectDisplayID: URL] = [:]
-    private var images: [URL: CGImage] = [:]          // decoded off the main thread
+    private var painted: [CGDirectDisplayID: String] = [:]   // what each cover shows: url + corner
 
-    /// Build a cover per display ahead of time (invisible), decoding the
-    /// wallpaper in the background, so a workspace switch never pays for it.
+    /// Build a cover per display ahead of time (invisible) and render its strip
+    /// in the background, so a workspace switch never pays for it.
     func prepare(displays: [Display], leftCorner: @escaping (Display) -> Bool) {
-        for d in displays where covers[d.id] == nil {
-            let w = makeWindow()
-            w.alphaValue = 0
-            covers[d.id] = w
-            place(w, d, left: leftCorner(d))
-            w.orderFrontRegardless()
-        }
-        let urls = Set(NSScreen.screens.compactMap { NSWorkspace.shared.desktopImageURL(for: $0) })
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            var decoded: [URL: CGImage] = [:]
-            for url in urls {
-                decoded[url] = NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        for d in displays {
+            let left = leftCorner(d)
+            if covers[d.id] == nil {
+                let w = makeWindow()
+                w.alphaValue = 0
+                covers[d.id] = w
+                w.orderFrontRegardless()
             }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.images.merge(decoded) { a, _ in a }
-                for d in displays { if let w = self.covers[d.id] { self.paint(w, display: d) } }
-            }
+            if let w = covers[d.id] { place(w, d, left: left) }
         }
     }
 
     /// Fade covers in on displays in `parked`, out elsewhere. The windows stay
     /// ordered in: ordering in/out costs a WindowServer round trip, alpha doesn't.
     func update(displays: [Display], parked: Set<CGDirectDisplayID>, leftCorner: @escaping (Display) -> Bool) {
-        prepare(displays: displays, leftCorner: leftCorner)   // no-op unless a display is new
-        for d in displays {
-            guard let w = covers[d.id] else { continue }
-            place(w, d, left: leftCorner(d))
-            w.alphaValue = parked.contains(d.id) ? 1 : 0
-        }
+        prepare(displays: displays, leftCorner: leftCorner)
+        for d in displays { covers[d.id]?.alphaValue = parked.contains(d.id) ? 1 : 0 }
         for (id, w) in covers where !displays.contains(where: { $0.id == id }) {
             w.orderOut(nil)
             covers[id] = nil
+            painted[id] = nil
         }
     }
 
     func hideAll() { covers.values.forEach { $0.alphaValue = 0 } }
 
+    private func stripRect(_ d: Display, left: Bool) -> Rect {
+        Rect(x: left ? d.frame.x : d.frame.maxX - Self.stripWidth, y: d.frame.maxY - Self.stripHeight,
+             width: Self.stripWidth, height: Self.stripHeight)
+    }
+
     private func place(_ w: NSWindow, _ d: Display, left: Bool) {
-        let rect = Rect(x: left ? d.frame.x : d.frame.maxX - Self.stripWidth,
-                        y: d.frame.maxY - Self.stripHeight,
-                        width: Self.stripWidth, height: Self.stripHeight)
-        let frame = appKitRect(rect)
-        if w.frame != frame {
-            w.setFrame(frame, display: false)
-            paint(w, display: d)
+        let frame = appKitRect(stripRect(d, left: left))
+        if w.frame != frame { w.setFrame(frame, display: false) }
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.id
+        }), let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return }
+        let key = "\(url.path)|\(left)"
+        guard painted[d.id] != key else { return }
+        painted[d.id] = key
+        let opts = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
+        let scale = screen.backingScaleFactor
+        let strip = stripRect(d, left: left)
+        let display = d.frame
+        DispatchQueue.global(qos: .utility).async {
+            let image = ParkingCovers.renderStrip(url: url, options: opts, display: display, strip: strip, scale: scale)
+            DispatchQueue.main.async { w.contentView?.layer?.contents = image }
         }
+    }
+
+    /// Render just the strip's pixels of the wallpaper as macOS lays it out on
+    /// `display`. The wallpaper is decoded at screen resolution and dropped.
+    private static func renderStrip(url: URL, options: [NSWorkspace.DesktopImageOptionKey: Any],
+                                    display: Rect, strip: Rect, scale: CGFloat) -> CGImage? {
+        let dw = display.width * scale, dh = display.height * scale
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: Int(max(dw, dh)),
+              ] as CFDictionary) else { return nil }
+        let iw = Double(image.width), ih = Double(image.height)
+        let scaling = (options[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) }
+        let clip = (options[.allowClipping] as? NSNumber)?.boolValue ?? true
+        var sx = 1.0, sy = 1.0
+        switch (scaling, clip) {
+        case (.scaleAxesIndependently?, _): sx = dw / iw; sy = dh / ih
+        case (.scaleNone?, _): break
+        case (_, false): sx = min(dw / iw, dh / ih); sy = sx
+        default: sx = max(dw / iw, dh / ih); sy = sx                 // macOS default: fill
+        }
+        // Image rect in display pixels, bottom-left origin, centred.
+        let imgRect = CGRect(x: (dw - iw * sx) / 2, y: (dh - ih * sy) / 2, width: iw * sx, height: ih * sy)
+        let pw = Int((strip.width * scale).rounded()), ph = Int((strip.height * scale).rounded())
+        guard let ctx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue) else { return nil }
+        ctx.setFillColor((options[.fillColor] as? NSColor)?.cgColor ?? NSColor.black.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
+        // Strip origin in display pixels, bottom-left origin.
+        let ox = (strip.x - display.x) * scale
+        let oy = (display.maxY - strip.maxY) * scale
+        ctx.draw(image, in: imgRect.offsetBy(dx: -ox, dy: -oy))
+        return ctx.makeImage()
     }
 
     private func makeWindow() -> NSWindow {
@@ -76,48 +114,10 @@ final class ParkingCovers {
         w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         let v = NSView()
         v.wantsLayer = true
-        v.layer?.masksToBounds = true
         v.layer?.backgroundColor = NSColor.black.cgColor
+        v.layer?.contentsGravity = .resize
         w.contentView = v
         return w
-    }
-
-    /// Lay the wallpaper out over the whole display, offset so the strip shows
-    /// exactly the part of it that's behind the strip.
-    private func paint(_ w: NSWindow, display d: Display) {
-        guard let screen = NSScreen.screens.first(where: {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.id
-        }), let host = w.contentView?.layer else { return }
-        let ws = NSWorkspace.shared
-        guard let url = ws.desktopImageURL(for: screen) else { return }
-        let opts = ws.desktopImageOptions(for: screen) ?? [:]
-        guard let image = images[url] else { return }       // still decoding; painted when ready
-        let wall: CALayer
-        if let existing = host.sublayers?.first, wallpapers[d.id] == url {
-            wall = existing
-        } else {
-            host.sublayers?.forEach { $0.removeFromSuperlayer() }
-            wall = CALayer()
-            wall.contents = image
-            host.addSublayer(wall)
-            wallpapers[d.id] = url
-        }
-        if let fill = opts[.fillColor] as? NSColor { host.backgroundColor = fill.cgColor }
-        let scaling = (opts[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) }
-        let allowClipping = (opts[.allowClipping] as? NSNumber)?.boolValue ?? true
-        switch (scaling, allowClipping) {
-        case (.scaleAxesIndependently?, _): wall.contentsGravity = .resize
-        case (.scaleNone?, _): wall.contentsGravity = .center
-        case (_, false): wall.contentsGravity = .resizeAspect
-        default: wall.contentsGravity = .resizeAspectFill     // macOS default: fill screen
-        }
-        wall.contentsScale = screen.backingScaleFactor
-        // Wallpaper layer = the whole screen, positioned relative to the strip.
-        let sf = screen.frame
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        wall.frame = CGRect(x: sf.minX - w.frame.minX, y: sf.minY - w.frame.minY, width: sf.width, height: sf.height)
-        CATransaction.commit()
     }
 
     /// AX (top-left origin) → AppKit (bottom-left origin) screen rect.

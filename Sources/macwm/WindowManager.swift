@@ -824,7 +824,7 @@ final class WindowManager {
         let remembered = set.lastFocused[new].flatMap { windows[$0]?.workspace == new ? $0 : nil }
         let floatingHere = windows.first { $0.value.display == d && $0.value.workspace == new && $0.value.floating }?.key
         if let next = target ?? remembered ?? set.activeTree.windowIDs.first ?? floatingHere {
-            focus(next)
+            focus(next, afterFrames: true)
         } else {
             focused = nil
             focusDesktop()
@@ -1001,11 +1001,11 @@ final class WindowManager {
         return hit
     }
 
-    private func focus(_ target: WindowID) {
+    private func focus(_ target: WindowID, afterFrames: Bool = false) {
         focused = target
         if let m = windows[target] {
             // Tiled windows don't overlap, so no raise unless one is zoomed.
-            workers[m.pid]?.focus(target, raise: m.floating || zoomed[m.display] != nil)
+            workers[m.pid]?.focus(target, raise: m.floating || zoomed[m.display] != nil, afterFrames: afterFrames)
         }
     }
 

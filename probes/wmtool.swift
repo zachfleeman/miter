@@ -9,6 +9,11 @@
 //   wmtool watchnew <owner> <ms>        log new windows of <owner>: uptime-ms wid x y w h alpha
 //   wmtool frontmost-to <pid>           make an app frontmost over AX (like Cmd+Tab)
 //   wmtool displays                     active display bounds: x y w h
+//   wmtool pressfocus <key> <mods> <ms> press, then wait until a different window has focus;
+//                                       prints: ms-after-keypress new-pid new-wid
+//   wmtool presswatch <key> <mods> <ms> press, then log every window change for <ms>:
+//                                       ms-after-keypress wid x y w h alpha
+//   wmtool close <pid> <wid>            press that window's close button
 
 import AppKit
 import ApplicationServices
@@ -29,6 +34,37 @@ func bounds(_ w: [String: Any]) -> CGRect {
 
 func post(_ type: CGEventType, _ p: CGPoint) {
     CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left)!.post(tap: .cghidEventTap)
+}
+
+func keyEvents(_ code: String, _ mods: String) -> (CGEvent, CGEvent) {
+    var flags: CGEventFlags = []
+    for m in mods.split(separator: ",") {
+        switch m {
+        case "cmd": flags.insert(.maskCommand)
+        case "alt": flags.insert(.maskAlternate)
+        case "ctrl": flags.insert(.maskControl)
+        case "shift": flags.insert(.maskShift)
+        default: break
+        }
+    }
+    let src = CGEventSource(stateID: .hidSystemState)
+    let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code)!, keyDown: true)!; down.flags = flags
+    let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code)!, keyDown: false)!; up.flags = flags
+    return (down, up)
+}
+
+/// Frontmost app (asked over AX, which is current without a run loop) and its focused window.
+func focusedNow() -> (pid_t, CGWindowID) {
+    var app: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &app) == .success,
+          let app else { return (0, 0) }
+    var pid: pid_t = 0
+    AXUIElementGetPid(app as! AXUIElement, &pid)
+    var win: CFTypeRef?; var wid: CGWindowID = 0
+    if AXUIElementCopyAttributeValue(app as! AXUIElement, kAXFocusedWindowAttribute as CFString, &win) == .success, let win {
+        _ = _AXUIElementGetWindow(win as! AXUIElement, &wid)
+    }
+    return (pid, wid)
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -109,6 +145,61 @@ case "displays":
     var ids = [CGDirectDisplayID](repeating: 0, count: 16); var count: UInt32 = 0
     CGGetActiveDisplayList(16, &ids, &count)
     for id in ids.prefix(Int(count)) { let b = CGDisplayBounds(id); print(Int(b.minX), Int(b.minY), Int(b.width), Int(b.height)) }
+
+case "pressfocus":
+    let (down, up) = keyEvents(args[1], args[2])
+    let before = focusedNow()
+    let limit = Double(args[3])!
+    let t0 = nowMS()
+    down.post(tap: .cghidEventTap)
+    var result = "timeout"
+    while nowMS() - t0 < limit {
+        let now = focusedNow()
+        if now.1 != 0 && (now.0 != before.0 || now.1 != before.1) {
+            result = String(format: "%.1f %d %u", nowMS() - t0, now.0, now.1); break
+        }
+        usleep(300)
+    }
+    up.post(tap: .cghidEventTap)
+    print(result)
+
+case "presswatch":
+    let (down, up) = keyEvents(args[1], args[2])
+    let limit = Double(args[3])!
+    func snap() -> [UInt32: String] {
+        var out: [UInt32: String] = [:]
+        for w in windowList([.optionOnScreenOnly, .excludeDesktopElements]) where (w[kCGWindowLayer as String] as? Int) == 0 {
+            let b = bounds(w)
+            out[w[kCGWindowNumber as String] as! UInt32] =
+                "\(Int(b.minX)) \(Int(b.minY)) \(Int(b.width)) \(Int(b.height)) \(String(format: "%.2f", w[kCGWindowAlpha as String] as? Double ?? 1))"
+        }
+        return out
+    }
+    var last = snap()
+    for (id, f) in last { print("0.0", id, f, "initial") }
+    let t0 = nowMS()
+    down.post(tap: .cghidEventTap); usleep(15000); up.post(tap: .cghidEventTap)
+    while nowMS() - t0 < limit {
+        let now = snap()
+        for (id, f) in now where last[id] != f { print(String(format: "%.1f", nowMS() - t0), id, f) }
+        for id in last.keys where now[id] == nil { print(String(format: "%.1f", nowMS() - t0), id, "gone") }
+        last = now
+        usleep(1000)
+    }
+
+case "close":
+    let app = AXUIElementCreateApplication(pid_t(args[1])!)
+    var v: CFTypeRef?
+    if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v) == .success, let wins = v as? [AXUIElement] {
+        for w in wins {
+            var id: CGWindowID = 0
+            guard _AXUIElementGetWindow(w, &id) == .success, id == UInt32(args[2])! else { continue }
+            var b: CFTypeRef?
+            if AXUIElementCopyAttributeValue(w, kAXCloseButtonAttribute as CFString, &b) == .success, let b {
+                print(AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString) == .success ? "closed" : "close failed")
+            }
+        }
+    }
 
 case "frontmost-to":
     AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid_t(args[1])!), kAXFrontmostAttribute as CFString, kCFBooleanTrue)

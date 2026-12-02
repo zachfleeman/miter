@@ -86,3 +86,25 @@ WindowServer, never the process that made the change.
 ## Open questions
 - Music once stopped exposing its window over AX after being tiled below its
   980 px minimum width. Not yet reproduced.
+
+## Head-to-head (2026-12-02, `probes/bench.py`, release build)
+Same machine and test windows; each WM alone with its own config and keys.
+Time from the keypress (posted by the measuring process) until an independent
+observer sees the result. macwm animation off; rift's config has
+`animate = false`; AeroSpace doesn't animate.
+
+| | macwm | rift | AeroSpace |
+|---|---|---|---|
+| Focus change, median / p90 | **18.3 / 28.7 ms** | 29.6 / 33.4 | 31.6 / 35.6 |
+| Workspace switch, all windows settled | 33.6 / 36.4 ms | **32.1 / 34.2** | 57.5 / 59.8 |
+| New terminal, first visible | **68 ms** (built-in) | 308 (osascript script) | 306 (osascript script) |
+| Idle CPU / wakeups (20 s) | 0 % / 1 | 0 % / 0 | 0 % / 6 |
+| Idle memory (top footprint) | **11 MB** | 18 MB | 23 MB |
+
+- ~14 ms of every number is macOS delivering a posted key to *any* event tap
+  (session or HID level alike), so it applies equally to all three.
+- Workspace switching is a tie with rift. It got there by running the focus
+  call after the windows' moves (it blocks ~17 ms on the app's queue) and by
+  reading each app's AXEnhancedUserInterface once instead of every batch.
+- Memory dropped from 66 MB once the wallpaper cover kept only the strip's
+  pixels instead of the whole decoded wallpaper.

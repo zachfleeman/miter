@@ -115,7 +115,9 @@ final class AppWorker {
     private var pendingDone: [(UInt64, Int) -> Void] = []
     private var drainScheduled = false
     private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
+    private var deferred: [() -> Void] = []     // lock-guarded; runs after the next frames
     private var stepsSinceFinal = 0   // queue-owned
+    private var enhancedUI: Bool?     // queue-owned; the app's AXEnhancedUserInterface
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
 
     /// How long this app takes to apply a size change (moving average, ms).
@@ -166,10 +168,12 @@ final class AppWorker {
             let urgent = priority
             let batch = pending
             let dones = pendingDone
+            let after = deferred
             priority = []
             pending = [:]
             pendingDone = []
-            if urgent.isEmpty && batch.isEmpty && dones.isEmpty {
+            deferred = []
+            if urgent.isEmpty && batch.isEmpty && dones.isEmpty && after.isEmpty {
                 drainScheduled = false
                 lock.unlock()
                 return
@@ -177,6 +181,7 @@ final class AppWorker {
             lock.unlock()
             for w in urgent { w() }
             applyFrames(batch, dones)
+            for w in after { w() }
         }
     }
 
@@ -193,7 +198,10 @@ final class AppWorker {
         if !work.isEmpty {
             // Position-only when the size is unchanged (a resize makes the app
             // re-lay-out; a move doesn't). One EnhancedUserInterface toggle per drain.
-            let eui = bool(axApp, "AXEnhancedUserInterface") == true
+            // Read once per app: asking on every batch costs a round trip
+            // into the app's (often busy) main thread before every move.
+            if enhancedUI == nil { enhancedUI = bool(axApp, "AXEnhancedUserInterface") == true }
+            let eui = enhancedUI == true
             if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
             for (wid, rect, el, final) in work {
                 runPriority()
@@ -293,8 +301,11 @@ final class AppWorker {
 
     // MARK: Focus / actions
 
-    func focus(_ wid: WindowID, raise: Bool) {
-        urgent { [self] in
+    /// `afterFrames`: run once the frames already queued for this app are
+    /// applied (a workspace switch shouldn't hold its windows back for the
+    /// ~17 ms make-key call); otherwise ahead of them.
+    func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false) {
+        let work = { [self] in
             // AXMain first: the make-key call brings the app forward but doesn't
             // switch between two windows of the same app on its own.
             if let el = elements[wid] {
@@ -305,6 +316,13 @@ final class AppWorker {
                 AXUIElementPerformAction(el, kAXRaiseAction as CFString)
             }
         }
+        guard afterFrames else { return urgent(work) }
+        lock.lock()
+        deferred.append(work)
+        let schedule = !drainScheduled
+        drainScheduled = true
+        lock.unlock()
+        if schedule { queue.async { [self] in drain() } }
     }
 
     func raise(_ wid: WindowID) {
