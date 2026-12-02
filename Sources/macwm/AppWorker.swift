@@ -49,7 +49,7 @@ final class AppWorker {
     /// Delivers `nil` when the app didn't answer (timeout / hung): that means
     /// "unknown", and must not be mistaken for "all windows closed".
     func discover(_ done: @escaping ([DiscoveredWindow]?, WindowID?) -> Void) {
-        queue.async { [self] in
+        urgent { [self] in
             var found: [DiscoveredWindow] = []
             var seen = Set<WindowID>()
             var value: CFTypeRef?
@@ -93,7 +93,7 @@ final class AppWorker {
 
     /// The app's focused window id, read on the worker queue.
     func readFocused(_ done: @escaping (WindowID?) -> Void) {
-        queue.async { [self] in
+        urgent { [self] in
             let f = focusedWindowID()
             DispatchQueue.main.async { done(f) }
         }
@@ -260,7 +260,13 @@ final class AppWorker {
             let ns = nowNS() - t0
             DispatchQueue.main.async { done(wid, ns) }
         }
-        // Jump ahead of queued animation frames for this app's other windows.
+        urgent(work)
+    }
+
+    /// Run `work` on this app's queue ahead of any queued animation frames.
+    /// Everything except animation frames goes through here, so a focus,
+    /// close, lookup or placement never waits behind a resize animation.
+    func urgent(_ work: @escaping () -> Void) {
         lock.lock()
         priority.append(work)
         let schedule = !drainScheduled
@@ -281,13 +287,14 @@ final class AppWorker {
     /// Forget what we last applied (e.g. the user dragged the window), so the
     /// next layout pass rewrites it.
     func invalidate(_ wid: WindowID) {
-        queue.async { [self] in lastApplied[wid] = nil }
+        urgent { [self] in lastApplied[wid] = nil }
     }
 
     // MARK: Focus / actions
 
-    func focus(_ wid: WindowID, raise: Bool) {
-        queue.async { [self] in
+    func focus(_ wid: WindowID, raise: Bool, delivered: (() -> Void)? = nil) {
+        urgent { [self] in
+            if let delivered { DispatchQueue.main.async(execute: delivered) }
             SkyLight.makeKeyWindow(pid: pid, wid: wid)
             if raise, let el = elements[wid] {
                 AXUIElementPerformAction(el, kAXRaiseAction as CFString)
@@ -296,7 +303,7 @@ final class AppWorker {
     }
 
     func raise(_ wid: WindowID) {
-        queue.async { [self] in
+        urgent { [self] in
             if let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
         }
     }
@@ -307,7 +314,7 @@ final class AppWorker {
     /// directly over AX — no osascript/System Events round-trip. The element
     /// is cached; a stale one is looked up again once.
     func pressMenuItem(menu: String, item: String, done: @escaping (Bool, UInt64) -> Void) {
-        queue.async { [self] in
+        urgent { [self] in
             let t0 = nowNS()
             let key = menu + "\u{1f}" + item
             var ok = false
@@ -339,7 +346,7 @@ final class AppWorker {
 
     /// Native macOS fullscreen (the window moves to its own Space).
     func toggleFullscreen(_ wid: WindowID) {
-        queue.async { [self] in
+        urgent { [self] in
             guard let el = elements[wid] else { return }
             let on = bool(el, "AXFullScreen") == true
             AXUIElementSetAttributeValue(el, "AXFullScreen" as CFString, (on ? kCFBooleanFalse : kCFBooleanTrue)!)
@@ -347,7 +354,7 @@ final class AppWorker {
     }
 
     func close(_ wid: WindowID) {
-        queue.async { [self] in
+        urgent { [self] in
             guard let el = elements[wid] else { return }
             var button: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXCloseButtonAttribute as CFString, &button) == .success,

@@ -29,6 +29,18 @@ let cmdfile = args[2]
 let quiet = args.contains("--quiet")
 var dylibPath: String? = nil
 if let i = args.firstIndex(of: "--dylib"), i + 1 < args.count { dylibPath = args[i + 1] }
+// --slow-resize <ms>: block the main thread on every size change, like a heavy
+// app re-laying-out (Music measured 70–114 ms per resize).
+var slowResizeMS: Double = 0
+if let i = args.firstIndex(of: "--slow-resize"), i + 1 < args.count { slowResizeMS = Double(args[i + 1]) ?? 0 }
+
+final class SlowContent: NSView {
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = newSize != frame.size
+        super.setFrameSize(newSize)
+        if changed && slowResizeMS > 0 { usleep(useconds_t(slowResizeMS * 1000)) }
+    }
+}
 
 let app = NSApplication.shared
 app.setActivationPolicy(quiet ? .accessory : .regular)
@@ -47,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.title = "probe-\(i)"
             w.isReleasedWhenClosed = false
             w.backgroundColor = colors[i % colors.count].withAlphaComponent(0.9)
+            if slowResizeMS > 0 { w.contentView = SlowContent() }
             if quiet {
                 w.level = .floating
                 w.collectionBehavior = [.ignoresCycle, .stationary]

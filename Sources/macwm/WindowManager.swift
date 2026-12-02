@@ -13,6 +13,8 @@ enum Command {
     case closeWindow(WindowID)
     case resize(pixels: Double, axis: Orientation?, window: WindowID?)
     case setFocusFollowsMouse(Bool)
+    case setAnimate(Bool)
+    case focusWindow(WindowID)
     case cycle(forward: Bool)
     case exec([String])
     case newWindow(app: String, menu: String, item: String)
@@ -36,7 +38,10 @@ enum Command {
             }
         }
         switch head {
-        case "focus": guard let d = dir(1) else { return nil }; self = .focus(d)
+        case "focus":
+            if p.count > 1, let wid = WindowID(p[1]) { self = .focusWindow(wid); break }
+            guard let d = dir(1) else { return nil }
+            self = .focus(d)
         case "swap": guard let d = dir(1) else { return nil }; self = .swap(d)
         case "togglesplit": self = .toggleSplit
         case "float": self = .toggleFloat
@@ -50,6 +55,7 @@ enum Command {
             let wid = p.count > 3 ? WindowID(p[3]) : nil
             self = .resize(pixels: px, axis: axis, window: wid)
         case "ffm": self = .setFocusFollowsMouse(p.count > 1 && p[1] == "on")
+        case "animate": self = .setAnimate(p.count > 1 && p[1] == "on")
         case "next": self = .cycle(forward: true)
         case "prev": self = .cycle(forward: false)
         case "exec": guard p.count > 1 else { return nil }; self = .exec(Array(p.dropFirst()))
@@ -304,7 +310,9 @@ final class WindowManager {
                         shown[wid] = rect
                         perApp[pid, default: []].append((wid, rect))
                     } else {
-                        anims[wid] = Anim(from: from, to: rect, start: nowNS(), pid: pid)
+                        // Start one display frame in, so the first frame is a
+                        // visible step sent right now, not ~8 ms later.
+                        anims[wid] = Anim(from: from, to: rect, start: nowNS() &- 8_333_333, pid: pid)
                         if resizing, from.width == rect.width, from.height == rect.height {
                             shown[wid] = from
                             workers[pid]?.submit([(wid, from)], final: false)   // the one resize, now
@@ -324,7 +332,10 @@ final class WindowManager {
                 self?.log(String(format: "  applied %d frame(s) to %@ in %.1f ms", batch.count, name, Double(ns) / 1e6))
             }
         }
-        if !anims.isEmpty { startTicker() }
+        if !anims.isEmpty {
+            tick()            // first frame goes out with the key press
+            if !anims.isEmpty { startTicker() }
+        }
         for d in displays where which.contains(d.id) {
             if let z = zoomed[d.id], let m = windows[z] { workers[m.pid]?.raise(z) }
         }
@@ -528,6 +539,15 @@ final class WindowManager {
             layout([m.display])
             what = "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done == nil ? " (no divider)" : "")"
 
+        case .setAnimate(let on):
+            config.animate = on
+            what = "animate \(on ? "on" : "off")"
+
+        case .focusWindow(let wid):
+            guard windows[wid] != nil else { what = "focus \(wid): not managed"; break }
+            focus(wid)
+            what = "focus → \(wid) \(name(wid))"
+
         case .setFocusFollowsMouse(let on):
             config.focusFollowsMouse = on
             what = "focus follows mouse \(on ? "on" : "off")"
@@ -647,7 +667,10 @@ final class WindowManager {
         if let m = windows[target] {
             // Tiled windows don't overlap, so no raise needed — unless a
             // window on that display is zoomed over the others.
-            workers[m.pid]?.focus(target, raise: m.floating || zoomed[m.display] != nil)
+            let t0 = nowNS()
+            workers[m.pid]?.focus(target, raise: m.floating || zoomed[m.display] != nil) { [weak self] in
+                self?.log(String(format: "  focus reached %@ after %.1f ms", self?.name(target) ?? "?", Double(nowNS() - t0) / 1e6))
+            }
         }
     }
 

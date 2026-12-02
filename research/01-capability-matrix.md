@@ -220,3 +220,23 @@ make room immediately) and places the window straight from the AX
   window the instant it created it, at its own position; it was visible in the
   wrong place ~20 ms (1–2 display frames) before being moved. Nothing can move a
   window before it exists, so that is the floor.
+
+## Does animation add lag? (2026-12-01, `probes/lagtest.py`)
+Independent WindowServer watcher; times from when the daemon handles the
+command. Slow app = `helper --slow-resize 90` (Music-like). Focus-follows-mouse
+off, window ids explicit.
+
+| | animation on | animation off |
+|---|---|---|
+| Ghostty resize: motion starts | 14.8 ms (was 13–22 before sending frame 1 with the key) | 11–17 ms |
+| Ghostty: 90% of the motion done | ~122 ms | — |
+| Ghostty: final frame | ~240 ms (the intended 303 ms easeOutQuint glide) | 11–17 ms |
+| Slow app resize: lands | 96–200 ms | identical (single-resize path) |
+| 8 presses 40 ms apart: final frame after the LAST press | 222 ms (no pile-up) | — |
+| Focus a window of an app mid-animation | 51.8 ms | 50.8 ms |
+
+Animation adds no lag beyond the deliberate glide. The ~50 ms focus is the slow
+app finishing an in-flight resize (an AX call can't be interrupted); all
+non-animation work (focus, close, lookups, placement, menu presses) jumps ahead
+of queued animation frames. Screen-capture overlays were rejected (privacy), so
+resize animation stays AX-based.
