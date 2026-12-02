@@ -46,9 +46,10 @@ and the easing curve. No system calls.
   second try (24 px slack, so terminal cell snapping doesn't count). Splits and
   master-stack give each side at least its minimum (and every tile 150×100),
   taking room from neighbours; if they can't all fit, all shrink in proportion.
-  Stored ratios are untouched, so the layout springs back when the window
-  leaves; resize starts from the drawn divider and moves the next one out if
-  minimums pin it. Cleared on close and on retile.
+  Stored ratios aren't changed by minimums, so the layout springs back when the
+  window leaves; resize starts from the drawn divider (and writes that), and
+  moves the next divider out if minimums pin the nearest. Cleared on close and
+  on retile, so expect one brief overflow per constrained window after each.
 - **Dragging:** moved/resized events count only while the left button is down;
   on release, a size change moves the nearest dividers, a move swaps with the
   tile under the pointer (or moves to an empty display), else snaps back.

@@ -163,7 +163,7 @@ public final class Dwindle {
                        in area: Rect, gap: Double = 0, outer: Double? = nil) -> Bool {
         guard let root else { return false }
         let (node, _, handled) = resize(w, pixels, axis, root, area.inset(by: outer ?? gap), gap)
-        self.root = node
+        if handled { self.root = node }     // nothing moved: leave the stored ratios alone
         return handled
     }
 

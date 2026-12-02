@@ -391,3 +391,13 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(d.resize(4, by: 100, axis: .horizontal, in: screen))
     #expect(d.frames(in: screen)[4]!.width > before)
 }
+
+@Test func pinnedResizeThatMovesNothingKeepsTheRatio() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1)
+    var mins: [WindowID: MinSize] = [2: MinSize(width: 700), 1: MinSize(width: 300)]
+    d.minSize = { mins[$0] }
+    #expect(!d.resize(2, by: -100, axis: .horizontal, in: screen))   // both pinned: nothing can move
+    mins = [:]
+    #expect(d.frames(in: screen)[1]!.width == 500)                   // the old 50/50 comes back
+}
