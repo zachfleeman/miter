@@ -23,6 +23,21 @@ enum SkyLight {
     typealias SetFrontFn = @convention(c) (UnsafePointer<ProcessSerialNumber>, UInt32, UInt32) -> Int32
     typealias PostRecordFn = @convention(c) (UnsafePointer<ProcessSerialNumber>, UnsafePointer<UInt8>) -> Int32
 
+    typealias MainConnFn = @convention(c) () -> Int32
+    typealias GetBoundsFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<CGRect>) -> Int32
+    private static let mainConnection = sym("SLSMainConnectionID", MainConnFn.self)
+    private static let getWindowBounds = sym("SLSGetWindowBounds", GetBoundsFn.self)
+    private static let cid: Int32 = mainConnection?() ?? 0
+
+    /// What the WindowServer is actually showing for `wid` (global, top-left
+    /// origin — same space as AX). ~12 µs, never touches the app. Verified to
+    /// work cross-process with SIP on (reads only).
+    static func bounds(_ wid: CGWindowID) -> CGRect? {
+        guard let getWindowBounds else { return nil }
+        var r = CGRect.zero
+        return getWindowBounds(cid, wid, &r) == 0 ? r : nil
+    }
+
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
     static let postEventRecord = sym("SLPSPostEventRecordTo", PostRecordFn.self)
 

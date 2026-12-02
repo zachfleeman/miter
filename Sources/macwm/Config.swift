@@ -260,9 +260,15 @@ struct Config {
         case "move_focus": return direction(arg.string).map(Command.focus)
         case "move_node": return direction(arg.string).map(Command.swap)
         case "resize_window_by":
-            return arg.table?["amount"]?.number.map { Command.resize(pixels: $0) }
-        case "resize_window_grow": return .resize(pixels: 50)
-        case "resize_window_shrink": return .resize(pixels: -50)
+            return arg.table?["amount"]?.number.map { Command.resize(pixels: $0, axis: nil, window: nil) }
+        case "resize_window_grow": return .resize(pixels: 50, axis: arg.string == "vertical" ? .vertical : .horizontal, window: nil)
+        case "resize_window_shrink": return .resize(pixels: -50, axis: arg.string == "vertical" ? .vertical : .horizontal, window: nil)
+        case "new_window":
+            // { new_window = "default_browser" } or
+            // { new_window = { app = "com.mitchellh.ghostty", menu = "File", item = "New Window" } }
+            if let app = arg.string { return .newWindow(app: app, menu: "File", item: "New Window") }
+            guard let t = arg.table, let app = t["app"]?.string else { return nil }
+            return .newWindow(app: app, menu: t["menu"]?.string ?? "File", item: t["item"]?.string ?? "New Window")
         case "exec":
             let argv = (arg.array ?? []).compactMap(\.string)
             return argv.isEmpty ? nil : .exec(argv)
@@ -338,8 +344,8 @@ struct Config {
             KeyBinding(key: Int64(kVK_ANSI_J), mods: mod, command: .toggleSplit, repeats: false, label: "Super+J"),
             KeyBinding(key: Int64(kVK_ANSI_T), mods: mod, command: .toggleFloat, repeats: false, label: "Super+T"),
             KeyBinding(key: Int64(kVK_ANSI_W), mods: mod, command: .close, repeats: false, label: "Super+W"),
-            KeyBinding(key: Int64(kVK_ANSI_Minus), mods: mod, command: .resize(pixels: -50), repeats: true, label: "Super+-"),
-            KeyBinding(key: Int64(kVK_ANSI_Equal), mods: mod, command: .resize(pixels: 50), repeats: true, label: "Super+="),
+            KeyBinding(key: Int64(kVK_ANSI_Minus), mods: mod, command: .resize(pixels: -50, axis: nil, window: nil), repeats: true, label: "Super+-"),
+            KeyBinding(key: Int64(kVK_ANSI_Equal), mods: mod, command: .resize(pixels: 50, axis: nil, window: nil), repeats: true, label: "Super+="),
             KeyBinding(key: Int64(kVK_ANSI_R), mods: shift, command: .retile, repeats: false, label: "Super+Shift+R"),
         ]
         return b

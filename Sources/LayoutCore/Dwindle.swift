@@ -142,6 +142,53 @@ public final class Dwindle {
         }
     }
 
+    // MARK: Resize by pixels along an axis
+
+    /// Grow `w` by `pixels` (negative shrinks) along `axis`: moves the nearest
+    /// enclosing divider of that orientation — `.horizontal` = a left/right
+    /// split (changes width), `.vertical` = a top/bottom split (height). The
+    /// ratio change is computed from that split's actual size. Returns false
+    /// if no such divider exists (e.g. a full-width window has no width to trade).
+    @discardableResult
+    public func resize(_ w: WindowID, by pixels: Double, axis: Orientation,
+                       in area: Rect, gap: Double = 0, outer: Double? = nil) -> Bool {
+        guard let root else { return false }
+        let (node, _, handled) = resize(w, pixels, axis, root, area.inset(by: outer ?? gap), gap)
+        self.root = node
+        return handled
+    }
+
+    private func resize(_ w: WindowID, _ px: Double, _ axis: Orientation, _ node: Node,
+                        _ area: Rect, _ gap: Double) -> (Node, Bool, Bool) {
+        switch node {
+        case .leaf(let x):
+            return (node, x == w, false)
+        case .split(let o, let r, let a, let b):
+            let (aRect, bRect) = childRects(o, r, area, gap)
+            let (na, aHas, aDone) = resize(w, px, axis, a, aRect, gap)
+            let (nb, bHas, bDone) = resize(w, px, axis, b, bRect, gap)
+            guard aHas || bHas else { return (node, false, false) }
+            if aDone || bDone || o != axis { return (.split(o, ratio: r, first: na, second: nb), true, aDone || bDone) }
+            let span = (o == .horizontal ? area.width : area.height) - gap
+            guard span > 0 else { return (node, true, false) }
+            let delta = (aHas ? px : -px) / span
+            return (.split(o, ratio: min(0.9, max(0.1, r + delta)), first: na, second: nb), true, true)
+        }
+    }
+
+    private func childRects(_ o: Orientation, _ r: Double, _ area: Rect, _ gap: Double) -> (Rect, Rect) {
+        switch o {
+        case .horizontal:
+            let aw = (area.width - gap) * r
+            return (Rect(x: area.x, y: area.y, width: aw, height: area.height),
+                    Rect(x: area.x + aw + gap, y: area.y, width: (area.width - gap) * (1 - r), height: area.height))
+        case .vertical:
+            let ah = (area.height - gap) * r
+            return (Rect(x: area.x, y: area.y, width: area.width, height: ah),
+                    Rect(x: area.x, y: area.y + ah + gap, width: area.width, height: (area.height - gap) * (1 - r)))
+        }
+    }
+
     // MARK: Toggle split
 
     /// Flip the orientation of the split directly containing `w`

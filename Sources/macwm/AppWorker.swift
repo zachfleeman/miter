@@ -118,7 +118,38 @@ final class AppWorker {
     private var pending: [WindowID: (rect: Rect, final: Bool)] = [:]
     private var pendingDone: [(UInt64, Int) -> Void] = []
     private var drainScheduled = false
+    private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
     private var stepsSinceFinal = 0   // queue-owned
+    private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
+
+    /// How long this app takes to apply a size change (moving average, ms).
+    /// Real apps range from ~10 ms (Ghostty) to ~100 ms (Music).
+    var resizeCostMs: Double {
+        lock.lock(); defer { lock.unlock() }
+        return resizeCostEMA
+    }
+
+    private func timedSetSize(_ el: AXUIElement, _ r: Rect) {
+        let t0 = nowNS()
+        setSize(el, r)
+        recordResizeCost(Double(nowNS() - t0) / 1e6)
+    }
+
+    private func recordResizeCost(_ ms: Double) {
+        lock.lock()
+        resizeCostEMA = resizeCostEMA == 0 ? ms : resizeCostEMA * 0.7 + ms * 0.3
+        lock.unlock()
+    }
+
+    /// Whether a frame at this origin and size lies within one display's
+    /// bounds (global, top-left origin; same space as AX).
+    static func fitsOnScreen(x: Double, y: Double, width: Double, height: Double) -> Bool {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return true }
+        let r = CGRect(x: x, y: y, width: width, height: height).insetBy(dx: 1, dy: 1)
+        return ids.prefix(Int(count)).contains { CGDisplayBounds($0).contains(r) }
+    }
 
     /// Request frames. `final` marks the resting frame (end of an animation or
     /// an unanimated layout): only finals get the delayed verify-and-retry.
@@ -136,6 +167,7 @@ final class AppWorker {
     }
 
     private func drain() {
+        runPriority()
         lock.lock()
         let batch = pending
         let dones = pendingDone
@@ -159,10 +191,26 @@ final class AppWorker {
             let eui = bool(axApp, "AXEnhancedUserInterface") == true
             if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
             for (wid, rect, el, final) in work {
+                runPriority()
                 let previous = lastApplied[wid]
-                setPosition(el, rect)
-                if previous == nil || previous!.width != rect.width || previous!.height != rect.height {
-                    setSize(el, rect)
+                let sizeChanged = previous == nil || previous!.width != rect.width || previous!.height != rect.height
+                if !sizeChanged {
+                    setPosition(el, rect)
+                } else if let p = previous, rect.width > p.width || rect.height > p.height,
+                          AppWorker.fitsOnScreen(x: p.x, y: p.y, width: rect.width, height: rect.height) {
+                    // Growing and the new size fits at the current origin: size
+                    // first, so the in-between frame overlaps instead of gapping.
+                    // (macOS caps a size set to what fits on screen at the
+                    // current origin — e.g. a window against the right edge can
+                    // only grow by the outer gap — so when it doesn't fit we
+                    // must move first.)
+                    timedSetSize(el, rect)
+                    setPosition(el, rect)
+                } else {
+                    // Shrinking, growing toward a screen edge, or first
+                    // placement: position first, then size.
+                    setPosition(el, rect)
+                    timedSetSize(el, rect)
                 }
                 lastApplied[wid] = rect
                 let g = (generation[wid] ?? 0) + 1
@@ -177,8 +225,8 @@ final class AppWorker {
         let elapsed = nowNS() - t0
         for done in dones { done(elapsed, steps) }
 
-        // Chromium silently drops rapid resizes: check resting frames once
-        // things settle and re-apply if the app ignored us.
+        // Safety net: check resting frames once things settle and re-apply if
+        // the window isn't where we put it (an app clamped or ignored a set).
         guard !finals.isEmpty else { return }
         queue.asyncAfter(deadline: .now() + 0.15) { [self] in
             for (wid, rect, el, g) in finals where generation[wid] == g {
@@ -190,6 +238,44 @@ final class AppWorker {
                 }
             }
         }
+    }
+
+    /// Fast path for a window the daemon asked for: place the element from the
+    /// "window created" event straight into its reserved slot, before the full
+    /// rescan — so it lands while the app is still showing it invisibly.
+    func placeCreated(_ el: AXUIElement, at rect: Rect, done: @escaping (WindowID?, UInt64) -> Void) {
+        let work = { [self] in
+            let t0 = nowNS()
+            var wid: CGWindowID = 0
+            guard _AXUIElementGetWindow(el, &wid) == .success, wid != 0,
+                  string(el, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String) else {
+                DispatchQueue.main.async { done(nil, nowNS() - t0) }
+                return
+            }
+            AXUIElementSetMessagingTimeout(el, AppWorker.messagingTimeout)
+            elements[wid] = el
+            setPosition(el, rect)
+            setSize(el, rect)
+            lastApplied[wid] = rect
+            let ns = nowNS() - t0
+            DispatchQueue.main.async { done(wid, ns) }
+        }
+        // Jump ahead of queued animation frames for this app's other windows.
+        lock.lock()
+        priority.append(work)
+        let schedule = !drainScheduled
+        drainScheduled = true
+        lock.unlock()
+        if schedule { queue.async { [self] in drain() } }
+    }
+
+    /// Run any urgent work (queue only). Called before and between frame writes.
+    private func runPriority() {
+        lock.lock()
+        let urgent = priority
+        priority = []
+        lock.unlock()
+        for w in urgent { w() }
     }
 
     /// Forget what we last applied (e.g. the user dragged the window), so the
@@ -213,6 +299,42 @@ final class AppWorker {
         queue.async { [self] in
             if let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
         }
+    }
+
+    private var menuItems: [String: AXUIElement] = [:]   // queue-owned cache
+
+    /// Press `menu` › `item` in this app's menu bar (e.g. File › New Window)
+    /// directly over AX — no osascript/System Events round-trip. The element
+    /// is cached; a stale one is looked up again once.
+    func pressMenuItem(menu: String, item: String, done: @escaping (Bool, UInt64) -> Void) {
+        queue.async { [self] in
+            let t0 = nowNS()
+            let key = menu + "\u{1f}" + item
+            var ok = false
+            if let cached = menuItems[key] {
+                ok = AXUIElementPerformAction(cached, kAXPressAction as CFString) == .success
+            }
+            if !ok, let el = findMenuItem(menu: menu, item: item) {
+                menuItems[key] = el
+                ok = AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+            }
+            let ns = nowNS() - t0
+            DispatchQueue.main.async { done(ok, ns) }
+        }
+    }
+
+    private func findMenuItem(menu: String, item: String) -> AXUIElement? {
+        func children(_ el: AXUIElement) -> [AXUIElement] {
+            var v: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &v) == .success else { return [] }
+            return v as? [AXUIElement] ?? []
+        }
+        var bar: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &bar) == .success,
+              let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
+        guard let barItem = children(bar as! AXUIElement).first(where: { string($0, kAXTitleAttribute) == menu }),
+              let menuEl = children(barItem).first else { return nil }
+        return children(menuEl).first { string($0, kAXTitleAttribute) == item }
     }
 
     /// Native macOS fullscreen (the window moves to its own Space).

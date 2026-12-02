@@ -10,9 +10,12 @@ enum Command {
     case zoom                     // fullscreen within gaps (Omarchy Super+Ctrl+F)
     case fullscreen               // native macOS fullscreen
     case close
-    case resize(pixels: Double)
+    case closeWindow(WindowID)
+    case resize(pixels: Double, axis: Orientation?, window: WindowID?)
+    case setFocusFollowsMouse(Bool)
     case cycle(forward: Bool)
     case exec([String])
+    case newWindow(app: String, menu: String, item: String)
     case retile
     case reload
     case dump
@@ -39,11 +42,20 @@ enum Command {
         case "float": self = .toggleFloat
         case "zoom": self = .zoom
         case "fullscreen": self = .fullscreen
-        case "close": self = .close
-        case "resize": self = .resize(pixels: p.count > 1 ? Double(p[1]) ?? 50 : 50)
+        case "close":
+            if p.count > 1, let wid = WindowID(p[1]) { self = .closeWindow(wid) } else { self = .close }
+        case "resize":   // resize <px> [width|height] [wid]
+            let px = p.count > 1 ? Double(p[1]) ?? 50 : 50
+            let axis: Orientation? = p.count > 2 ? (p[2] == "height" ? .vertical : p[2] == "width" ? .horizontal : nil) : nil
+            let wid = p.count > 3 ? WindowID(p[3]) : nil
+            self = .resize(pixels: px, axis: axis, window: wid)
+        case "ffm": self = .setFocusFollowsMouse(p.count > 1 && p[1] == "on")
         case "next": self = .cycle(forward: true)
         case "prev": self = .cycle(forward: false)
         case "exec": guard p.count > 1 else { return nil }; self = .exec(Array(p.dropFirst()))
+        case "newwindow":   // newwindow <app> [menu item…]
+            guard p.count > 1 else { return nil }
+            self = .newWindow(app: p[1], menu: "File", item: p.count > 2 ? p[2...].joined(separator: " ") : "New Window")
         case "retile": self = .retile
         case "reload": self = .reload
         case "dump": self = .dump
@@ -88,6 +100,15 @@ final class WindowManager {
     private var openedAt: [WindowID: Rect] = [:]   // where a new window first appeared
     private var ticker: DispatchSourceTimer?
     private let curve = CubicBezier.easeOutQuint
+
+    /// Apps slower than this per resize get one resize instead of a stutter.
+    static let slowResizeMs = 30.0
+
+    // Slots reserved for windows the daemon asked an app to open, keyed by
+    // bundle id. Placeholder ids sit far above real CGWindowIDs.
+    private struct Slot { let id: WindowID; let display: CGDirectDisplayID }
+    private var slots: [String: [Slot]] = [:]
+    private var nextPlaceholder: WindowID = 0xFFFF_0000
     var onConfigReload: ((Config) -> Void)?
     let verbose: Bool
 
@@ -96,7 +117,11 @@ final class WindowManager {
         self.verbose = verbose
     }
 
-    func log(_ s: @autoclosure () -> String) { if verbose { print(s()); fflush(stdout) } }
+    func log(_ s: @autoclosure () -> String) {
+        guard verbose else { return }
+        print(String(format: "[%.1f] ", Double(nowNS()) / 1e6) + s())
+        fflush(stdout)
+    }
 
     // MARK: Startup
 
@@ -195,7 +220,17 @@ final class WindowManager {
             let floating = !w.resizable || ruled
             windows[w.wid] = Managed(pid: pid, display: display.id, floating: floating)
             openedAt[w.wid] = w.frame
-            if !floating {
+            if floating, let bid = worker.bundleID, let slot = takeSlot(bid) {
+                // It opened as a floating window: give the reserved space back now.
+                trees[slot.display]?.remove(slot.id)
+                touched.insert(slot.display)
+            } else if !floating, let bid = worker.bundleID, let slot = takeSlot(bid) {
+                // The daemon reserved this window's place when it asked for it.
+                trees[slot.display]?.swap(slot.id, w.wid)
+                windows[w.wid]?.display = slot.display
+                log("  window \(w.wid) took its reserved slot")
+                touched.insert(slot.display)
+            } else if !floating {
                 trees[display.id]?.insert(w.wid, splitting: focused, in: display.visible, gap: config.innerGap)
                 touched.insert(display.id)
             }
@@ -233,7 +268,10 @@ final class WindowManager {
 
     // MARK: Layout
 
-    private func layout(_ which: Set<CGDirectDisplayID>) {
+    /// `instantFor`: windows of this app skip animation this pass (used when
+    /// reserving a slot, so the app's main thread is free when its new window
+    /// arrives — AX calls are answered on that thread).
+    private func layout(_ which: Set<CGDirectDisplayID>, instantFor instantApp: String? = nil) {
         guard !which.isEmpty else { return }
         var perApp: [pid_t: [(WindowID, Rect)]] = [:]
         for d in displays where which.contains(d.id) {
@@ -243,12 +281,35 @@ final class WindowManager {
                 frames[z] = d.visible.inset(by: config.outerGap).rounded
             }
             for (wid, rect) in frames {
+                guard let pid = windows[wid]?.pid else { continue }   // placeholder slot
                 lastFrames[wid] = rect
-                guard let pid = windows[wid]?.pid else { continue }
                 if anims[wid]?.to == rect { continue }   // already heading there
-                let from = shown[wid] ?? openedAt[wid]
-                if config.animate, config.animationDuration > 0, let from, from != rect {
-                    anims[wid] = Anim(from: from, to: rect, start: nowNS(), pid: pid)
+                // New windows go straight into their tile (Omarchy pops them in
+                // place). Sliding/resizing a brand-new window also delays its
+                // first paint: Chromium stays invisible until its size settles.
+                let isNew = openedAt[wid] != nil
+                let instant = instantApp != nil && workers[pid]?.bundleID == instantApp
+                if config.animate, config.animationDuration > 0, !isNew, !instant, var from = shown[wid], from != rect {
+                    let resizing = from.width != rect.width || from.height != rect.height
+                    if resizing, (workers[pid]?.resizeCostMs ?? 0) > WindowManager.slowResizeMs {
+                        // Slow resizer: resize once, holding whichever edge
+                        // doesn't move; only the (cheap) position animates.
+                        let rightFixed = abs((from.x + from.width) - (rect.x + rect.width)) < 1
+                        let bottomFixed = abs((from.y + from.height) - (rect.y + rect.height)) < 1
+                        from = Rect(x: rightFixed ? rect.x : from.x, y: bottomFixed ? rect.y : from.y,
+                                    width: rect.width, height: rect.height)
+                    }
+                    if from == rect {
+                        anims[wid] = nil
+                        shown[wid] = rect
+                        perApp[pid, default: []].append((wid, rect))
+                    } else {
+                        anims[wid] = Anim(from: from, to: rect, start: nowNS(), pid: pid)
+                        if resizing, from.width == rect.width, from.height == rect.height {
+                            shown[wid] = from
+                            workers[pid]?.submit([(wid, from)], final: false)   // the one resize, now
+                        }
+                    }
                 } else {
                     anims[wid] = nil
                     shown[wid] = rect
@@ -453,12 +514,23 @@ final class WindowManager {
             workers[m.pid]?.close(f)
             what = "close \(f)"
 
-        case .resize(let px):
-            guard let f = focused, let m = windows[f], !m.floating,
-                  let d = displays.first(where: { $0.id == m.display }) else { break }
-            trees[m.display]?.resize(f, by: px / d.visible.width)
+        case .closeWindow(let wid):
+            guard let m = windows[wid] else { what = "close \(wid): not managed"; break }
+            workers[m.pid]?.close(wid)
+            what = "close \(wid)"
+
+        case .resize(let px, let axis, let window):
+            guard let f = window ?? focused, let m = windows[f], !m.floating,
+                  let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] else { break }
+            // Rift's resize_window_by has no axis: try width, then height.
+            let axes: [Orientation] = axis.map { [$0] } ?? [.horizontal, .vertical]
+            let done = axes.first { tree.resize(f, by: px, axis: $0, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
             layout([m.display])
-            what = "resize \(f) by \(Int(px))px"
+            what = "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done == nil ? " (no divider)" : "")"
+
+        case .setFocusFollowsMouse(let on):
+            config.focusFollowsMouse = on
+            what = "focus follows mouse \(on ? "on" : "off")"
 
         case .cycle(let forward):
             guard let f = focused, let m = windows[f], let ids = trees[m.display]?.windowIDs,
@@ -466,6 +538,26 @@ final class WindowManager {
             let target = ids[(i + (forward ? 1 : ids.count - 1)) % ids.count]
             focus(target)
             what = "\(forward ? "next" : "prev") window → \(target) \(name(target))"
+
+        case .newWindow(let spec, let menu, let item):
+            guard let target = resolveApp(spec) else { what = "new window: can't find app \(spec)"; break }
+            let isRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).isEmpty
+            reserveSlot(for: target.bundleID, timeout: isRunning ? 1.5 : 6)
+            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).first,
+               let worker = workers[running.processIdentifier] {
+                worker.pressMenuItem(menu: menu, item: item) { [weak self] ok, ns in
+                    if ok {
+                        self?.log(String(format: "  pressed %@ › %@ in %@ (%.1f ms)", menu, item, worker.name, Double(ns) / 1e6))
+                    } else {
+                        self?.log("  \(menu) › \(item) not found in \(worker.name); opening the app")
+                        NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
+                    }
+                }
+                what = "new window: \(worker.name)"
+            } else {
+                NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
+                what = "new window: launching \(target.url.lastPathComponent)"
+            }
 
         case .exec(let argv):
             let p = Process()
@@ -484,6 +576,7 @@ final class WindowManager {
 
         case .reload:
             config = Config.load(path: config.path ?? Config.defaultPath, fallbackMod: .maskCommand)
+            resolvedApps = [:]
             onConfigReload?(config)
             layoutAll()
             what = "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
@@ -496,6 +589,57 @@ final class WindowManager {
             print("quit"); exit(0)
         }
         log(String(format: "%@  [%.0f µs hot path]", what, Double(nowNS() - t0) / 1e3))
+    }
+
+    /// Insert a placeholder where the next window of `bundleID` will go and
+    /// lay out now, so neighbours make room while the app builds its window.
+    private func reserveSlot(for bundleID: String, timeout: Double) {
+        let id = nextPlaceholder
+        nextPlaceholder &+= 1
+        let display = focused.flatMap { windows[$0]?.display } ?? displays.first?.id ?? 0
+        guard let d = displays.first(where: { $0.id == display }) else { return }
+        trees[display]?.insert(id, splitting: focused, in: d.visible, gap: config.innerGap)
+        slots[bundleID, default: []].append(Slot(id: id, display: display))
+        log("  reserved a slot for \(bundleID)")
+        layout([display], instantFor: bundleID)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self, let i = self.slots[bundleID]?.firstIndex(where: { $0.id == id }) else { return }
+            self.slots[bundleID]?.remove(at: i)
+            self.trees[display]?.remove(id)
+            self.log("  reserved slot for \(bundleID) expired")
+            self.layout([display])
+        }
+    }
+
+    private func takeSlot(_ bundleID: String) -> Slot? {
+        guard var list = slots[bundleID], !list.isEmpty else { return nil }
+        let slot = list.removeFirst()
+        slots[bundleID] = list
+        return trees[slot.display]?.contains(slot.id) == true ? slot : nil
+    }
+
+    private var resolvedApps: [String: (url: URL, bundleID: String)] = [:]
+
+    /// "default_browser", a bundle id, or an app name. Cached (a LaunchServices
+    /// lookup costs ~1.5 ms on the key path) until the config is reloaded.
+    private func resolveApp(_ spec: String) -> (url: URL, bundleID: String)? {
+        if let hit = resolvedApps[spec] { return hit }   // cleared on config reload
+        let ws = NSWorkspace.shared
+        var url: URL?
+        if spec == "default_browser" {
+            url = ws.urlForApplication(toOpen: URL(string: "https://example.com")!)
+        } else if let u = ws.urlForApplication(withBundleIdentifier: spec) {
+            url = u
+        } else if let running = ws.runningApplications.first(where: { $0.localizedName == spec }) {
+            url = running.bundleURL
+        } else {
+            let candidate = URL(fileURLWithPath: "/Applications/\(spec).app")
+            if FileManager.default.fileExists(atPath: candidate.path) { url = candidate }
+        }
+        guard let url, let bid = Bundle(url: url)?.bundleIdentifier else { return nil }
+        let hit = (url, bid)
+        resolvedApps[spec] = hit
+        return hit
     }
 
     private func focus(_ target: WindowID) {
@@ -545,11 +689,26 @@ final class WindowManager {
         worker.observer = obs
     }
 
-    fileprivate func handle(_ notification: String, worker: AppWorker) {
+    fileprivate func handle(_ notification: String, element: AXUIElement, worker: AppWorker) {
         switch notification {
         case kAXFocusedWindowChangedNotification:
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == worker.pid {
                 refreshFocus(pid: worker.pid)
+            }
+        case kAXWindowCreatedNotification:
+            if let bid = worker.bundleID, let slot = slots[bid]?.first,
+               let d = displays.first(where: { $0.id == slot.display }),
+               let rect = trees[slot.display]?.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap)[slot.id] {
+                // A window we asked for: drop it into its slot straight from
+                // the event, then register it with a normal (undebounced) rescan.
+                let t0 = nowNS()
+                worker.placeCreated(element, at: rect) { [weak self] wid, ns in
+                    self?.log(String(format: "  fast-placed window %@ in its slot: %.1f ms after the event (%.1f ms of AX)",
+                                     wid.map(String.init) ?? "?", Double(nowNS() - t0) / 1e6, Double(ns) / 1e6))
+                    self?.rescan(worker.pid)
+                }
+            } else {
+                scheduleRescan(worker.pid)
             }
         default:
             scheduleRescan(worker.pid)
@@ -562,8 +721,8 @@ private func fmt(_ r: Rect) -> String { "(\(Int(r.x)),\(Int(r.y)) \(Int(r.width)
 /// Global so the C callbacks can reach it.
 var manager: WindowManager!
 
-private let axCallback: AXObserverCallback = { _, _, notification, refcon in
+private let axCallback: AXObserverCallback = { _, element, notification, refcon in
     guard let refcon else { return }
     let worker = Unmanaged<AppWorker>.fromOpaque(refcon).takeUnretainedValue()
-    manager.handle(notification as String, worker: worker)
+    manager.handle(notification as String, element: element, worker: worker)
 }

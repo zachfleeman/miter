@@ -188,3 +188,30 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(a.lerp(to: b, 1) == b)
     #expect(a.lerp(to: b, 0.5) == Rect(x: 50, y: 25, width: 200, height: 100))
 }
+
+@Test func pixelResizeMovesNearestDividerOfThatAxis() {
+    // 1 | [2 / 3]  on 1000x800, no gaps
+    let d = Dwindle()
+    d.insert(1, splitting: nil, in: screen)
+    d.insert(2, splitting: 1, in: screen)
+    d.insert(3, splitting: 2, in: screen)
+    // Widening 3 must move the left/right divider (its grandparent), not the
+    // top/bottom split it sits in.
+    #expect(d.resize(3, by: 100, axis: .horizontal, in: screen))
+    var f = d.frames(in: screen)
+    #expect(f[1] == Rect(x: 0, y: 0, width: 400, height: 800))
+    #expect(f[3] == Rect(x: 400, y: 400, width: 600, height: 400))
+    // Making 3 taller moves its own top/bottom divider by real pixels.
+    #expect(d.resize(3, by: 100, axis: .vertical, in: screen))
+    f = d.frames(in: screen)
+    #expect(f[2] == Rect(x: 400, y: 0, width: 600, height: 300))
+    #expect(f[3] == Rect(x: 400, y: 300, width: 600, height: 500))
+}
+
+@Test func pixelResizeWithoutDividerOnAxisDoesNothing() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil, in: screen)
+    d.insert(2, splitting: 1, in: screen)   // side by side: no top/bottom divider
+    #expect(!d.resize(1, by: 100, axis: .vertical, in: screen))
+    #expect(d.frames(in: screen)[1] == Rect(x: 0, y: 0, width: 500, height: 800))
+}

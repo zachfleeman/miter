@@ -153,10 +153,17 @@ Probes: `probes/axbench.c` (100 iters, 1 s timeout), `probes/focusbench.swift`
   re-lays-out). Moves are sub-millisecond. → Workspace switches, swaps between
   equal-size tiles, and scrolling layouts should be position-only; batch
   resizes across apps in parallel; never resize when the size is unchanged.
-- **Chromium apps silently drop a size set that follows another too closely**
-  (returned success, size unchanged — Brave/Battle.net ended 8 px narrower until
-  re-set with a 150 ms settle). → After a resize, confirm via `SLSGetWindowBounds`
-  and retry; don't trust the AX return code.
+- ~~Chromium apps silently drop a size set that follows another too closely~~
+  **Corrected 2026-12-01: this was the screen-edge size clamp, not Chromium.**
+  macOS caps an AX size set so the window fits on its display *at its current
+  origin* (full display frame, not the visible frame). Both "restores" set size
+  while the window sat 8 px left of where it fit (28+1700 and 56+1672 both end
+  at 1728 = the screen edge), so the width was clamped. Verified directly: a
+  window 8 px from the right edge asked for +200 px width got +8 (to the edge);
+  the same window with room got the full +200; height clamps at the display
+  bottom the same way. → Order writes by fit: grow size-first only when the new
+  size fits at the current origin, otherwise move first; keep a delayed
+  verify-and-retry as a safety net.
 - **Transient `_AXUIElementGetWindow` failures** (err -25201) hit every app for
   ~1 min after the private-API focus runs, then cleared. → Treat id-lookup
   failure as retryable, keep cached elements.
@@ -180,3 +187,36 @@ Probes: `probes/axbench.c` (100 iters, 1 s timeout), `probes/focusbench.swift`
 
 Note: an external 4K display was connected during the session; rift re-tiled
 across both displays on restart.
+
+
+## Resize animation — edge stability (2026-12-01)
+Measured with an independent SLS watcher, focus-follows-mouse off, explicit
+window ids, fresh daemon per run. Metric: how far a window's stationary edge
+wanders during a 300 px resize animation (ideal 0).
+
+| Case | Before (position-first always / size-first always) | After (order by fit) |
+|---|---|---|
+| Brave shrinking, right edge anchored | 30–75 px wobble | 13 px max (19 frames) |
+| Brave growing toward the right screen edge | up to 75 px | 37 px max (23 frames) |
+| Ghostty, left edge anchored | 0 | 0 |
+
+A window growing toward a screen edge must move before it resizes (or the
+size gets clamped), so it tears by about one animation step per frame. Apps
+whose resizes cost >30 ms (Music: 70–114 ms per size set) get a single resize
+with the stationary edge held, instead of a stutter. Going further needs
+animating a captured image in a window we own (Screen Recording permission).
+
+## New-window placement (2026-12-01)
+The daemon reserves the new window's slot when it asks the app for it (neighbours
+make room immediately) and places the window straight from the AX
+"window created" event. Brave's event arrives ~60 ms after the keypress,
+~20–40 ms before the window becomes visible.
+
+- Placement takes 2–9 ms of AX — if Brave's main thread is idle. Animating the
+  same app's other windows at the same time pushed it to 33–41 ms (AX calls are
+  answered on the app's main thread), so that app's own windows make room in one
+  instant step.
+- Result over 4 runs: placed before visible in 2. In the other 2 Brave showed the
+  window the instant it created it, at its own position; it was visible in the
+  wrong place ~20 ms (1–2 display frames) before being moved. Nothing can move a
+  window before it exists, so that is the floor.

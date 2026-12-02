@@ -71,6 +71,17 @@ static void report(const char *name, uint64_t *s, int n, int errs) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 6 && !strcmp(argv[1], "size")) {   // size-only set, then read back
+        pid_t pid = atoi(argv[2]);
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        AXUIElementRef w = find_window(app, (CGWindowID)strtoul(argv[3], NULL, 10));
+        if (!w) return 1;
+        set_size(w, CGSizeMake(atof(argv[4]), atof(argv[5])));
+        usleep(200000);
+        CGPoint p; CGSize z; get_pos(w, &p); get_size(w, &z);
+        printf("SIZE asked %sx%s -> now (%.0f,%.0f %.0fx%.0f) right=%.0f bottom=%.0f\n", argv[4], argv[5], p.x, p.y, z.width, z.height, p.x + z.width, p.y + z.height);
+        return 0;
+    }
     if (argc >= 8 && !strcmp(argv[1], "set")) {
         pid_t pid = atoi(argv[2]);
         AXUIElementRef app = AXUIElementCreateApplication(pid);
