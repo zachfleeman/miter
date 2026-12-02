@@ -34,3 +34,6 @@ login item (`macwm service install` from build/macwm.app, after removing
 rift's), and a signing identity so rebuilds keep the Accessibility grant.
 Open: minimum-size-aware layout (apps that can't shrink overflow their tile);
 second-display behaviour untested.
+Known bug: a window put into native fullscreen (the `fullscreen` action) drops
+out of management (discovery skips AXFullScreen windows), so the same key
+can't take it back out; it has to be done from the app.

@@ -773,6 +773,7 @@ final class WindowManager {
 
         case .focusWindow(let wid):
             guard windows[wid] != nil else { what = "focus \(wid): not managed"; break }
+            if windows[wid]?.workspace == WindowManager.scratchpad, !scratchVisible { run(.toggleScratchpad) }
             focus(wid)
             what = "focus → \(wid) \(name(wid))"
 
@@ -868,7 +869,14 @@ final class WindowManager {
             }
             windows[f]?.floating = true
             windows[f]?.workspace = WindowManager.scratchpad
-            if !scratchVisible { hide(f) }
+            if !scratchVisible {
+                hide(f)
+                // Don't leave focus on a window that's now hidden.
+                let set = spaces[m.display]
+                let back = set?.lastFocused[set!.active].flatMap { $0 != f && windows[$0]?.workspace == set!.active ? $0 : nil }
+                    ?? set?.activeTree.windowIDs.first
+                if let back { focus(back) } else { focused = nil; updateBorder() }
+            }
             stateChanged()
             what = "moved \(f) \(name(f)) to the scratchpad"
 

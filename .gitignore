@@ -7,4 +7,5 @@ probes/*.o
 *.swiftmodule
 axbench
 probes/wmtool
+probes/bordertool
 build/
