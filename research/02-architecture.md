@@ -1,0 +1,59 @@
+# How macwm works
+
+Swift, SIP on. Every choice below follows from `01-findings.md`: moving other
+apps' windows is Accessibility-only and costs a round trip into the app, so
+speed comes from never waiting on an app and never asking it more than needed.
+
+## Layout core (`Sources/LayoutCore`)
+Pure value logic with unit tests: the dwindle tree (Hyprland's default: a new
+window splits the focused tile; split direction from the tile's shape, then
+fixed), directional navigation over computed frames, per-display workspaces,
+and the easing curve. No system calls.
+
+## Daemon (`Sources/macwm`)
+- **Main thread owns the model** (`WindowManager`) and never does AX I/O.
+  Handling a key is model change + frame math + enqueue: ~0.1 ms.
+- **One `AppWorker` per app**, each with its own serial queue and a 0.25 s AX
+  timeout, so a hung app only stalls itself. Frames go through a latest-wins
+  mailbox; everything else (focus, close, lookups, placement, menu presses)
+  takes an urgent lane ahead of animation frames. The drain loops until the
+  queue is empty under the lock before it stops — anything else strands work.
+- **Writes:** skip unchanged frames; position-only when the size is unchanged;
+  grow size-first only when the new size fits at the current origin, otherwise
+  move first; one EnhancedUserInterface toggle per batch; re-apply a resting
+  frame once if it didn't land (4 px slack for cell-snapping terminals).
+- **Discovery:** AX observers per app (created, destroyed, focus, moved,
+  resized, minimised) plus NSWorkspace notifications; a timed-out listing keeps
+  the app's windows and retries.
+- **Focus:** AXMain, then the private make-key call; raise only for floating or
+  zoomed windows. Focus follows mouse via a listen-only tap, refused when
+  something else is on top (ignoring the software cursor and screen-wide
+  Notification Center / Siri overlays).
+- **Input:** an active CGEventTap for keys (table lookup, swallow only bound
+  keys), a listen-only tap for mouse moves and button-up.
+- **Config:** `~/.config/macwm/config.toml` in rift's format; unsupported
+  actions are listed at startup and left unbound.
+- **New windows:** `new_window` presses File › New Window over AX, reserves the
+  window's slot at once (that app's own windows move without animation so its
+  main thread is free), and places the window straight from the AX event.
+- **Workspaces:** per display; switching tiles the incoming windows first, then
+  parks the outgoing ones at the bottom corner (position only, no animation).
+  A 2 px window of our own showing the wallpaper covers the parked sliver.
+  Activating a window on a hidden workspace shows that workspace. Quit and
+  signals restore every parked window; off-screen windows found at startup are
+  brought back.
+- **Dragging:** moved/resized events count only while the left button is down;
+  on release, a size change moves the nearest dividers, a move swaps with the
+  tile under the pointer (or moves to an empty display), else snaps back.
+- **Animation:** 303 ms easeOutQuint (Omarchy), ~120 Hz timer that runs only
+  while something moves; first frame sent with the key press. Apps slower than
+  30 ms per resize get one resize with the stationary edge held. New windows
+  and workspace switches aren't animated.
+
+## Testing
+- `swift test` — layout core.
+- `python3 probes/regress.py` — the running daemon end to end, with test
+  windows closed by id and an independent observer.
+- `probes/lagtest.py` — does animation add lag (animation on vs off).
+- Research probes: `slsprobe` (SkyLight), `axbench` (AX costs), `focusbench`
+  (focus methods).

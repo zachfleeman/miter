@@ -100,16 +100,6 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(f[2] == Rect(x: 0, y: 0, width: 500, height: 800))
 }
 
-@Test func resizeAdjustsSplitRatio() {
-    let d = Dwindle()
-    d.insert(1, splitting: nil)
-    d.insert(2, splitting: 1)
-    d.resize(1, by: 0.2)           // grow 1 to 70%
-    let f = d.frames(in: screen)
-    #expect(f[1] == Rect(x: 0, y: 0, width: 700, height: 800))
-    #expect(f[2] == Rect(x: 700, y: 0, width: 300, height: 800))
-}
-
 @Test func windowOrderIsStable() {
     let d = Dwindle()
     for i in WindowID(1)...5 { d.insert(i, splitting: i == 1 ? nil : i - 1) }
@@ -172,12 +162,6 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
         let v = e(Double(i) / 100)
         #expect(v >= prev - 1e-9)
         prev = v
-    }
-}
-
-@Test func linearBezierIsIdentity() {
-    for x in stride(from: 0.0, through: 1.0, by: 0.1) {
-        #expect(abs(CubicBezier.linear(x) - x) < 1e-4)
     }
 }
 

@@ -1,7 +1,6 @@
-// Dwindle (binary space partition) layout — the Hyprland default. Every new
-// window splits the focused leaf's area in two; the split alternates
-// orientation with depth so windows "spiral". This is a pure data structure:
-// insert/remove mutate the tree, `frames(in:)` computes geometry on demand.
+// Dwindle (binary space partition) layout, Hyprland's default: each new window
+// splits the focused window's tile in two. Pure data: insert/remove mutate the
+// tree, `frames(in:)` computes geometry on demand.
 
 public final class Dwindle {
     indirect enum Node {
@@ -115,34 +114,7 @@ public final class Dwindle {
         }
     }
 
-    // MARK: Resize a split
-
-    /// Adjust the split ratio of the parent of `w` by `delta` (clamped).
-    public func resize(_ w: WindowID, by delta: Double) {
-        guard let root else { return }
-        self.root = resize(w, by: delta, in: root).0
-    }
-
-    private func resize(_ w: WindowID, by delta: Double, in node: Node) -> (Node, Bool) {
-        switch node {
-        case .leaf(let x):
-            return (node, x == w)
-        case .split(let o, let r, let a, let b):
-            let (na, aHas) = resize(w, by: delta, in: a)
-            let (nb, bHas) = resize(w, by: delta, in: b)
-            if aHas {
-                let nr = min(0.9, max(0.1, r + delta))
-                return (.split(o, ratio: nr, first: na, second: nb), true)
-            }
-            if bHas {
-                // if w is in the second child, grow it by shrinking the ratio
-                return (.split(o, ratio: min(0.9, max(0.1, r - delta)), first: na, second: nb), true)
-            }
-            return (.split(o, ratio: r, first: na, second: nb), false)
-        }
-    }
-
-    // MARK: Resize by pixels along an axis
+    // MARK: Resize
 
     /// Grow `w` by `pixels` (negative shrinks) along `axis`: moves the nearest
     /// enclosing divider of that orientation — `.horizontal` = a left/right
@@ -207,7 +179,8 @@ public final class Dwindle {
 
     // MARK: Swap
 
-    /// Swap the positions of two windows in the tree (move/swap command).
+    /// Swap the positions of two windows. A window that isn't in this tree is
+    /// swapped in, which is how cross-display swaps work (apply to both trees).
     public func swap(_ x: WindowID, _ y: WindowID) {
         guard let root, x != y else { return }
         self.root = swap(x, y, in: root)
@@ -243,22 +216,9 @@ public final class Dwindle {
         case .leaf(let w):
             out[w] = area.rounded
         case .split(let o, let r, let a, let b):
-            switch o {
-            case .horizontal:
-                let aw = (area.width - gap) * r
-                let bw = (area.width - gap) * (1 - r)
-                let aRect = Rect(x: area.x, y: area.y, width: aw, height: area.height)
-                let bRect = Rect(x: area.x + aw + gap, y: area.y, width: bw, height: area.height)
-                frames(a, in: aRect, gap: gap, into: &out)
-                frames(b, in: bRect, gap: gap, into: &out)
-            case .vertical:
-                let ah = (area.height - gap) * r
-                let bh = (area.height - gap) * (1 - r)
-                let aRect = Rect(x: area.x, y: area.y, width: area.width, height: ah)
-                let bRect = Rect(x: area.x, y: area.y + ah + gap, width: area.width, height: bh)
-                frames(a, in: aRect, gap: gap, into: &out)
-                frames(b, in: bRect, gap: gap, into: &out)
-            }
+            let (aRect, bRect) = childRects(o, r, area, gap)
+            frames(a, in: aRect, gap: gap, into: &out)
+            frames(b, in: bRect, gap: gap, into: &out)
         }
     }
 }

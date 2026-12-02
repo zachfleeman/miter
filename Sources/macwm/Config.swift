@@ -264,6 +264,7 @@ struct Config {
             case "next_workspace": return .stepWorkspace(forward: true, skipEmpty: false)
             case "prev_workspace": return .stepWorkspace(forward: false, skipEmpty: false)
             case "switch_to_last_workspace": return .lastWorkspace
+            case "swallow": return .swallow
             default: return nil
             }
         }
@@ -293,6 +294,8 @@ struct Config {
             return .newWindow(app: app, menu: t["menu"]?.string ?? "File", item: t["item"]?.string ?? "New Window")
         case "exec":
             let argv = (arg.array ?? []).compactMap(\.string)
+            // rift configs swallow a key with exec /usr/bin/true; no process needed.
+            if argv == ["/usr/bin/true"] { return .swallow }
             return argv.isEmpty ? nil : .exec(argv)
         default: return nil
         }

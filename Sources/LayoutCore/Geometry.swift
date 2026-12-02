@@ -1,6 +1,5 @@
-// Pure geometry value types. Deliberately independent of CoreGraphics so the
-// engine can be tested and reasoned about without any system frameworks; the
-// daemon converts to/from CGRect at the boundary.
+// Geometry value types, independent of CoreGraphics so the layout engine needs
+// no system frameworks. Coordinates are AX-style: top-left origin.
 
 public struct Rect: Equatable, Sendable {
     public var x: Double
@@ -20,7 +19,7 @@ public struct Rect: Equatable, Sendable {
     public var maxX: Double { x + width }
     public var maxY: Double { y + height }
 
-    /// Shrinks the rect inward by `gap` on every side (used for inner gaps).
+    /// Shrinks the rect inward by `gap` on every side.
     public func inset(by gap: Double) -> Rect {
         Rect(x: x + gap, y: y + gap,
              width: max(0, width - 2 * gap),
@@ -36,8 +35,6 @@ public struct Rect: Equatable, Sendable {
 
 public enum Direction: Sendable {
     case left, right, up, down
-
-    var isHorizontal: Bool { self == .left || self == .right }
 }
 
 public enum Orientation: Sendable {

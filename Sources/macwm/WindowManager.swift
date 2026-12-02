@@ -21,6 +21,7 @@ enum Command {
     case focusWindow(WindowID)
     case cycle(forward: Bool)
     case exec([String])
+    case swallow                  // consume the key, do nothing
     case newWindow(app: String, menu: String, item: String)
     case retile
     case reload
@@ -96,9 +97,9 @@ struct Managed {
     var workspace: Int = 0
 }
 
-/// Owns the model. Main thread only. Never performs AX I/O itself — every
-/// app call goes through that app's `AppWorker` queue — so a key press is
-/// model mutation + frame math + enqueue, measured in microseconds.
+/// Owns the model. Main thread only, and never does AX I/O itself: every app
+/// call goes through that app's `AppWorker` queue, so handling a key is model
+/// mutation, frame math and an enqueue.
 final class WindowManager {
     private(set) var config: Config
     private(set) var workers: [pid_t: AppWorker] = [:]
@@ -332,9 +333,8 @@ final class WindowManager {
                 if dragging.contains(wid) { lastFrames[wid] = rect; continue }   // don't fight the user
                 lastFrames[wid] = rect
                 if anims[wid]?.to == rect { continue }   // already heading there
-                // New windows go straight into their tile (Omarchy pops them in
-                // place). Sliding/resizing a brand-new window also delays its
-                // first paint: Chromium stays invisible until its size settles.
+                // New windows go straight into their tile, like Omarchy. Animating
+                // a brand-new window also delays its first paint in some apps.
                 let isNew = openedAt[wid] != nil
                 let instant = instantApp != nil && workers[pid]?.bundleID == instantApp
                 if animated, config.animate, config.animationDuration > 0, !isNew, !instant, var from = shown[wid], from != rect {
@@ -605,8 +605,6 @@ final class WindowManager {
         case .swap(let dir):
             guard let f = focused, let fm = windows[f], !fm.floating,
                   let target = neighbor(dir), let tm = windows[target], !tm.floating else { what = "swap: nothing"; break }
-            // Dwindle.swap rewrites whichever of the two leaves a tree holds,
-            // so applying it to both trees also handles cross-display swaps.
             trees[fm.display]?.swap(f, target)
             if tm.display != fm.display { trees[tm.display]?.swap(f, target) }
             windows[f]?.display = tm.display
@@ -723,6 +721,9 @@ final class WindowManager {
                 NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
                 what = "new window: launching \(target.url.lastPathComponent)"
             }
+
+        case .swallow:
+            return
 
         case .exec(let argv):
             let p = Process()
@@ -858,9 +859,8 @@ final class WindowManager {
         return "moved \(f) \(name(f)) to workspace \(j + 1)\(follow ? " and followed" : "")"
     }
 
-    /// Park a window just off the display's bottom corner. macOS keeps part of
-    /// a title bar on screen (Ghostty: a 1 px column; strict AppKit apps up to
-    /// 40×32 px), so it's the corner, not anywhere further away.
+    /// Park a window just off the display's bottom corner. macOS won't move a
+    /// title bar fully off-screen, so a sliver stays (see ParkingCovers).
     private func hide(_ wid: WindowID) {
         guard let m = windows[wid], let d = displays.first(where: { $0.id == m.display }) else { return }
         anims[wid] = nil
@@ -909,9 +909,8 @@ final class WindowManager {
         covers.update(displays: displays, parked: parked) { [unowned self] d in self.leftCorner(d) }
     }
 
-    /// After parking, check how much of each parked window macOS left visible.
-    /// Most apps leave a 1 px column (covered); strict ones up to 40 px, which
-    /// can't be covered without hiding the corner of the active tiled window.
+    /// Log parked windows that show more than the cover hides; covering more
+    /// would hide the corner of the active tiled window.
     private func checkParkedExposure(_ wids: [WindowID]) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self else { return }
@@ -927,9 +926,9 @@ final class WindowManager {
     }
 
     private func focusDesktop() {
-        // Nothing to focus on this workspace: hand keyboard focus to Finder
-        // (the desktop) so typing doesn't go to a parked window.
-        // Activation blocks for a few ms: do it right after the command.
+        // Nothing to focus here: give keyboard focus to Finder so typing can't
+        // land in a parked window. Activation blocks briefly, so do it after
+        // the command.
         DispatchQueue.main.async {
             NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
         }
@@ -980,10 +979,10 @@ final class WindowManager {
 
     private var resolvedApps: [String: (url: URL, bundleID: String)] = [:]
 
-    /// "default_browser", a bundle id, or an app name. Cached (a LaunchServices
-    /// lookup costs ~1.5 ms on the key path) until the config is reloaded.
+    /// "default_browser", a bundle id, or an app name. Cached until the config
+    /// is reloaded: the LaunchServices lookup is slow for the key path.
     private func resolveApp(_ spec: String) -> (url: URL, bundleID: String)? {
-        if let hit = resolvedApps[spec] { return hit }   // cleared on config reload
+        if let hit = resolvedApps[spec] { return hit }
         let ws = NSWorkspace.shared
         var url: URL?
         if spec == "default_browser" {
@@ -1005,12 +1004,8 @@ final class WindowManager {
     private func focus(_ target: WindowID) {
         focused = target
         if let m = windows[target] {
-            // Tiled windows don't overlap, so no raise needed — unless a
-            // window on that display is zoomed over the others.
-            let t0 = nowNS()
-            workers[m.pid]?.focus(target, raise: m.floating || zoomed[m.display] != nil) { [weak self] in
-                self?.log(String(format: "  focus reached %@ after %.1f ms", self?.name(target) ?? "?", Double(nowNS() - t0) / 1e6))
-            }
+            // Tiled windows don't overlap, so no raise unless one is zoomed.
+            workers[m.pid]?.focus(target, raise: m.floating || zoomed[m.display] != nil)
         }
     }
 

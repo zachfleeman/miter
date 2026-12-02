@@ -1,9 +1,9 @@
 import AppKit
 import LayoutCore
 
-/// Covers the sliver macOS leaves visible of a parked window (most apps: a
-/// 1 px column, 32 px tall, at the display's bottom corner) with a thin window
-/// of our own showing the desktop wallpaper behind it. The wallpaper comes from
+/// Covers the sliver macOS leaves visible of a parked window (usually a 1 px
+/// column, 32 px tall, at the display's bottom corner) with a thin window of
+/// our own showing the desktop wallpaper behind it. The wallpaper comes from
 /// the wallpaper image file, laid out the way macOS draws it — no screen capture.
 /// The strip sits inside the outer gap, so it never covers a tiled window.
 final class ParkingCovers {
@@ -38,10 +38,8 @@ final class ParkingCovers {
         }
     }
 
-    /// Show a cover on each display in `parked`, hide the rest.
-    /// `corner(d)` says which bottom corner that display parks into.
-    /// Fade covers in on displays in `parked`, out elsewhere. Windows stay put
-    /// (ordering a window in/out costs a WindowServer round trip; alpha doesn't).
+    /// Fade covers in on displays in `parked`, out elsewhere. The windows stay
+    /// ordered in: ordering in/out costs a WindowServer round trip, alpha doesn't.
     func update(displays: [Display], parked: Set<CGDirectDisplayID>, leftCorner: @escaping (Display) -> Bool) {
         prepare(displays: displays, leftCorner: leftCorner)   // no-op unless a display is new
         for d in displays {

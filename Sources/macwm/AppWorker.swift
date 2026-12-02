@@ -28,7 +28,7 @@ final class AppWorker {
     // Main-thread-owned.
     var observer: AXObserver?
 
-    /// Short timeout: a frozen app gives up after 0.25 s (measured exact).
+    /// A frozen app costs its own queue at most this long per AX call.
     static let messagingTimeout: Float = 0.25
 
     init(app: NSRunningApplication) {
@@ -44,10 +44,8 @@ final class AppWorker {
 
     // MARK: Discovery
 
-    /// Enumerate this app's tileable windows on the worker queue; deliver the
-    /// result on main. Element handles are cached (first contact costs 20–40 ms).
-    /// Delivers `nil` when the app didn't answer (timeout / hung): that means
-    /// "unknown", and must not be mistaken for "all windows closed".
+    /// Enumerate this app's tileable windows and deliver them on main. Delivers
+    /// `nil` when the app didn't answer: that means "unknown", not "no windows".
     func discover(_ done: @escaping ([DiscoveredWindow]?, WindowID?) -> Void) {
         urgent { [self] in
             var found: [DiscoveredWindow] = []
@@ -61,7 +59,7 @@ final class AppWorker {
             if err == .success, let wins = value as? [AXUIElement] {
                 for w in wins {
                     var wid: CGWindowID = 0
-                    // Lookup can fail transiently (seen after focus storms): skip, a later rescan picks it up.
+                    // Can fail transiently; a later rescan picks the window up.
                     guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { continue }
                     if roleTimedOut(w) {
                         DispatchQueue.main.async { done(nil, nil) }
@@ -109,11 +107,9 @@ final class AppWorker {
 
     // MARK: Applying frames
 
-    // Mailbox: callers (main thread, animation ticks) overwrite the desired
-    // frame per window; the queue drains whatever is newest when it gets to
-    // it. A fast app sees every animation frame; a slow resizer (15–20 ms per
-    // size set) sees fewer, larger steps instead of falling behind — and the
-    // final frame always lands.
+    // Mailbox: callers overwrite the desired frame per window and the queue
+    // applies whatever is newest when it gets there, so a slow app gets fewer,
+    // larger steps instead of falling behind, and the final frame always lands.
     private let lock = NSLock()
     private var pending: [WindowID: (rect: Rect, final: Bool)] = [:]
     private var pendingDone: [(UInt64, Int) -> Void] = []
@@ -123,7 +119,6 @@ final class AppWorker {
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
 
     /// How long this app takes to apply a size change (moving average, ms).
-    /// Real apps range from ~10 ms (Ghostty) to ~100 ms (Music).
     var resizeCostMs: Double {
         lock.lock(); defer { lock.unlock() }
         return resizeCostEMA
@@ -132,17 +127,13 @@ final class AppWorker {
     private func timedSetSize(_ el: AXUIElement, _ r: Rect) {
         let t0 = nowNS()
         setSize(el, r)
-        recordResizeCost(Double(nowNS() - t0) / 1e6)
-    }
-
-    private func recordResizeCost(_ ms: Double) {
+        let ms = Double(nowNS() - t0) / 1e6
         lock.lock()
         resizeCostEMA = resizeCostEMA == 0 ? ms : resizeCostEMA * 0.7 + ms * 0.3
         lock.unlock()
     }
 
-    /// Whether a frame at this origin and size lies within one display's
-    /// bounds (global, top-left origin; same space as AX).
+    /// Whether a frame at this origin and size lies within one display.
     static func fitsOnScreen(x: Double, y: Double, width: Double, height: Double) -> Bool {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
@@ -166,10 +157,9 @@ final class AppWorker {
         if schedule { queue.async { [self] in drain() } }
     }
 
-    /// Queue only. Keeps going until it finds nothing left under the lock, and
-    /// only then clears `drainScheduled` — so work added while a job is running
-    /// (urgent placement during a slow focus read, say) is never stranded until
-    /// some later event happens to schedule another drain.
+    /// Queue only. Loops until it finds nothing left under the lock, and only
+    /// then clears `drainScheduled`: work added while a job runs must not be
+    /// stranded waiting for some later event to schedule another drain.
     private func drain() {
         while true {
             lock.lock()
@@ -201,8 +191,8 @@ final class AppWorker {
             return (wid, req.rect, el, req.final)
         }
         if !work.isEmpty {
-            // Position-only when the size didn't change (resize ≈ 100× a move),
-            // one EnhancedUserInterface toggle per drain.
+            // Position-only when the size is unchanged (a resize makes the app
+            // re-lay-out; a move doesn't). One EnhancedUserInterface toggle per drain.
             let eui = bool(axApp, "AXEnhancedUserInterface") == true
             if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
             for (wid, rect, el, final) in work {
@@ -213,12 +203,10 @@ final class AppWorker {
                     setPosition(el, rect)
                 } else if let p = previous, rect.width > p.width || rect.height > p.height,
                           AppWorker.fitsOnScreen(x: p.x, y: p.y, width: rect.width, height: rect.height) {
-                    // Growing and the new size fits at the current origin: size
+                    // Growing, and the new size fits at the current origin: size
                     // first, so the in-between frame overlaps instead of gapping.
-                    // (macOS caps a size set to what fits on screen at the
-                    // current origin — e.g. a window against the right edge can
-                    // only grow by the outer gap — so when it doesn't fit we
-                    // must move first.)
+                    // macOS caps a size set to what fits on screen at the current
+                    // origin, so when it doesn't fit we must move first.
                     timedSetSize(el, rect)
                     setPosition(el, rect)
                 } else {
@@ -240,14 +228,13 @@ final class AppWorker {
         let elapsed = nowNS() - t0
         for done in dones { done(elapsed, steps) }
 
-        // Safety net: check resting frames once things settle and re-apply if
-        // the window isn't where we put it (an app clamped or ignored a set).
+        // Re-apply resting frames that didn't land (an app clamped or ignored a set).
         guard !finals.isEmpty else { return }
         queue.asyncAfter(deadline: .now() + 0.15) { [self] in
             for (wid, rect, el, g) in finals where generation[wid] == g {
                 guard let actual = frame(of: el) else { continue }
-                // 4 px slack: terminals snap their size to whole cells (Ghostty
-                // lands on 1670x920 for 1668x918), and fighting that wiggles.
+                // 4 px slack: terminals snap their size to whole cells, and
+                // fighting that makes the window wiggle.
                 if abs(actual.width - rect.width) > 4 || abs(actual.height - rect.height) > 4
                     || abs(actual.x - rect.x) > 4 || abs(actual.y - rect.y) > 4 {
                     setPosition(el, rect)
@@ -257,9 +244,8 @@ final class AppWorker {
         }
     }
 
-    /// Fast path for a window the daemon asked for: place the element from the
-    /// "window created" event straight into its reserved slot, before the full
-    /// rescan — so it lands while the app is still showing it invisibly.
+    /// Place a window the daemon asked for straight from its "window created"
+    /// event into the reserved slot, ahead of the full rescan.
     func placeCreated(_ el: AXUIElement, at rect: Rect, done: @escaping (WindowID?, UInt64) -> Void) {
         let work = { [self] in
             let t0 = nowNS()
@@ -280,9 +266,8 @@ final class AppWorker {
         urgent(work)
     }
 
-    /// Run `work` on this app's queue ahead of any queued animation frames.
-    /// Everything except animation frames goes through here, so a focus,
-    /// close, lookup or placement never waits behind a resize animation.
+    /// Run `work` on this app's queue ahead of queued animation frames.
+    /// Everything except animation frames goes through here.
     func urgent(_ work: @escaping () -> Void) {
         lock.lock()
         priority.append(work)
@@ -301,20 +286,17 @@ final class AppWorker {
         for w in urgent { w() }
     }
 
-    /// Forget what we last applied (e.g. the user dragged the window), so the
-    /// next layout pass rewrites it.
+    /// Forget what we last applied, so the next layout pass rewrites the window.
     func invalidate(_ wid: WindowID) {
         urgent { [self] in lastApplied[wid] = nil }
     }
 
     // MARK: Focus / actions
 
-    func focus(_ wid: WindowID, raise: Bool, delivered: (() -> Void)? = nil) {
+    func focus(_ wid: WindowID, raise: Bool) {
         urgent { [self] in
-            if let delivered { DispatchQueue.main.async(execute: delivered) }
-            // Mark it the app's main window first: the private make-key call
-            // brings the app forward but doesn't switch between two windows of
-            // the same app on its own (verified with two Ghostty windows).
+            // AXMain first: the make-key call brings the app forward but doesn't
+            // switch between two windows of the same app on its own.
             if let el = elements[wid] {
                 AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue)
             }
@@ -333,9 +315,8 @@ final class AppWorker {
 
     private var menuItems: [String: AXUIElement] = [:]   // queue-owned cache
 
-    /// Press `menu` › `item` in this app's menu bar (e.g. File › New Window)
-    /// directly over AX — no osascript/System Events round-trip. The element
-    /// is cached; a stale one is looked up again once.
+    /// Press `menu` › `item` in this app's menu bar (e.g. File › New Window).
+    /// The element is cached; a stale one is looked up again once.
     func pressMenuItem(menu: String, item: String, done: @escaping (Bool, UInt64) -> Void) {
         urgent { [self] in
             let t0 = nowNS()

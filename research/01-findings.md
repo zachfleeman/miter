@@ -1,0 +1,88 @@
+# What macOS allows a window manager (macOS 27, SIP on)
+
+Measured on this machine (macOS 27.2.1, Apple silicon) with the probes in
+`probes/`. "Independent observer" means a separate process reading the
+WindowServer, never the process that made the change.
+
+## Moving and resizing other apps' windows: Accessibility only
+- **SkyLight (SLS) writes to another app's window are silently ignored**:
+  `SLSMoveWindow`, transaction moves, `SLSSetWindowAlpha`, `SLSSetWindowLevel`
+  return success, but an independent observer sees nothing change (checked
+  during a 3 s hold, so it isn't a revert-on-exit). The calling process reads
+  back its own requested value, so same-process readback can't be trusted.
+  `SLSOrderWindow` fails outright. SLS writes do work on the daemon's own
+  windows.
+- **SLS reads work across processes:** `SLSGetWindowBounds` ~12 µs,
+  `SLSGetActiveSpace` ~40 ns, `CGWindowListCopyWindowInfo` ~0.3 ms (on-screen)
+  to ~0.9 ms (all).
+- **Accessibility moves land.** Costs per call:
+
+  | | set position | set size |
+  |---|---|---|
+  | idle test app | 46 µs | 152 µs |
+  | Finder | 118 µs | 15.8 ms |
+  | Brave (Chromium) | 270 µs | 14.8 ms |
+  | Battle.net (CEF) | 455 µs | 20.6 ms |
+  | Music | 20–80 ms | 70–114 ms |
+
+  A resize makes the app re-lay-out, so it costs ~100× a move. First contact
+  with an app (create element, list windows, match ids) costs 20–40 ms: cache
+  the elements.
+- **Size sets are clamped to fit the display at the window's current origin**
+  (the full display frame, not the visible frame). Asked for +200 px width 8 px
+  from the right edge, a window got +8. Growing toward a screen edge therefore
+  has to move first, then resize.
+- **Messaging timeout** (`AXUIElementSetMessagingTimeout`) is honoured exactly
+  (0.25 s → 0.253 s against a frozen app). The macOS 27 default is ~1.5 s.
+  A timeout means "the app didn't answer", not "no windows".
+- **AX calls are answered on the app's main thread**, so an app busy resizing
+  one window answers slowly about its others.
+
+## Focus
+- The private make-key call (`_SLPSSetFrontProcessWithOptions` + two
+  `SLPSPostEventRecordTo`) gets an app frontmost fastest (~19 ms, tight spread)
+  but doesn't reliably raise, and **doesn't switch between two windows of the
+  same app** on its own. Setting `AXMain` on the target first fixes that.
+- AX raise + `activate()`: ~21–28 ms to frontmost. rift's sequence (AXMain →
+  make-key → AXRaise, all synchronous) blocked ~28 ms.
+- An app can't activate another app unless it is frontmost itself; making an
+  app frontmost over AX (`AXFrontmost`) works.
+
+## Hiding windows (workspaces)
+- Native Spaces can't be assigned with SIP on (no API; Apple DTS confirms), so
+  workspaces park windows off-screen.
+- macOS keeps part of a titled window on screen: Ghostty accepts x = right edge
+  − 1 but y is clamped to keep 32 px of title bar, leaving a 1 × 32 px strip;
+  a strict AppKit test window kept 40 × 32 px. Parking one window per app
+  costs one position change; a whole workspace switches in ~20 ms.
+
+## New windows
+- The AX "window created" event arrives before the window is listed by the
+  WindowServer. Brave keeps a new window invisible for ~30 ms; Ghostty shows
+  it at once at its own default spot. Placing from the event takes 15–20 ms,
+  so some apps show the window for 1–2 frames before it lands.
+- Pressing File › New Window over AX takes ~3 ms; the same through osascript
+  and System Events took ~340 ms.
+
+## Overlays that look like they cover everything
+- While a notification banner shows, Notification Center owns a layer-23
+  window covering the **whole display** (Siri does the same); it's click-through.
+- When macOS draws the cursor in software, a WindowServer "Cursor" window sits
+  under the pointer at the top layer.
+
+## Animation
+- Each frame of a resize animation is a request the app redraws on its own
+  schedule: fast apps manage ~50–60 steps per second, Music ~3 per 300 ms.
+  Latest-wins delivery keeps slow apps from falling behind.
+- Pacing each app to its own rate on the display link measured closer to the
+  curve but looked inconsistent (neighbours moved out of step), so it was
+  reverted. Animating captured window images (how Hyprland does it, as the
+  compositor) was rejected: capturing other apps' windows is a privacy cost.
+
+## Power
+- The daemon holds no power assertions; idle it uses 0 % CPU with no wakeups,
+  and the display sleeps normally with it running.
+
+## Open questions
+- Music once stopped exposing its window over AX after being tiled below its
+  980 px minimum width. Not yet reproduced.

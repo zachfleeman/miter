@@ -11,7 +11,6 @@ public struct CubicBezier: Sendable {
 
     /// Omarchy's window curve: `easeOutQuint`, (0.23, 1), (0.32, 1).
     public static let easeOutQuint = CubicBezier(0.23, 1, 0.32, 1)
-    public static let linear = CubicBezier(0, 0, 1, 1)
 
     private func coord(_ t: Double, _ p1: Double, _ p2: Double) -> Double {
         let u = 1 - t

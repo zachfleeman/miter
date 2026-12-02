@@ -1,6 +1,5 @@
-// Directional focus — the most-used Omarchy/Hyprland action (Super+hjkl).
-// Pure geometry over already-computed frames: no tree walk, no I/O. This is the
-// hot path that must feel instant, so it is just arithmetic over a small dict.
+// Directional focus (Omarchy: Super+arrows): pure arithmetic over the frames
+// already computed for the visible tiles.
 
 public enum Navigation {
     /// The window to focus when moving `direction` from `current`, or nil if

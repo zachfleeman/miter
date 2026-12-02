@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """lagtest — does animation add lag? Measures, from when the daemon handles a
 command: first visible change, 90% of the motion done, and final frame landed,
-for every window that moves. Compares animation on vs off, rapid repeated
-presses, and focusing a window of an app that is mid-animation.
+for every window that moves. Compares animation on vs off, and rapid repeated
+presses.
 
 Run from the repo root with the daemon built. Uses probes/slsprobe (independent
 WindowServer watcher) and probes/helper --slow-resize (a Music-like slow app).
@@ -108,15 +108,6 @@ def main():
                   f"({frames[-1][0] - presses[0]:6.1f} ms after the first; {len(presses)} presses over {presses[-1] - presses[0]:.0f} ms)")
     time.sleep(1); ctl("resize", -320, "width", ghostty); time.sleep(1)
 
-    print("\n### focus a window of an app that is mid-animation")
-    for anim in ("on", "off"):
-        ctl("animate", anim); time.sleep(0.2)
-        n0 = len(log_lines())
-        ctl("resize", 200, "height", helper[0]); time.sleep(0.03); ctl("focus", helper[1])
-        time.sleep(1.2)
-        got = [l for l in log_lines()[n0:] if "focus reached" in l]
-        print(f"    animation {anim:3}: " + (re.sub(r"^\[[\d.]+\]\s+", "", got[-1]) if got else "no focus log"))
-        ctl("resize", -200, "height", helper[0]); time.sleep(1)
 
     ctl("animate", "on"); ctl("ffm", "on")
     for w in helper: ctl("close", w)
