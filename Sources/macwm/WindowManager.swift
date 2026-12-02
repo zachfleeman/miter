@@ -164,7 +164,9 @@ final class WindowManager {
     /// Called (just after a change, off the hot path) with the focused
     /// display's active workspace and the workspaces that have windows.
     var onWorkspacesChanged: ((Int, [Int]) -> Void)?
-    private var saved = SavedState.load()
+    /// What the previous run saved; read-only, so apps that answer late still
+    /// find their windows' workspaces.
+    private let restored = SavedState.load()
     private var savePending = false
     let verbose: Bool
 
@@ -185,7 +187,7 @@ final class WindowManager {
         displays = WindowManager.readDisplays()
         for d in displays {
             let set = WorkspaceSet(count: config.workspaceCount)
-            if let a = saved.active[String(d.id)] { set.activate(a) }
+            if let a = restored.active[String(d.id)] { set.activate(a) }
             spaces[d.id] = set
         }
         covers.prepare(displays: displays) { [unowned self] d in self.leftCorner(d) }
@@ -290,7 +292,7 @@ final class WindowManager {
             // Seen before this restart? Put it back on its workspace.
             var home = display
             var workspace = spaces[display.id]?.active ?? 0
-            if let place = saved.place(of: w.wid), let d = displays.first(where: { $0.id == place.display }),
+            if let place = restored.place(of: w.wid, pid: pid), let d = displays.first(where: { $0.id == place.display }),
                let set = spaces[d.id], (0..<set.count).contains(place.workspace) {
                 home = d
                 workspace = place.workspace
@@ -1119,9 +1121,14 @@ final class WindowManager {
 
     private func currentState() -> SavedState {
         var s = SavedState()
-        for (wid, m) in windows { s.windows[String(wid)] = .init(display: m.display, workspace: m.workspace) }
+        // Keep entries for windows whose apps haven't answered yet this run.
+        for (key, place) in restored.windows where workers[place.pid] != nil || NSRunningApplication(processIdentifier: place.pid) != nil {
+            s.windows[key] = place
+        }
+        for (wid, m) in windows {
+            s.windows[String(wid)] = .init(display: m.display, workspace: m.workspace, pid: m.pid)
+        }
         for (d, set) in spaces { s.active[String(d)] = set.active }
-        saved = s
         return s
     }
 
@@ -1154,7 +1161,7 @@ final class WindowManager {
     /// Ctrl-C, or the emergency key) never strands windows off-screen.
     func restoreAndExit() -> Never {
         currentState().save()
-        border?.show(around: nil, above: 0)
+        border?.show(around: nil)
         covers.hideAll()
         let group = DispatchGroup()
         for (id, set) in spaces {
@@ -1204,18 +1211,22 @@ final class WindowManager {
     }
 
     /// Move the border to the focused window's resting frame, just after the
-    /// command. A window still animating gets it when it lands (see tick).
+    /// command. While that window animates the border stays put and moves when
+    /// it lands (see tick), rather than blinking off.
     private func updateBorder() {
         guard let border else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            guard let f = self.focused, let m = self.windows[f], self.anims[f] == nil,
+            guard let f = self.focused, let m = self.windows[f],
                   m.workspace == self.spaces[m.display]?.active || (m.workspace == WindowManager.scratchpad && self.scratchVisible)
-            else { border.show(around: nil, above: 0); return }
+            else { border.show(around: nil); return }
+            if self.anims[f] != nil { return }
             let frame = self.lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
                 ?? self.shown[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
                 ?? SkyLight.bounds(f)
-            border.show(around: frame, above: f)
+            let t0 = nowNS()
+            border.show(around: frame)
+            self.log(String(format: "  border placed in %.2f ms", Double(nowNS() - t0) / 1e6))
         }
     }
 

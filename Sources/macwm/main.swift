@@ -1,5 +1,5 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 
 // macwm              run the daemon with ~/.config/macwm/config.toml
 //                    (rift's config format; without one, Omarchy's keys with Cmd as Super)
@@ -9,6 +9,7 @@ import ApplicationServices
 //                    `macwm ctl focus left`, `macwm ctl dump`, `macwm ctl quit`
 // macwm service install|uninstall|start|stop|status   login item (from macwm.app)
 
+setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered, so a log file shows lines as they happen
 var signalSources: [DispatchSourceSignal] = []
 let commandNotification = Notification.Name("dev.macwm.command")
 let args = Array(CommandLine.arguments.dropFirst())
@@ -26,10 +27,15 @@ if args.first == "ctl" {
     exit(0)
 }
 
-guard AXIsProcessTrusted() else {
-    print("macwm needs Accessibility permission for the app that launches it "
-        + "(System Settings → Privacy & Security → Accessibility).")
-    exit(1)
+// Without Accessibility permission, ask for it and wait (exiting would make a
+// launch agent restart us in a loop).
+if !AXIsProcessTrusted() {
+    print("macwm needs Accessibility permission (System Settings → Privacy & Security → "
+        + "Accessibility). Waiting for it…")
+    let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(prompt)
+    while !AXIsProcessTrusted() { sleep(1) }
+    print("permission granted")
 }
 
 var fallbackMod: CGEventFlags = .maskCommand

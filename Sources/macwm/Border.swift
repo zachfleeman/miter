@@ -1,8 +1,7 @@
 import AppKit
 
 /// Omarchy's active-window border: a gradient outline drawn by a window of our
-/// own just outside the focused window and ordered directly above it, so
-/// windows stacked over the focused one still cover it.
+/// own just outside the focused window, in the gap, so it covers no tile.
 @MainActor
 final class Border {
     private let window: NSWindow
@@ -20,6 +19,11 @@ final class Border {
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
+        // One layer above normal windows: always on top of tiles without an
+        // ordering call per focus change (ordering a background app's window
+        // above the active app's doesn't take effect, and AppKit's blocks ~7 ms).
+        // Floating panels and menus sit higher and still cover it.
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)
         window.collectionBehavior = [.ignoresCycle, .stationary, .fullScreenAuxiliary]
         let v = NSView()
         v.wantsLayer = true
@@ -36,9 +40,10 @@ final class Border {
         v.layer?.addSublayer(gradient)
     }
 
-    /// Outline `frame` (AX coordinates) and sit just above window `wid`; nil hides.
-    func show(around frame: CGRect?, above wid: CGWindowID) {
-        guard let frame else { window.orderOut(nil); return }
+    /// Outline `frame` (AX coordinates); nil hides. Hidden by alpha, not
+    /// ordered out, so showing never waits on the WindowServer.
+    func show(around frame: CGRect?) {
+        guard let frame else { window.alphaValue = 0; return }
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let outer = frame.insetBy(dx: -width, dy: -width)
         let appKit = NSRect(x: outer.minX, y: primaryHeight - outer.maxY, width: outer.width, height: outer.height)
@@ -52,6 +57,7 @@ final class Border {
                                cornerWidth: radius, cornerHeight: radius, transform: nil)
         }
         CATransaction.commit()
-        window.order(.above, relativeTo: Int(wid))
+        if !window.isVisible { window.orderFrontRegardless() }
+        window.alphaValue = 1
     }
 }

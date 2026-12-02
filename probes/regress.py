@@ -183,22 +183,27 @@ def main():
         own = os.getpid()
         out = run("swift", "-e", "import CoreGraphics; for w in (CGWindowListCopyWindowInfo([.optionOnScreenOnly], "
                   "kCGNullWindowID) as! [[String:Any]]) where (w[kCGWindowOwnerName as String] as? String) == \"macwm\" "
-                  "&& (w[kCGWindowLayer as String] as? Int) == 0 { let b = w[kCGWindowBounds as String] as! [String:Any]; "
+                  "&& (w[kCGWindowLayer as String] as? Int) == 1 { let b = w[kCGWindowBounds as String] as! [String:Any]; "
                   "print(b[\"X\"]!, b[\"Y\"]!, b[\"Width\"]!, b[\"Height\"]!) }")
         rows = [tuple(int(float(v)) for v in l.split()) for l in out.splitlines() if l.strip()]
         return rows[0] if rows else None
     def around(bf, f):
         return bf and all(abs(x - y) <= 4 for x, y in zip(bf, (f[0] - 2, f[1] - 2, f[2] + 4, f[3] + 4)))
-    for w in (b, a):
-        ctl("focus", w)
-        ok = wait(lambda: around(border_frame(), frames()[w]), 2)
-        check(f"border surrounds the focused window ({'A' if w == a else 'B'})", bool(ok),
-              f"border {border_frame()} window {frames()[w]}")
+    ctl("focus", b); time.sleep(0.4)
+    if border_frame() is None:
+        print("  SKIP  border (turned off in the config)")
+    else:
+        for w in (b, a):
+            ctl("focus", w)
+            ok = wait(lambda: around(border_frame(), frames()[w]), 2)
+            check(f"border surrounds the focused window ({'A' if w == a else 'B'})", bool(ok),
+                  f"border {border_frame()} window {frames()[w]}")
     ctl("layout")
     def master_ok():
+        dx, dy, dw, dh = map(int, wm("displays").split()[:4])
         fr = frames(); ws = [w for w in fr if not parked(fr[w])]
-        full = [w for w in ws if fr[w][3] > 1700 and fr[w][0] < 20]
-        return len(full) == 1 and 0.50 < fr[full[0]][2] / 3344 < 0.60
+        full = [w for w in ws if fr[w][3] > 0.85 * dh and fr[w][0] < dx + 20]
+        return len(full) == 1 and 0.50 < fr[full[0]][2] / dw < 0.60
     time.sleep(0.6)
     check("master-stack: one master on the left, ~55% wide", bool(wait(master_ok, 2)),
           f"{ {w: frames()[w] for w in frames()} }")

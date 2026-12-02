@@ -103,7 +103,7 @@ observer sees the result. macwm animation off; rift's config has
 | Workspace switch, all windows settled | 33.6 / 36.4 ms | **32.1 / 34.2** | 57.5 / 59.8 |
 | New terminal, first visible | **68 ms** (built-in) | 308 (osascript script) | 306 (osascript script) |
 | Idle CPU / wakeups (20 s) | 0 % / 1 | 0 % / 0 | 0 % / 6 |
-| Idle memory (top footprint) | **11 MB** | 18 MB | 23 MB |
+| Idle memory (top footprint) | **11 MB** (15 MB with the border on) | 18 MB | 23 MB |
 
 - ~14 ms of every number is macOS delivering a posted key to *any* event tap
   (session or HID level alike), so it applies equally to all three.
