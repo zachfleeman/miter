@@ -38,6 +38,8 @@ final class Hotkeys {
             self.mouseTap = mouseTap
             CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, mouseTap, 0), .commonModes)
             CGEvent.tapEnable(tap: mouseTap, enable: true)
+        } else {
+            print("couldn't create the mouse event tap: focus follows mouse and drag handling are off")
         }
         return true
     }

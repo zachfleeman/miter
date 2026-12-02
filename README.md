@@ -5,12 +5,24 @@ Swift; SIP stays on. How it works: `research/02-architecture.md`. What macOS
 allows and what things cost: `research/01-findings.md`.
 
 ## Run
-    swift build
-    .build/debug/macwm
+As an app (menu bar only), started at login:
 
-Needs Accessibility permission for the app that launches it (your terminal).
-Stop any other tiling WM first (`rift service stop`).
-Emergency quit: Cmd+Alt+Ctrl+Shift+Escape.
+    scripts/bundle.sh                          # builds build/macwm.app
+    build/macwm.app/Contents/MacOS/macwm service install
+    build/macwm.app/Contents/MacOS/macwm service start
+
+The app needs its own Accessibility permission (System Settings → Privacy &
+Security → Accessibility → add build/macwm.app). It's signed ad hoc unless
+`MACWM_SIGN_IDENTITY` is set, and macOS drops an ad hoc app's permission on
+every rebuild. Stop any other tiling WM's login item first
+(`rift service uninstall`). `service stop` / `uninstall` reverse it.
+
+From a terminal instead (uses the terminal's permission):
+
+    swift build -c release && .build/release/macwm [--verbose]
+
+Emergency quit: Cmd+Alt+Ctrl+Shift+Escape. Workspaces and which window is on
+which survive restarts (`~/Library/Application Support/macwm/state.json`).
 
 ## Config
 `~/.config/macwm/config.toml`, in rift's format; a rift config can be copied

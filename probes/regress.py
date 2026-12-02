@@ -51,7 +51,7 @@ def parked(f):
     return True
 
 def start_daemon():
-    subprocess.Popen(f"nohup '{MACWM}' > '{LOG}' 2>&1 &", shell=True)
+    subprocess.Popen(f"nohup '{MACWM}' --verbose > '{LOG}' 2>&1 &", shell=True)
     return wait(lambda: "macwm running" in log(), 5)
 
 def stop_daemon():
@@ -143,9 +143,13 @@ def main():
     stop_daemon()
     check("quitting brings parked windows back on screen", not parked(frames()[a]), f"A at {frames()[a]}")
 
-    # Clean up: restart, close test windows by id, stop the helpers.
+    # 6. Restart: A goes back to workspace 2 (hidden), B and C stay on 1.
     start_daemon()
     wait(lambda: all(registered(w) for w in (a, b, c)), 5)
+    ok = wait(lambda: parked(frames()[a]) and not parked(frames()[b]) and not parked(frames()[c]), 3)
+    check("restart puts windows back on their workspaces", bool(ok), f"A {frames()[a]}")
+
+    # Clean up: close test windows by id, stop the helpers.
     for w in (a, b, c): ctl("close", w)
     time.sleep(0.6)
     for f in ("h1.cmd", "h2.cmd"): open(f"{TMP}/{f}", "a").write("stop\n")

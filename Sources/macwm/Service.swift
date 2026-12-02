@@ -1,0 +1,75 @@
+import Foundation
+
+/// `macwm service install|uninstall|start|stop|status`: a per-user launch agent
+/// that starts macwm at login and restarts it if it crashes (a clean quit
+/// stays quit). Run from the app bundle, so the Accessibility grant belongs to
+/// macwm.app rather than to whichever terminal started it.
+enum Service {
+    static let label = "dev.macwm"
+    static var plistPath: String { NSString(string: "~/Library/LaunchAgents/\(label).plist").expandingTildeInPath }
+    static var logPath: String { NSString(string: "~/Library/Logs/macwm.log").expandingTildeInPath }
+    static var domain: String { "gui/\(getuid())" }
+
+    static func run(_ args: [String]) -> Int32 {
+        switch args.first {
+        case "install": return install()
+        case "uninstall":
+            _ = launchctl("bootout", "\(domain)/\(label)")
+            try? FileManager.default.removeItem(atPath: plistPath)
+            print("removed \(plistPath)")
+            return 0
+        case "start":
+            if launchctl("print", "\(domain)/\(label)") != 0 {
+                guard FileManager.default.fileExists(atPath: plistPath) else {
+                    print("not installed; run `macwm service install` first"); return 1
+                }
+                return launchctl("bootstrap", domain, plistPath)
+            }
+            return launchctl("kickstart", "\(domain)/\(label)")
+        case "stop": return launchctl("bootout", "\(domain)/\(label)")
+        case "status": return launchctl("print", "\(domain)/\(label)")
+        default:
+            print("usage: macwm service install|uninstall|start|stop|status")
+            return 2
+        }
+    }
+
+    private static func install() -> Int32 {
+        guard let exe = Bundle.main.executablePath, exe.contains(".app/Contents/MacOS/") else {
+            print("run this from the app bundle (build it with scripts/bundle.sh), so the "
+                + "Accessibility permission belongs to macwm.app")
+            return 1
+        }
+        let plist: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": [exe],
+            "RunAtLoad": true,
+            "KeepAlive": ["SuccessfulExit": false],
+            "ProcessType": "Interactive",
+            "LimitLoadToSessionType": "Aqua",
+            "StandardOutPath": logPath,
+            "StandardErrorPath": logPath,
+        ]
+        do {
+            try FileManager.default.createDirectory(atPath: (plistPath as NSString).deletingLastPathComponent,
+                                                    withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: URL(fileURLWithPath: plistPath))
+        } catch {
+            print("couldn't write \(plistPath): \(error.localizedDescription)"); return 1
+        }
+        print("wrote \(plistPath); macwm will start at login. `macwm service start` starts it now.")
+        print("stop any other tiling window manager's login item first (e.g. `rift service uninstall`).")
+        return 0
+    }
+
+    @discardableResult
+    private static func launchctl(_ args: String...) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        do { try p.run() } catch { return 1 }
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+}

@@ -4,13 +4,16 @@ import ApplicationServices
 // macwm              run the daemon with ~/.config/macwm/config.toml
 //                    (rift's config format; without one, Omarchy's keys with Cmd as Super)
 // macwm --mod alt    Super key for the built-in keys when there's no config (default cmd)
-// macwm --quiet      no per-command logging
+// macwm --verbose    log every command and window event
 // macwm ctl <cmd>    send a command to the running daemon, e.g.
 //                    `macwm ctl focus left`, `macwm ctl dump`, `macwm ctl quit`
+// macwm service install|uninstall|start|stop|status   login item (from macwm.app)
 
 var signalSources: [DispatchSourceSignal] = []
 let commandNotification = Notification.Name("dev.macwm.command")
 let args = Array(CommandLine.arguments.dropFirst())
+
+if args.first == "service" { exit(Service.run(Array(args.dropFirst()))) }
 
 if args.first == "ctl" {
     let text = args.dropFirst().joined(separator: " ")
@@ -50,7 +53,9 @@ if !config.unsupported.isEmpty {
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
-manager = WindowManager(config: config, verbose: !args.contains("--quiet"))
+manager = WindowManager(config: config, verbose: args.contains("--verbose"))
+let statusBar = StatusBar()
+manager.onWorkspacesChanged = { statusBar.show(active: $0, occupied: $1) }
 let hotkeys = Hotkeys(bindings: config.bindings)
 manager.onConfigReload = { hotkeys.update($0.bindings) }
 manager.start()

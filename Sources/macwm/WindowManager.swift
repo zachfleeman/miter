@@ -143,6 +143,11 @@ final class WindowManager {
     private var slots: [String: [Slot]] = [:]
     private var nextPlaceholder: WindowID = 0xFFFF_0000
     var onConfigReload: ((Config) -> Void)?
+    /// Called (just after a change, off the hot path) with the focused
+    /// display's active workspace and the workspaces that have windows.
+    var onWorkspacesChanged: ((Int, [Int]) -> Void)?
+    private var saved = SavedState.load()
+    private var savePending = false
     let verbose: Bool
 
     init(config: Config, verbose: Bool) {
@@ -160,7 +165,11 @@ final class WindowManager {
 
     func start() {
         displays = WindowManager.readDisplays()
-        for d in displays { spaces[d.id] = WorkspaceSet(count: config.workspaceCount) }
+        for d in displays {
+            let set = WorkspaceSet(count: config.workspaceCount)
+            if let a = saved.active[String(d.id)] { set.activate(a) }
+            spaces[d.id] = set
+        }
         covers.prepare(displays: displays) { [unowned self] d in self.leftCorner(d) }
         log("displays: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
 
@@ -252,9 +261,22 @@ final class WindowManager {
                 $0.matches(bundleID: worker.bundleID, appName: worker.name, title: w.title)
             }
             let floating = !w.resizable || ruled
-            windows[w.wid] = Managed(pid: pid, display: display.id, floating: floating,
-                                     workspace: spaces[display.id]?.active ?? 0)
+            // Seen before this restart? Put it back on its workspace.
+            var home = display
+            var workspace = spaces[display.id]?.active ?? 0
+            if let place = saved.place(of: w.wid), let d = displays.first(where: { $0.id == place.display }),
+               let set = spaces[d.id], (0..<set.count).contains(place.workspace) {
+                home = d
+                workspace = place.workspace
+            }
+            windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
             openedAt[w.wid] = w.frame
+            if let set = spaces[home.id], workspace != set.active {
+                if !floating { set.trees[workspace].insert(w.wid, splitting: set.lastFocused[workspace]) }
+                hide(w.wid)
+                log("+ window \(w.wid) \(worker.name) “\(w.title)” back on hidden workspace \(workspace + 1)")
+                continue
+            }
             if floating, let bid = worker.bundleID, let slot = takeSlot(bid) {
                 // It opened as a floating window: give the reserved space back now.
                 spaces[slot.display]?.remove(slot.id)
@@ -279,6 +301,7 @@ final class WindowManager {
         for wid in gone { if let d = windows[wid]?.display { touched.insert(d) } }
         removeWindows(Array(gone), relayout: false)
         layout(touched)
+        if !found.isEmpty || !gone.isEmpty { stateChanged() }
     }
 
     private func removeWindows(_ wids: [WindowID], relayout: Bool = true) {
@@ -295,7 +318,7 @@ final class WindowManager {
             if focused == wid { focused = nil }
             log("- window \(wid)")
         }
-        if !wids.isEmpty { updateCovers() }
+        if !wids.isEmpty { updateCovers(); stateChanged() }
         if relayout { layout(touched) }
     }
 
@@ -470,6 +493,7 @@ final class WindowManager {
         displays = new
         log("displays changed: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
         updateCovers()
+        stateChanged()
         layoutAll()
     }
 
@@ -544,6 +568,7 @@ final class WindowManager {
                 lastFrames[wid] = nil
                 touched.insert(d.id)
                 what = "dropped \(wid) \(name(wid)) on display \(d.id) → moved there"
+                stateChanged()
             } else {
                 what = "dropped \(wid) \(name(wid)) → back to its tile"
             }
@@ -819,6 +844,7 @@ final class WindowManager {
         let outgoing = windows.filter { $0.value.display == d && $0.value.workspace == old }.map(\.key)
         for wid in outgoing { hide(wid) }
         updateCovers()
+        stateChanged()
         checkParkedExposure(outgoing)
 
         let remembered = set.lastFocused[new].flatMap { windows[$0]?.workspace == new ? $0 : nil }
@@ -850,6 +876,7 @@ final class WindowManager {
             set.lastFocused[j] = f
             hide(f)
             updateCovers()
+            stateChanged()
             checkParkedExposure([f])
             layout([m.display])
             let next = set.lastFocused[set.active].flatMap { windows[$0]?.workspace == set.active ? $0 : nil }
@@ -925,6 +952,32 @@ final class WindowManager {
         }
     }
 
+    /// Refresh the menu bar now and save state shortly, both off the hot path.
+    private func stateChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let d = self.commandDisplay(), let set = self.spaces[d] else { return }
+            self.onWorkspacesChanged?(set.active, (0..<set.count).filter { i in
+                !set.isEmpty(i) || self.windows.values.contains { $0.display == d && $0.workspace == i }
+            })
+        }
+        guard !savePending else { return }
+        savePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            self.savePending = false
+            let state = self.currentState()
+            DispatchQueue.global(qos: .utility).async { state.save() }
+        }
+    }
+
+    private func currentState() -> SavedState {
+        var s = SavedState()
+        for (wid, m) in windows { s.windows[String(wid)] = .init(display: m.display, workspace: m.workspace) }
+        for (d, set) in spaces { s.active[String(d)] = set.active }
+        saved = s
+        return s
+    }
+
     private func focusDesktop() {
         // Nothing to focus here: give keyboard focus to Finder so typing can't
         // land in a parked window. Activation blocks briefly, so do it after
@@ -953,6 +1006,7 @@ final class WindowManager {
     /// Bring every parked window back on screen, then exit — so quitting (or
     /// Ctrl-C, or the emergency key) never strands windows off-screen.
     func restoreAndExit() -> Never {
+        currentState().save()
         covers.hideAll()
         let group = DispatchGroup()
         for (id, set) in spaces {

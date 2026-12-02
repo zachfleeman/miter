@@ -41,7 +41,7 @@ def stop_all():
 
 def start(name):
     if name == "macwm":
-        subprocess.Popen(f"nohup '{MACWM}' > '{TMP}/macwm.log' 2>&1 &", shell=True)
+        subprocess.Popen(f"nohup '{MACWM}' --verbose > '{TMP}/macwm.log' 2>&1 &", shell=True)
         time.sleep(2.5)
         run(MACWM, "ctl", "animate", "off")
         run(MACWM, "ctl", "ffm", "off")
