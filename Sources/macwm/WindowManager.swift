@@ -118,6 +118,7 @@ final class WindowManager {
     private var pendingRescan = Set<pid_t>()
     private var mouseRejected: (wid: WindowID, at: UInt64)?
     static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
+    private let covers = ParkingCovers()
     private var dragging = Set<WindowID>()   // tiled windows the user is dragging (button down)
     private var lastBlocker = ""
     private var lastBlockerLogged: UInt64 = 0
@@ -159,6 +160,7 @@ final class WindowManager {
     func start() {
         displays = WindowManager.readDisplays()
         for d in displays { spaces[d.id] = WorkspaceSet(count: config.workspaceCount) }
+        covers.prepare(displays: displays) { [unowned self] d in self.leftCorner(d) }
         log("displays: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
 
         let nc = NSWorkspace.shared.notificationCenter
@@ -292,6 +294,7 @@ final class WindowManager {
             if focused == wid { focused = nil }
             log("- window \(wid)")
         }
+        if !wids.isEmpty { updateCovers() }
         if relayout { layout(touched) }
     }
 
@@ -466,6 +469,7 @@ final class WindowManager {
         for d in new where spaces[d.id] == nil { spaces[d.id] = WorkspaceSet(count: config.workspaceCount) }
         displays = new
         log("displays changed: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
+        updateCovers()
         layoutAll()
     }
 
@@ -811,7 +815,10 @@ final class WindowManager {
         for (wid, m) in windows where m.display == d && m.workspace == new && m.floating {
             workers[m.pid]?.unpark(wid)                                 // incoming floating windows
         }
-        for (wid, m) in windows where m.display == d && m.workspace == old { hide(wid) }
+        let outgoing = windows.filter { $0.value.display == d && $0.value.workspace == old }.map(\.key)
+        for wid in outgoing { hide(wid) }
+        updateCovers()
+        checkParkedExposure(outgoing)
 
         let remembered = set.lastFocused[new].flatMap { windows[$0]?.workspace == new ? $0 : nil }
         let floatingHere = windows.first { $0.value.display == d && $0.value.workspace == new && $0.value.floating }?.key
@@ -841,6 +848,8 @@ final class WindowManager {
         } else {
             set.lastFocused[j] = f
             hide(f)
+            updateCovers()
+            checkParkedExposure([f])
             layout([m.display])
             let next = set.lastFocused[set.active].flatMap { windows[$0]?.workspace == set.active ? $0 : nil }
                 ?? set.activeTree.windowIDs.first
@@ -881,10 +890,49 @@ final class WindowManager {
         return candidates.min { overlap($0) < overlap($1) } ?? candidates[0]
     }
 
+    private func leftCorner(_ d: Display) -> Bool {
+        let others = displays.filter { $0.id != d.id }.map(\.frame)
+        return WindowManager.parkRect(display: d.frame, width: 800, height: 600, others: others).x < d.frame.x
+    }
+
+    /// Show the sliver covers on displays that currently have parked windows.
+    /// Runs just after the command, never inside its hot path.
+    private func updateCovers() {
+        DispatchQueue.main.async { [weak self] in self?.applyCovers() }
+    }
+
+    private func applyCovers() {
+        var parked = Set<CGDirectDisplayID>()
+        for (_, m) in windows {
+            if let set = spaces[m.display], m.workspace != set.active { parked.insert(m.display) }
+        }
+        covers.update(displays: displays, parked: parked) { [unowned self] d in self.leftCorner(d) }
+    }
+
+    /// After parking, check how much of each parked window macOS left visible.
+    /// Most apps leave a 1 px column (covered); strict ones up to 40 px, which
+    /// can't be covered without hiding the corner of the active tiled window.
+    private func checkParkedExposure(_ wids: [WindowID]) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self else { return }
+            for wid in wids {
+                guard let m = self.windows[wid], let set = self.spaces[m.display], m.workspace != set.active,
+                      let d = self.displays.first(where: { $0.id == m.display }), let b = SkyLight.bounds(wid) else { continue }
+                let w = max(0, min(b.maxX, d.frame.maxX) - max(b.minX, d.frame.x))
+                if w > ParkingCovers.stripWidth {
+                    self.log("  parked window \(wid) \(self.name(wid)) still shows \(Int(w)) px — more than the cover hides")
+                }
+            }
+        }
+    }
+
     private func focusDesktop() {
         // Nothing to focus on this workspace: hand keyboard focus to Finder
         // (the desktop) so typing doesn't go to a parked window.
-        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
+        // Activation blocks for a few ms: do it right after the command.
+        DispatchQueue.main.async {
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
+        }
     }
 
     private func isOffscreen(_ r: Rect) -> Bool {
@@ -906,6 +954,7 @@ final class WindowManager {
     /// Bring every parked window back on screen, then exit — so quitting (or
     /// Ctrl-C, or the emergency key) never strands windows off-screen.
     func restoreAndExit() -> Never {
+        covers.hideAll()
         let group = DispatchGroup()
         for (id, set) in spaces {
             guard let d = displays.first(where: { $0.id == id }) else { continue }

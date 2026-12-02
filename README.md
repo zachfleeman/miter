@@ -40,8 +40,10 @@ Every display has its own workspaces (10 by default, Omarchy-style). Switching
 moves the incoming windows back into their tiles and parks the outgoing ones
 just off the bottom corner of the display — position changes only, no resizes,
 no animation (~20 ms for a whole workspace). macOS keeps a sliver of a parked
-window's title bar on screen (1 px for most apps, up to 40×32 px for strict
-AppKit apps). Quitting (including Ctrl-C and the emergency key) brings every
+window's title bar on screen (a 1 px column for most apps); a 2 px cover window
+showing the wallpaper (read from the wallpaper file, no screen capture) hides
+it, inside the outer gap so it never overlaps a tiled window. If an app leaves
+more showing, the daemon logs how much. Quitting (including Ctrl-C and the emergency key) brings every
 parked window back on screen; a window found off-screen at startup is laid out
 again. When an app brings forward a window on a hidden workspace (Cmd+Tab, a
 notification), that workspace is shown.
@@ -64,5 +66,4 @@ daemon never writes to a window while you're dragging it; floating windows are
 left alone.
 
 ## Not yet
-Window grouping/stacks, monitor focus keys, covering the parked-window sliver,
-borders, floating-window navigation.
+Window grouping/stacks, monitor focus keys, borders, floating-window navigation.
