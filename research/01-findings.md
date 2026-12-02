@@ -112,3 +112,20 @@ observer sees the result. macwm animation off; rift's config has
   reading each app's AXEnhancedUserInterface once instead of every batch.
 - Memory dropped from 66 MB once the wallpaper cover kept only the strip's
   pixels instead of the whole decoded wallpaper.
+
+## Border during animation
+- The border is our window; the tile is another app's. They can't change in
+  the same screen refresh. Measured during a swap (sampling both windows'
+  on-screen bounds every ~5 ms):
+  - border moved to each frame as it's sent: a frame **ahead** (the app shows
+    a frame ~1 app frame after the AX call returns, and skips frames);
+  - border replaying sent frames delayed by the app's measured latency:
+    median 8–18 px off, worst 100–170 px (the skipped frames);
+  - border following the window's actual bounds (SLS read every 2 ms):
+    never ahead, one refresh **behind**, median ~10 px, worst ~100–200 px in
+    the fastest first 50 ms. Moving our window via SLSMoveWindow instead of
+    AppKit didn't change that. Kept this one.
+- AX broke system-wide once for ~1.5 h (2026-12-02): every app's AXWindows
+  returned non-window elements and _AXUIElementGetWindow failed, with or
+  without macwm running; it recovered on its own. Same symptom as the earlier
+  Music "lost its window".
