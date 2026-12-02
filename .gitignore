@@ -6,3 +6,4 @@ probes/*.o
 .build/
 *.swiftmodule
 axbench
+probes/snapdemo
