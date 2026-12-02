@@ -391,11 +391,22 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
     }
 
     /// Native macOS fullscreen (the window moves to its own Space).
-    func toggleFullscreen(_ wid: WindowID) {
+    /// If this app's focused window is in native fullscreen, take it out (it
+    /// isn't managed while fullscreen, so it's found through the app). Otherwise
+    /// put `wid` into fullscreen.
+    func toggleFullscreen(_ wid: WindowID?) {
         urgent { [self] in
-            guard let el = elements[wid] else { return }
-            let on = bool(el, "AXFullScreen") == true
-            AXUIElementSetAttributeValue(el, "AXFullScreen" as CFString, (on ? kCFBooleanFalse : kCFBooleanTrue)!)
+            var value: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &value) == .success,
+               let v = value, CFGetTypeID(v) == AXUIElementGetTypeID() {
+                let el = v as! AXUIElement
+                if bool(el, "AXFullScreen") == true {
+                    AXUIElementSetAttributeValue(el, "AXFullScreen" as CFString, kCFBooleanFalse)
+                    return
+                }
+            }
+            guard let wid, let el = elements[wid] else { return }
+            AXUIElementSetAttributeValue(el, "AXFullScreen" as CFString, kCFBooleanTrue)
         }
     }
 

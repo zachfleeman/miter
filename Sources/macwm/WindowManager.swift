@@ -138,6 +138,7 @@ final class WindowManager {
     private var dragging = Set<WindowID>()
     private lazy var border: Border? = config.border ? Border(width: config.borderWidth, radius: config.borderRadius) : nil
     static let scratchpad = -1              // Managed.workspace of scratchpad windows
+    private var fullscreenHome: [WindowID: (display: CGDirectDisplayID, workspace: Int)] = [:]
     private var scratchVisible = false   // tiled windows the user is dragging (button down)
     private var lastBlocker = ""
     private var lastBlockerLogged: UInt64 = 0
@@ -296,6 +297,11 @@ final class WindowManager {
                let set = spaces[d.id], (0..<set.count).contains(place.workspace) {
                 home = d
                 workspace = place.workspace
+            }
+            if let back = fullscreenHome.removeValue(forKey: w.wid), let d = displays.first(where: { $0.id == back.display }),
+               let set = spaces[d.id], (0..<set.count).contains(back.workspace) {
+                home = d
+                workspace = back.workspace
             }
             windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
             openedAt[w.wid] = w.frame
@@ -737,9 +743,17 @@ final class WindowManager {
             what = "zoom \(f) \(zoomed[m.display] == f ? "on" : "off")"
 
         case .fullscreen:
-            guard let f = focused, let m = windows[f] else { break }
-            workers[m.pid]?.toggleFullscreen(f)
-            what = "fullscreen \(f)"
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            if let f = focused, let m = windows[f], m.pid == front {
+                // Leaving native fullscreen brings it back as a new window; this
+                // puts it back on its workspace.
+                fullscreenHome[f] = (m.display, m.workspace)
+                workers[m.pid]?.toggleFullscreen(f)
+                what = "fullscreen \(f)"
+            } else if let w = workers[front] {
+                w.toggleFullscreen(nil)       // the app's window may be fullscreen (unmanaged)
+                what = "fullscreen: \(w.name)'s focused window"
+            }
 
         case .close:
             guard let f = focused, let m = windows[f] else { break }
