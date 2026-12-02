@@ -121,6 +121,14 @@ final class AppWorker {
     private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
     private var stepsSinceFinal = 0   // queue-owned
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
+    private var moveCostEMA: Double = 0     // ms; guarded by `lock`
+
+    /// How long this app takes to apply a position change (moving average, ms).
+    /// Usually <1 ms, but a busy app (Music) can take 30–80 ms even to move.
+    var moveCostMs: Double {
+        lock.lock(); defer { lock.unlock() }
+        return moveCostEMA
+    }
 
     /// How long this app takes to apply a size change (moving average, ms).
     /// Real apps range from ~10 ms (Ghostty) to ~100 ms (Music).
@@ -368,9 +376,13 @@ final class AppWorker {
 
     private func setPosition(_ el: AXUIElement, _ r: Rect) {
         var p = CGPoint(x: r.x, y: r.y)
-        if let v = AXValueCreate(.cgPoint, &p) {
-            AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, v)
-        }
+        guard let v = AXValueCreate(.cgPoint, &p) else { return }
+        let t0 = nowNS()
+        AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, v)
+        let ms = Double(nowNS() - t0) / 1e6
+        lock.lock()
+        moveCostEMA = moveCostEMA == 0 ? ms : moveCostEMA * 0.7 + ms * 0.3
+        lock.unlock()
     }
 
     private func setSize(_ el: AXUIElement, _ r: Rect) {

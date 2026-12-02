@@ -240,3 +240,25 @@ app finishing an in-flight resize (an AX call can't be interrupted); all
 non-animation work (focus, close, lookups, placement, menu presses) jumps ahead
 of queued animation frames. Screen-capture overlays were rejected (privacy), so
 resize animation stays AX-based.
+
+## Smoothness: display-synced, per-app-paced, display-time-aimed frames (2026-12-01)
+`probes/smoothtest.py`, independent WindowServer watcher, 8 runs per case, same
+test on both builds (previous build = commit 503dfc5 in a worktree).
+
+| | before (8 ms timer) | after |
+|---|---|---|
+| Ghostty resize: off-curve RMS | 29.2 px | 16.7 px |
+| Ghostty resize: biggest jump | 119 px | 82 px |
+| Ghostty resize: gap median / p90 / max | 15.1 / 20.9 / 32.8 ms | 16.2 / 21.2 / 38.9 ms |
+| Ghostty swap: off-curve RMS | 71.4 px | 45.5 px |
+| Ghostty swap: biggest jump | 526 px | 393 px |
+| Ghostty swap: gap p90 / max | 19.6 / 25.9 ms | 15.4 / 24.4 ms |
+| Music swap (slow mover) | 92 px RMS | 91 px RMS |
+
+Changes: CADisplayLink ticks (kept ~0.25 s past the last animation so
+back-to-back actions skip its 1–23 ms startup); each window gets a frame every N
+refreshes, N from its app's measured move/resize cost; each frame is computed for
+the refresh at which that app will show it; size changes under 8 px are applied
+once instead of interpolated (each costs a full re-layout — a 1–2 px width
+difference was causing 22–37 ms stalls mid-swap). Remaining limit: frame timing
+is set by each app's redraw, so resize gaps stay ~16–21 ms (p90) for fast apps.
