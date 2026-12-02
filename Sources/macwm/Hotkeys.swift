@@ -5,6 +5,7 @@ import Carbon.HIToolbox
 /// - keys: an active tap. Table lookup, run the command synchronously
 ///   (microseconds), swallow only keys we bind.
 /// - mouse: listen-only, so focus-follows-mouse can never delay the pointer.
+@MainActor
 final class Hotkeys {
     private var bindings: [KeyBinding]
     private var keyTap: CFMachPort?
@@ -44,20 +45,19 @@ final class Hotkeys {
         return true
     }
 
-    fileprivate func handleKey(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+    /// Returns true to swallow the event.
+    fileprivate func handleKey(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let keyTap { CGEvent.tapEnable(tap: keyTap, enable: true) }
-            return Unmanaged.passUnretained(event)
+            return false
         }
-        guard type == .keyDown else { return Unmanaged.passUnretained(event) }
+        guard type == .keyDown else { return false }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
         let mods = event.flags.intersection(Hotkeys.relevant)
-        guard let b = bindings.first(where: { $0.key == key && $0.mods == mods }) else {
-            return Unmanaged.passUnretained(event)
-        }
+        guard let b = bindings.first(where: { $0.key == key && $0.mods == mods }) else { return false }
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         if !isRepeat || b.repeats { manager.run(b.command) }
-        return nil
+        return true
     }
 
     fileprivate func handleMouse(_ type: CGEventType, _ event: CGEvent) {
@@ -69,12 +69,20 @@ final class Hotkeys {
     }
 }
 
+// Both taps are on the main run loop, so the callbacks run on main.
 private let keyCallback: CGEventTapCallBack = { _, type, event, userInfo in
     guard let userInfo else { return Unmanaged.passUnretained(event) }
-    return Unmanaged<Hotkeys>.fromOpaque(userInfo).takeUnretainedValue().handleKey(type, event)
+    nonisolated(unsafe) let ev = event, info = userInfo
+    let swallow = MainActor.assumeIsolated {
+        Unmanaged<Hotkeys>.fromOpaque(info).takeUnretainedValue().handleKey(type, ev)
+    }
+    return swallow ? nil : Unmanaged.passUnretained(event)
 }
 
 private let mouseCallback: CGEventTapCallBack = { _, type, event, userInfo in
-    if let userInfo { Unmanaged<Hotkeys>.fromOpaque(userInfo).takeUnretainedValue().handleMouse(type, event) }
+    if let userInfo {
+        nonisolated(unsafe) let ev = event, info = userInfo
+        MainActor.assumeIsolated { Unmanaged<Hotkeys>.fromOpaque(info).takeUnretainedValue().handleMouse(type, ev) }
+    }
     return Unmanaged.passUnretained(event)
 }

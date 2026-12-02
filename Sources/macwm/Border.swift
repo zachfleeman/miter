@@ -3,6 +3,7 @@ import AppKit
 /// Omarchy's active-window border: a gradient outline drawn by a window of our
 /// own just outside the focused window and ordered directly above it, so
 /// windows stacked over the focused one still cover it.
+@MainActor
 final class Border {
     private let window: NSWindow
     private let gradient = CAGradientLayer()

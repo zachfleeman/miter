@@ -2,6 +2,7 @@ import AppKit
 
 /// Menu bar indicator, like Omarchy's workspace list: the workspaces of the
 /// focused display that have windows, with the showing one highlighted.
+@MainActor
 final class StatusBar: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var last: (active: Int, occupied: [Int])?

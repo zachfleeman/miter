@@ -8,6 +8,7 @@ import LayoutCore
 /// the wallpaper image file, laid out the way macOS draws it — no screen capture.
 /// Only the strip's pixels are kept. The strip sits inside the outer gap, so it
 /// never covers a tiled window.
+@MainActor
 final class ParkingCovers {
     static let stripWidth: Double = 2
     static let stripHeight: Double = 34
@@ -59,19 +60,30 @@ final class ParkingCovers {
         guard painted[d.id] != key else { return }
         painted[d.id] = key
         let opts = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
+        let layout = WallpaperLayout(
+            scaling: (opts[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) },
+            clip: (opts[.allowClipping] as? NSNumber)?.boolValue ?? true,
+            fill: (opts[.fillColor] as? NSColor)?.cgColor ?? NSColor.black.cgColor)
         let scale = screen.backingScaleFactor
         let strip = stripRect(d, left: left)
         let display = d.frame
-        DispatchQueue.global(qos: .utility).async {
-            let image = ParkingCovers.renderStrip(url: url, options: opts, display: display, strip: strip, scale: scale)
-            DispatchQueue.main.async { w.contentView?.layer?.contents = image }
+        let id = d.id
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let image = ParkingCovers.renderStrip(url: url, layout: layout, display: display, strip: strip, scale: scale)
+            DispatchQueue.main.async { self?.covers[id]?.contentView?.layer?.contents = image }
         }
     }
 
     /// Render just the strip's pixels of the wallpaper as macOS lays it out on
     /// `display`. The wallpaper is decoded at screen resolution and dropped.
-    private static func renderStrip(url: URL, options: [NSWorkspace.DesktopImageOptionKey: Any],
-                                    display: Rect, strip: Rect, scale: CGFloat) -> CGImage? {
+    struct WallpaperLayout: @unchecked Sendable {   // CGColor is immutable
+        let scaling: NSImageScaling?
+        let clip: Bool
+        let fill: CGColor
+    }
+
+    nonisolated private static func renderStrip(url: URL, layout: WallpaperLayout,
+                                                display: Rect, strip: Rect, scale: CGFloat) -> CGImage? {
         let dw = display.width * scale, dh = display.height * scale
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(src, 0, [
@@ -80,10 +92,8 @@ final class ParkingCovers {
                   kCGImageSourceThumbnailMaxPixelSize: Int(max(dw, dh)),
               ] as CFDictionary) else { return nil }
         let iw = Double(image.width), ih = Double(image.height)
-        let scaling = (options[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) }
-        let clip = (options[.allowClipping] as? NSNumber)?.boolValue ?? true
         var sx = 1.0, sy = 1.0
-        switch (scaling, clip) {
+        switch (layout.scaling, layout.clip) {
         case (.scaleAxesIndependently?, _): sx = dw / iw; sy = dh / ih
         case (.scaleNone?, _): break
         case (_, false): sx = min(dw / iw, dh / ih); sy = sx
@@ -95,7 +105,7 @@ final class ParkingCovers {
         guard let ctx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue) else { return nil }
-        ctx.setFillColor((options[.fillColor] as? NSColor)?.cgColor ?? NSColor.black.cgColor)
+        ctx.setFillColor(layout.fill)
         ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
         // Strip origin in display pixels, bottom-left origin.
         let ox = (strip.x - display.x) * scale

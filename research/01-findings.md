@@ -83,9 +83,13 @@ WindowServer, never the process that made the change.
 - The daemon holds no power assertions; idle it uses 0 % CPU with no wakeups,
   and the display sleeps normally with it running.
 
-## Open questions
-- Music once stopped exposing its window over AX after being tiled below its
-  980 px minimum width. Not yet reproduced.
+## Minimum sizes
+- Squeezing Music's tile to ~670 px (below its 980 px minimum) did **not**
+  make it drop its window from AX (tested 2026-12-02); the earlier loss had
+  another cause, still unknown.
+- An app with a minimum size overflows a tile narrower than that minimum
+  (Music stayed 980 px wide and ran ~640 px off the screen edge). rift solves
+  the layout with each window's size constraints; macwm doesn't yet.
 
 ## Head-to-head (2026-12-02, `probes/bench.py`, release build)
 Same machine and test windows; each WM alone with its own config and keys.

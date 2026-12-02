@@ -1,4 +1,4 @@
-# Plan from here (2026-12-02)
+# Plan from here (2026-12-02) — all steps done; see git log
 
 Each step is its own commit. The regression script (step 0) runs before and
 after every step; a step isn't done until it passes.
@@ -27,3 +27,10 @@ after every step; a step isn't done until it passes.
    commented out so no Cmd shortcut is taken without the user opting in.
 6. **Loose ends:** reproduce the Music squeeze before building min-size
    handling; log if the mouse tap fails; Swift 6 strict concurrency last.
+
+## Status
+All six steps done (2026-12-02). Left for the user to decide: installing the
+login item (`macwm service install` from build/macwm.app, after removing
+rift's), and a signing identity so rebuilds keep the Accessibility grant.
+Open: minimum-size-aware layout (apps that can't shrink overflow their tile);
+second-display behaviour untested.

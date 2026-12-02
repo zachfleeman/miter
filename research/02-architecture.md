@@ -1,6 +1,6 @@
 # How macwm works
 
-Swift, SIP on. Every choice below follows from `01-findings.md`: moving other
+Swift 6 (strict concurrency), SIP on. Every choice below follows from `01-findings.md`: moving other
 apps' windows is Accessibility-only and costs a round trip into the app, so
 speed comes from never waiting on an app and never asking it more than needed.
 
@@ -11,7 +11,7 @@ fixed), directional navigation over computed frames, per-display workspaces,
 and the easing curve. No system calls.
 
 ## Daemon (`Sources/macwm`)
-- **Main thread owns the model** (`WindowManager`) and never does AX I/O.
+- **Main thread owns the model** (`WindowManager`, `@MainActor`) and never does AX I/O.
   Handling a key is model change + frame math + enqueue: ~0.1 ms.
 - **One `AppWorker` per app**, each with its own serial queue and a 0.25 s AX
   timeout, so a hung app only stalls itself. Frames go through a latest-wins

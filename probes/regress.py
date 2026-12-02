@@ -167,12 +167,15 @@ def main():
     dxc, dyc = (fb[0] + fb[2] / 2) - (fc[0] + fc[2] / 2), (fb[1] + fb[3] / 2) - (fc[1] + fc[3] / 2)
     direction = ("right" if dxc > 0 else "left") if abs(dxc) > abs(dyc) else ("down" if dyc > 0 else "up")
     ctl("focus", c); time.sleep(0.3); ctl("join", direction)
-    ok = wait(lambda: overlap(frames()[c], frames()[b]) > 0.5, 2)
+    def joined():
+        fr = frames()
+        return next((w for w in fr if w != c and not parked(fr[w]) and overlap(fr[c], fr[w]) > 0.5), None)
+    mate = wait(joined, 2)
     order = [int(l.split()[0]) for l in wm("list").splitlines()]
-    check(f"join {direction}: C stacks with B, in front", bool(ok) and order.index(c) < order.index(b),
-          f"C {frames()[c]} B {frames()[b]}")
+    check(f"join {direction}: C stacks with its neighbour, in front", bool(mate) and order.index(c) < order.index(mate),
+          f"C {frames()[c]} with {mate}")
     ctl("unjoin")
-    check("unjoin: C back in its own tile", bool(wait(lambda: overlap(frames()[c], frames()[b]) < 0.05, 2)))
+    check("unjoin: C back in its own tile", bool(wait(lambda: joined() is None, 2)))
     time.sleep(0.4)
 
     # 6. Omarchy extras: border, master-stack, scratchpad

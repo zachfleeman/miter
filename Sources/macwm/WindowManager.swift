@@ -114,13 +114,14 @@ struct Managed {
 /// Owns the model. Main thread only, and never does AX I/O itself: every app
 /// call goes through that app's `AppWorker` queue, so handling a key is model
 /// mutation, frame math and an enqueue.
+@MainActor
 final class WindowManager {
     private(set) var config: Config
     private(set) var workers: [pid_t: AppWorker] = [:]
     private(set) var windows: [WindowID: Managed] = [:]
     private var spaces: [CGDirectDisplayID: WorkspaceSet] = [:]
     /// `trees[d]` is display d's *active* workspace tree.
-    private struct ActiveTrees {
+    @MainActor private struct ActiveTrees {
         unowned let wm: WindowManager
         subscript(d: CGDirectDisplayID) -> Dwindle? { wm.spaces[d]?.activeTree }
     }
@@ -190,34 +191,42 @@ final class WindowManager {
         covers.prepare(displays: displays) { [unowned self] d in self.leftCorner(d) }
         log("displays: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
 
+        // Observers are delivered on the main queue.
         let nc = NSWorkspace.shared.notificationCenter
-        func app(_ n: Notification) -> NSRunningApplication? {
-            n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-        }
         nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
-            if let a = app(n) { self?.addApp(a) }
+            guard let p = WindowManager.pid(n) else { return }
+            MainActor.assumeIsolated { if let a = NSRunningApplication(processIdentifier: p) { self?.addApp(a) } }
         }
         nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
-            if let a = app(n) { self?.removeApp(a.processIdentifier) }
+            guard let p = WindowManager.pid(n) else { return }
+            MainActor.assumeIsolated { self?.removeApp(p) }
         }
         nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
-            if let a = app(n) { self?.refreshFocus(pid: a.processIdentifier) }
+            guard let p = WindowManager.pid(n) else { return }
+            MainActor.assumeIsolated { self?.refreshFocus(pid: p) }
         }
         for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
             nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
-                if let a = app(n) { self?.scheduleRescan(a.processIdentifier) }
+                guard let p = WindowManager.pid(n) else { return }
+                MainActor.assumeIsolated { self?.scheduleRescan(p) }
             }
         }
         // Native fullscreen and Space switches change which windows exist here.
         nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            for pid in self.workers.keys { self.scheduleRescan(pid) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                for pid in self.workers.keys { self.scheduleRescan(pid) }
+            }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.displaysChanged()
+            MainActor.assumeIsolated { self?.displaysChanged() }
         }
 
         for a in NSWorkspace.shared.runningApplications { addApp(a) }
+    }
+
+    nonisolated private static func pid(_ n: Notification) -> pid_t? {
+        (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
     }
 
     // MARK: Apps & windows
@@ -411,8 +420,9 @@ final class WindowManager {
         }
         for (pid, batch) in perApp {
             let name = workers[pid]?.name ?? "?"
+            let count = batch.count
             workers[pid]?.submit(batch, final: true) { [weak self] ns, _ in
-                self?.log(String(format: "  applied %d frame(s) to %@ in %.1f ms", batch.count, name, Double(ns) / 1e6))
+                DispatchQueue.main.async { self?.log(String(format: "  applied %d frame(s) to %@ in %.1f ms", count, name, Double(ns) / 1e6)) }
             }
         }
         updateBorder()
@@ -471,8 +481,9 @@ final class WindowManager {
         if let f = focused, landed.values.contains(where: { $0.contains { $0.0 == f } }) { updateBorder() }
         for (pid, batch) in landed {
             let name = workers[pid]?.name ?? "?"
+            let count = batch.count
             workers[pid]?.submit(batch, final: true) { [weak self] _, steps in
-                self?.log("  animated \(batch.count) window(s) of \(name): \(steps) frame(s) applied")
+                DispatchQueue.main.async { self?.log("  animated \(count) window(s) of \(name): \(steps) frame(s) applied") }
             }
         }
         if anims.isEmpty {
@@ -1041,7 +1052,7 @@ final class WindowManager {
 
     /// Bottom-right corner of `display`, or bottom-left if that would land on
     /// another display (the side with the least overlap wins).
-    static func parkRect(display: Rect, width: Double, height: Double, others: [Rect]) -> Rect {
+    nonisolated static func parkRect(display: Rect, width: Double, height: Double, others: [Rect]) -> Rect {
         let candidates = [Rect(x: display.maxX - 1, y: display.maxY - 1, width: width, height: height),
                           Rect(x: display.x - width + 1, y: display.maxY - 1, width: width, height: height)]
         func overlap(_ r: Rect) -> Double {
@@ -1318,10 +1329,13 @@ final class WindowManager {
 private func fmt(_ r: Rect) -> String { "(\(Int(r.x)),\(Int(r.y)) \(Int(r.width))x\(Int(r.height)))" }
 
 /// Global so the C callbacks can reach it.
-var manager: WindowManager!
+@MainActor var manager: WindowManager!
 
 private let axCallback: AXObserverCallback = { _, element, notification, refcon in
     guard let refcon else { return }
     let worker = Unmanaged<AppWorker>.fromOpaque(refcon).takeUnretainedValue()
-    manager.handle(notification as String, element: element, worker: worker)
+    // Observers are scheduled on the main run loop, so this runs on main.
+    let name = notification as String
+    nonisolated(unsafe) let el = element
+    MainActor.assumeIsolated { manager.handle(name, element: el, worker: worker) }
 }

@@ -1,9 +1,9 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import LayoutCore
 
 /// A window as discovered on an app's AX thread.
-struct DiscoveredWindow {
+struct DiscoveredWindow: Sendable {
     let wid: WindowID
     let frame: Rect          // AX global coordinates (top-left origin)
     let resizable: Bool
@@ -13,7 +13,7 @@ struct DiscoveredWindow {
 /// One per application. Every AX call for that app runs on its private serial
 /// queue, so a slow or hung app only ever blocks itself — never the main
 /// thread that owns the model and reacts to keys.
-final class AppWorker {
+final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` and `lock`
     let pid: pid_t
     let name: String
     let bundleID: String?
@@ -46,7 +46,7 @@ final class AppWorker {
 
     /// Enumerate this app's tileable windows and deliver them on main. Delivers
     /// `nil` when the app didn't answer: that means "unknown", not "no windows".
-    func discover(_ done: @escaping ([DiscoveredWindow]?, WindowID?) -> Void) {
+    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?) -> Void) {
         urgent { [self] in
             var found: [DiscoveredWindow] = []
             var seen = Set<WindowID>()
@@ -90,7 +90,7 @@ final class AppWorker {
     }
 
     /// The app's focused window id, read on the worker queue.
-    func readFocused(_ done: @escaping (WindowID?) -> Void) {
+    func readFocused(_ done: @escaping @MainActor (WindowID?) -> Void) {
         urgent { [self] in
             let f = focusedWindowID()
             DispatchQueue.main.async { done(f) }
@@ -112,7 +112,7 @@ final class AppWorker {
     // larger steps instead of falling behind, and the final frame always lands.
     private let lock = NSLock()
     private var pending: [WindowID: (rect: Rect, final: Bool)] = [:]
-    private var pendingDone: [(UInt64, Int) -> Void] = []
+    private var pendingDone: [@Sendable (UInt64, Int) -> Void] = []
     private var drainScheduled = false
     private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
     private var deferred: [() -> Void] = []     // lock-guarded; runs after the next frames
@@ -146,9 +146,9 @@ final class AppWorker {
 
     /// Request frames. `final` marks the resting frame (end of an animation or
     /// an unanimated layout): only finals get the delayed verify-and-retry.
-    /// `onDone(ns, steps)` fires after the drain that applies this request;
-    /// `steps` = drains (animation frames actually applied) since the last final.
-    func submit(_ batch: [(WindowID, Rect)], final: Bool, onDone: ((UInt64, Int) -> Void)? = nil) {
+    /// `onDone(ns, steps)` fires on this app's queue after the drain that
+    /// applies this request; `steps` = frames applied since the last final.
+    func submit(_ batch: [(WindowID, Rect)], final: Bool, onDone: (@Sendable (UInt64, Int) -> Void)? = nil) {
         guard !batch.isEmpty else { return }
         lock.lock()
         for (wid, rect) in batch { pending[wid] = (rect, final) }
@@ -185,7 +185,7 @@ final class AppWorker {
         }
     }
 
-    private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool)], _ dones: [(UInt64, Int) -> Void]) {
+    private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool)], _ dones: [@Sendable (UInt64, Int) -> Void]) {
         let t0 = nowNS()
         var finals: [(WindowID, Rect, AXUIElement, Int)] = []
         let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool)? in
@@ -238,8 +238,9 @@ final class AppWorker {
 
         // Re-apply resting frames that didn't land (an app clamped or ignored a set).
         guard !finals.isEmpty else { return }
+        let settled = finals
         queue.asyncAfter(deadline: .now() + 0.15) { [self] in
-            for (wid, rect, el, g) in finals where generation[wid] == g {
+            for (wid, rect, el, g) in settled where generation[wid] == g {
                 guard let actual = frame(of: el) else { continue }
                 // 4 px slack: terminals snap their size to whole cells, and
                 // fighting that makes the window wiggle.
@@ -254,7 +255,7 @@ final class AppWorker {
 
     /// Place a window the daemon asked for straight from its "window created"
     /// event into the reserved slot, ahead of the full rescan.
-    func placeCreated(_ el: AXUIElement, at rect: Rect, done: @escaping (WindowID?, UInt64) -> Void) {
+    func placeCreated(_ el: AXUIElement, at rect: Rect, done: @escaping @MainActor (WindowID?, UInt64) -> Void) {
         let work = { [self] in
             let t0 = nowNS()
             var wid: CGWindowID = 0
@@ -335,7 +336,7 @@ final class AppWorker {
 
     /// Press `menu` › `item` in this app's menu bar (e.g. File › New Window).
     /// The element is cached; a stale one is looked up again once.
-    func pressMenuItem(menu: String, item: String, done: @escaping (Bool, UInt64) -> Void) {
+    func pressMenuItem(menu: String, item: String, done: @escaping @MainActor (Bool, UInt64) -> Void) {
         urgent { [self] in
             let t0 = nowNS()
             let key = menu + "\u{1f}" + item
@@ -380,7 +381,7 @@ final class AppWorker {
     }
 
     /// Put a parked floating window back where it was.
-    func unpark(_ wid: WindowID, done: (() -> Void)? = nil) {
+    func unpark(_ wid: WindowID, done: (@Sendable () -> Void)? = nil) {
         urgent { [self] in
             if let el = elements[wid], let f = parkedFrom.removeValue(forKey: wid) {
                 setPosition(el, f)

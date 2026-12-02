@@ -68,7 +68,9 @@ guard hotkeys.start() else {
 DistributedNotificationCenter.default().addObserver(
     forName: commandNotification, object: nil, queue: .main
 ) { note in
-    if let text = note.object as? String, let cmd = Command(text) { manager.run(cmd) }
+    // Delivered on the main queue.
+    guard let text = note.object as? String else { return }
+    MainActor.assumeIsolated { if let cmd = Command(text) { manager.run(cmd) } }
 }
 
 for sig in [SIGINT, SIGTERM] {

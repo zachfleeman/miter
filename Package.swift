@@ -17,7 +17,7 @@ let package = Package(
         .executableTarget(
             name: "macwm",
             dependencies: ["LayoutCore"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(name: "LayoutCoreTests", dependencies: ["LayoutCore"]),
     ]

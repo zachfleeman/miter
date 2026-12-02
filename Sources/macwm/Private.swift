@@ -12,7 +12,7 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutablePointer<C
 func GetProcessForPID(_ pid: pid_t, _ psn: UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
 
 enum SkyLight {
-    private static let handle = dlopen(
+    nonisolated(unsafe) private static let handle = dlopen(
         "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
 
     private static func sym<T>(_ name: String, _: T.Type) -> T? {
