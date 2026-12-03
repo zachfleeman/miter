@@ -43,8 +43,22 @@ Actions: `move_focus`, `move_node`, `close_window`, `toggle_orientation`,
 
 Settings: `focus_follows_mouse`, `animate`, `animation_duration`, inner/outer
 gaps, `stack_offset`, `[settings.border]` (`enabled`, `width`, `radius`),
-floating `app_rules`, `default_workspace_count`,
-`workspace_auto_back_and_forth`, `prevent_wrapping`.
+`default_workspace_count`, `workspace_names`, `workspace_auto_back_and_forth`,
+`prevent_wrapping`.
+
+Rules, as in rift (`[virtual_workspaces]`):
+
+    app_rules = [
+      { app_id = "com.apple.Music", workspace = "3" },            # opens there
+      { app_name = "Brave Origin", workspace = 1, focus = true }, # 0-based index; switch to it
+      { app_id = "com.apple.calculator", floating = true },
+    ]
+    workspace_rules = [ { workspace = "4", layout = "master_stack" } ]   # or "bsp"
+
+A workspace is an index (0-based) or a name from `workspace_names`. Rules
+apply to windows as they open, not to ones already there or restored after a
+restart. `display` in workspace_rules isn't supported (each display has its
+own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
 
 ## Behaviour
 - **Animation:** Omarchy's 303 ms easeOutQuint. Apps that resize slowly get a

@@ -41,10 +41,12 @@ if let i = args.firstIndex(of: "--mod"), i + 1 < args.count {
     }
 }
 
-let config = Config.load(fallbackMod: fallbackMod)
+// --config <file>: another config (tests use one with rules for their windows).
+let configPath = args.firstIndex(of: "--config").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+let config = Config.load(path: configPath ?? Config.defaultPath, fallbackMod: fallbackMod)
 print(config.path.map { "config: \($0)" } ?? "no usable config at \(Config.defaultPath); using Omarchy keys")
 print("  \(config.bindings.count) key bindings, gaps \(Int(config.innerGap)) inner / \(Int(config.outerGap)) outer, "
-    + "\(config.floatRules.count) floating rules, focus follows mouse \(config.focusFollowsMouse ? "on" : "off")")
+    + "\(config.floatRuleCount) floating rules, focus follows mouse \(config.focusFollowsMouse ? "on" : "off")")
 if !config.unsupported.isEmpty {
     print("  not yet supported (left unbound, keys pass through to apps):")
     for u in config.unsupported { print("    \(u)") }

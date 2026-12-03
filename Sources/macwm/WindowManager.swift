@@ -409,8 +409,8 @@ final class WindowManager {
 
         for w in found where !current.contains(w.wid) {
             let display = displayFor(w.frame)
-            let ruled = config.floatRules.contains {
-                $0.matches(bundleID: worker.bundleID, appName: worker.name, title: w.title)
+            let ruled = config.appRules.contains {
+                $0.floating && $0.matches(bundleID: worker.bundleID, appName: worker.name, title: w.title)
             }
             let floating = !w.resizable || ruled
             // Seen before this restart? Put it back on its workspace.
@@ -442,6 +442,17 @@ final class WindowManager {
                 workspace = back.workspace
                 spot = back.spot
             }
+            // A new window of an app with a workspace rule opens there.
+            var rule: AppRule?
+            if savedPlace(w.wid, pid: pid) == nil, inTree == nil, spot == nil, let set = spaces[home.id],
+               let r = config.appRules.first(where: { $0.workspace != nil && $0.matches(bundleID: worker.bundleID, appName: worker.name, title: w.title) }) {
+                rule = r
+                workspace = min(r.workspace!, set.count - 1)
+                if workspace != set.active, let bid = worker.bundleID, let slot = takeSlot(bid) {
+                    spaces[slot.display]?.remove(slot.id)            // its reserved tile here goes unused
+                    touched.insert(slot.display)
+                }
+            }
             if let place = savedPlace(w.wid, pid: pid), place.workspace == WindowManager.scratchpad {
                 // It was in the scratchpad: still there, still hidden.
                 windows[w.wid] = Managed(pid: pid, display: home.id, floating: true, workspace: WindowManager.scratchpad)
@@ -456,8 +467,23 @@ final class WindowManager {
                     set.trees[workspace].insert(w.wid, splitting: set.lastFocused[workspace])
                 }
                 hide(w.wid)
-                log("+ window \(w.wid) \(worker.name) “\(w.title)” back on hidden workspace \(workspace + 1)")
+                if let rule {
+                    log("+ window \(w.wid) \(worker.name) “\(w.title)” opened on workspace \(workspace + 1) (rule)")
+                    if rule.focus {
+                        let (d, ws, wid) = (home.id, workspace, w.wid)
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            self.log("  rule: switching to workspace \(ws + 1): " + self.switchWorkspace(d, to: ws, focus: wid))
+                        }
+                    }
+                } else {
+                    log("+ window \(w.wid) \(worker.name) “\(w.title)” back on hidden workspace \(workspace + 1)")
+                }
                 continue
+            }
+            if rule?.focus == true {
+                let wid = w.wid
+                DispatchQueue.main.async { [weak self] in self?.focus(wid) }
             }
             if floating, let bid = worker.bundleID, let slot = takeSlot(bid) {
                 // It opened as a floating window: give the reserved space back now.
@@ -675,7 +701,14 @@ final class WindowManager {
     private func newWorkspaceSet() -> WorkspaceSet {
         let set = WorkspaceSet(count: config.workspaceCount)
         for tree in set.trees { tree.minSize = minSizeLookup }
+        applyWorkspaceLayouts(set)
         return set
+    }
+
+    /// workspace_rules' layouts: the config sets each workspace's layout at
+    /// start and on reload (cycle_layout still changes it in between).
+    private func applyWorkspaceLayouts(_ set: WorkspaceSet) {
+        for (i, mode) in config.workspaceLayouts where i < set.count { set.modes[i] = mode }
     }
 
     /// A tiled window stayed bigger than its tile: lay out again giving it at
@@ -1235,6 +1268,7 @@ final class WindowManager {
             config = Config.load(path: config.path ?? Config.defaultPath, fallbackMod: .maskCommand)
             resolvedApps = [:]
             onConfigReload?(config)
+            for set in spaces.values { applyWorkspaceLayouts(set) }
             layoutAll()
             what = "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
 
@@ -1463,6 +1497,7 @@ final class WindowManager {
             }
         }
         for (key, m) in restored.minSizes ?? [:] { if let wid = WindowID(key), alive(wid) { minSizes[wid] = m } }
+        for set in spaces.values { applyWorkspaceLayouts(set) }
         if stale > 0 { log("ignored \(stale) saved tile(s) of processes no longer running") }
         guard !expected.isEmpty else { return }
         log("restored the layout of \(expected.count) window(s)")

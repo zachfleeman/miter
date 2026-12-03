@@ -142,10 +142,15 @@ struct TOMLParser {
     }
 }
 
-struct FloatRule {
+/// rift's app_rules: match an app (and optionally a window title); make its
+/// windows float and/or open on a workspace, optionally switching there.
+struct AppRule {
     var appID: String?
     var appName: String?
     var titleRegex: NSRegularExpression?
+    var floating = false
+    var workspace: Int?          // 0-based, resolved from an index or a workspace name
+    var focus = false
 
     func matches(bundleID: String?, appName name: String, title: String) -> Bool {
         if let appID, appID != bundleID { return false }
@@ -178,7 +183,11 @@ struct Config {
     var animate = true
     var animationDuration = 0.303   // Omarchy: windows speed 3.03 (tenths of a second)
     var bindings: [KeyBinding] = []
-    var floatRules: [FloatRule] = []
+    var appRules: [AppRule] = []
+    var floatRuleCount: Int { appRules.filter(\.floating).count }
+    var workspaceNames: [String] = []
+    /// From workspace_rules: each workspace's starting layout.
+    var workspaceLayouts: [Int: LayoutMode] = [:]
     var unsupported: [String] = []
     var path: String?
 
@@ -201,6 +210,7 @@ struct Config {
 
         var c = Config()
         c.path = path
+        var rawAppRules: [TOMLValue] = [], rawWorkspaceRules: [TOMLValue] = []
         for (section, key, value) in entries {
             switch (section, key) {
             case ("settings", "focus_follows_mouse"):
@@ -227,17 +237,12 @@ struct Config {
                 c.outerGap = value.number ?? c.outerGap
             case ("settings.layout.gaps.inner", "horizontal"):
                 c.innerGap = value.number ?? c.innerGap
+            case ("virtual_workspaces", "workspace_names"):
+                c.workspaceNames = (value.array ?? []).compactMap(\.string)
             case ("virtual_workspaces", "app_rules"):
-                for rule in value.array ?? [] {
-                    guard let t = rule.table, t["floating"]?.bool == true else { continue }
-                    var r = FloatRule()
-                    r.appID = t["app_id"]?.string
-                    r.appName = t["app_name"]?.string
-                    if let re = t["title_regex"]?.string { r.titleRegex = try? NSRegularExpression(pattern: re) }
-                    // ax_role/ax_subrole dialog rules are already covered: only
-                    // AXStandardWindow windows are ever tiled.
-                    if r.appID != nil || r.appName != nil || r.titleRegex != nil { c.floatRules.append(r) }
-                }
+                rawAppRules = value.array ?? []
+            case ("virtual_workspaces", "workspace_rules"):
+                rawWorkspaceRules = value.array ?? []
             case ("keys", _):
                 guard let (keyCode, mods) = parseCombo(key) else {
                     c.unsupported.append("\(key) (unknown key)"); continue
@@ -251,6 +256,46 @@ struct Config {
                 }
             default:
                 break
+            }
+        }
+        // Rules name workspaces by index or by name, so they're read last.
+        func workspaceIndex(_ v: TOMLValue?) -> Int?? {
+            guard let v else { return .some(nil) }
+            if let n = v.number { return .some(Int(n)) }
+            if let name = v.string {
+                if let i = c.workspaceNames.firstIndex(of: name) { return .some(i) }
+                if let n = Int(name), n >= 1 { return .some(n - 1) }
+            }
+            return nil                                   // given but unknown
+        }
+        for rule in rawAppRules {
+            guard let t = rule.table else { continue }
+            var r = AppRule()
+            r.appID = t["app_id"]?.string
+            r.appName = t["app_name"]?.string
+            if let re = t["title_regex"]?.string { r.titleRegex = try? NSRegularExpression(pattern: re) }
+            r.floating = t["floating"]?.bool == true
+            r.focus = t["focus"]?.bool == true
+            guard let ws = workspaceIndex(t["workspace"]) else {
+                c.unsupported.append("app rule for \(r.appID ?? r.appName ?? "?"): unknown workspace \(describe(t["workspace"]!))")
+                continue
+            }
+            r.workspace = ws
+            // ax_role/ax_subrole dialog rules are already covered: only
+            // AXStandardWindow windows are ever tiled.
+            guard r.appID != nil || r.appName != nil || r.titleRegex != nil, r.floating || r.workspace != nil else { continue }
+            c.appRules.append(r)
+        }
+        for rule in rawWorkspaceRules {
+            guard let t = rule.table, let ws = workspaceIndex(t["workspace"]) ?? nil else { continue }
+            switch t["layout"]?.string {
+            case "bsp", "traditional": c.workspaceLayouts[ws] = .dwindle
+            case "master_stack": c.workspaceLayouts[ws] = .master
+            case nil: break
+            case let other?: c.unsupported.append("workspace rule for workspace \(ws + 1): layout \"\(other)\"")
+            }
+            if t["display"] != nil {
+                c.unsupported.append("workspace rule for workspace \(ws + 1): display (each display has its own workspaces here)")
             }
         }
         return c

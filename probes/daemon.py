@@ -28,10 +28,10 @@ def running():
     return subprocess.run(["pgrep", "-f", re.escape(BIN)], capture_output=True, text=True).stdout.strip()
 
 
-def start(log, verbose=True, timeout=6):
+def start(log, verbose=True, timeout=6, extra=()):
     """Start the app logging to `log`; True once it's managing windows."""
     start_at = os.path.getsize(log) if os.path.exists(log) else 0
-    args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else [])
+    args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else []) + list(extra)
     subprocess.run(args, check=True)
     end = time.time() + timeout
     while time.time() < end:
