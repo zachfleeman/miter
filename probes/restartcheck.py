@@ -68,7 +68,9 @@ try:
     rest = [w for w in ids if w != ids[1]]
     check("a window closed while stopped is dropped from the restored layout", pruned)
     check("the rest fill the display without gaps left for it",
-          all(inside(fr[w], d) for w in rest) and sum(fr[w][2] * fr[w][3] for w in rest) > 0.85 * d[2] * d[3],
+          # (counting any of the user's windows sharing the display)
+          all(inside(fr[w], d) for w in rest)
+          and sum(r[2] * r[3] for w, r in fr.items() if (w in rest or w not in ids) and inside(r, d)) > 0.85 * d[2] * d[3],
           str({w: fr.get(w) for w in rest}))
 
     # A saved tile only counts for the same process: a window whose id matches
@@ -82,8 +84,8 @@ try:
     assert daemon.start(LOG), "daemon didn't restart"
     log_now = lambda: open(LOG).read().rsplit("macwm running", 1)[-1]
     check("a saved tile with another pid isn't reused",
-          wait(lambda: "ignored 1 saved tile(s) of processes no longer running" in open(LOG).read(), 4)
-          and re.search(rf"\+ window {victim} .*tiled", log_now()) is not None)
+          wait(lambda: "ignored 1 saved tile(s) of processes no longer running" in open(LOG).read()
+               and re.search(rf"\+ window {victim} .*tiled", log_now()) is not None, 4))
     time.sleep(0.8)
     fr = frames()
     check("...and that window is still tiled on the display", inside(fr[victim], d), f"{fr.get(victim)}")

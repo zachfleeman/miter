@@ -127,6 +127,9 @@ final class WindowManager {
     }
     private var trees: ActiveTrees { ActiveTrees(wm: self) }
     private var suppressFollowUntil: UInt64 = 0   // after our own switch, ignore focus-driven switches
+    /// When a window last closed: macOS then activates the app's next window,
+    /// which mustn't count as the user asking for its (hidden) workspace.
+    private var lastCloseAt: UInt64 = 0
     private var zoomed: [CGDirectDisplayID: WindowID] = [:]
     private var displays: [Display] = []
     private var lastFrames: [WindowID: Rect] = [:]
@@ -469,6 +472,14 @@ final class WindowManager {
             // (Cmd+Tab, a notification, a Dock click): show that workspace, like
             // Omarchy. Ignored briefly after our own switches, whose parking
             // can make the old app report focus for a moment.
+            if let set = self.spaces[m.display], m.workspace != set.active, nowNS() - self.lastCloseAt < 1_000_000_000 {
+                // Hyprland: closing a window focuses one on the same workspace.
+                let stay = set.lastFocused[set.active].flatMap { self.windows[$0]?.workspace == set.active ? $0 : nil }
+                    ?? set.activeTree.windowIDs.first { self.windows[$0] != nil }
+                if let stay { self.focus(stay) } else { self.focused = nil; self.updateBorder(); self.focusDesktop() }
+                self.log("after a close, \(self.name(wid)) activated a window on hidden workspace \(m.workspace + 1): staying on \(set.active + 1)")
+                return
+            }
             if let set = self.spaces[m.display], m.workspace != set.active, nowNS() > self.suppressFollowUntil {
                 let what = self.switchWorkspace(m.display, to: m.workspace, focus: wid)
                 self.log("app activated a hidden window → \(what)")
@@ -946,11 +957,13 @@ final class WindowManager {
 
         case .close:
             guard let f = focused, let m = windows[f] else { break }
+            lastCloseAt = nowNS()
             workers[m.pid]?.close(f)
             what = "close \(f)"
 
         case .closeWindow(let wid):
             guard let m = windows[wid] else { what = "close \(wid): not managed"; break }
+            lastCloseAt = nowNS()
             workers[m.pid]?.close(wid)
             what = "close \(wid)"
 
@@ -1668,6 +1681,9 @@ final class WindowManager {
             } else {
                 scheduleRescan(worker.pid)
             }
+        case kAXUIElementDestroyedNotification:
+            lastCloseAt = nowNS()          // closed from the app (Cmd+W, the red button)
+            scheduleRescan(worker.pid)
         default:
             scheduleRescan(worker.pid)
         }

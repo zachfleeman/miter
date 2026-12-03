@@ -84,6 +84,14 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                 }
             }
             for gone in Set(elements.keys).subtracting(seen) {
+                // A handle that's invalid means the window really closed (still
+                // fading out on screen, perhaps): don't mistake it for an AX glitch.
+                if let el = elements[gone] {
+                    var role: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .invalidUIElement {
+                        skipped.insert(gone)
+                    }
+                }
                 elements[gone] = nil
                 lastApplied[gone] = nil
                 generation[gone] = nil
