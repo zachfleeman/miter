@@ -48,7 +48,18 @@ final class SlowContent: NSView {
     }
 }
 
-let app = NSApplication.shared
+/// `axhide` makes the app list no windows over Accessibility while they stay
+/// on screen (what a broken AX tree looks like to a window manager); `axshow` undoes it.
+final class HelperApp: NSApplication {
+    var hideFromAX = false
+    override func accessibilityWindows() -> [Any]? { hideFromAX ? [] : super.accessibilityWindows() }
+    override func accessibilityChildren() -> [Any]? { hideFromAX ? [] : super.accessibilityChildren() }
+    override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+        if hideFromAX, attribute == .windows || attribute == .children { return [] }
+        return super.accessibilityAttributeValue(attribute)
+    }
+}
+let app = HelperApp.shared as! HelperApp
 app.setActivationPolicy(quiet ? .accessory : .regular)
 var windows: [NSWindow] = []
 
@@ -111,6 +122,10 @@ func startCommandPoller() {
                             let f = w.frame
                             emit("REPORT idx=\(i) wid=\(w.windowNumber) frame=\(Int(f.origin.x)),\(Int(f.origin.y)) \(Int(f.width))x\(Int(f.height))")
                         }
+                    case "axhide":
+                        app.hideFromAX = true; emit("AXHIDDEN t=\(nowNS())")
+                    case "axshow":
+                        app.hideFromAX = false; emit("AXSHOWN t=\(nowNS())")
                     case "stop":
                         app.terminate(nil)
                     default:

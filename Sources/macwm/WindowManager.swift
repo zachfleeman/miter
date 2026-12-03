@@ -277,7 +277,7 @@ final class WindowManager {
     private func rescan(_ pid: pid_t) {
         guard let worker = workers[pid] else { return }
         let hidden = NSRunningApplication(processIdentifier: pid)?.isHidden ?? false
-        worker.discover { [weak self] found, appFocused in
+        worker.discover { [weak self] found, appFocused, skipped in
             guard let self, self.workers[pid] != nil else { return }
             guard let found else {
                 // App didn't answer: keep its windows as they are and try again.
@@ -285,7 +285,32 @@ final class WindowManager {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.rescan(pid) }
                 return
             }
-            self.sync(worker: worker, found: hidden ? [] : found)
+            let listed = Set(found.map(\.wid))
+            let unlisted = hidden ? [] : self.windows.filter {
+                $0.value.pid == pid && !listed.contains($0.key) && !skipped.contains($0.key)
+            }.map(\.key)
+            // The WindowServer still shows windows the app's AX list left out:
+            // AX is glitching (it can return junk for every app for a while, or
+            // the permission was revoked), not windows closing. Keep them and
+            // look again, backing off.
+            let glitched = unlisted.isEmpty ? [] : Set(unlisted).intersection(WindowManager.onScreenWindowIDs())
+            self.sync(worker: worker, found: hidden ? [] : found, keep: Set(glitched))
+            if !glitched.isEmpty {
+                let delay = min(16, (self.axRetry[pid] ?? 0.5) * 2)
+                if self.axRetry[pid] == nil {
+                    self.log("  \(worker.name): AX didn't list \(glitched.count) window(s) that are still on screen; "
+                        + "keeping them, retrying" + (AXIsProcessTrusted() ? "" : " (Accessibility permission is off)"))
+                }
+                self.axRetry[pid] = delay
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.rescan(pid) }
+            } else if self.axRetry.removeValue(forKey: pid) != nil {
+                // Recovered. An observer made while AX was broken may never fire.
+                self.log("  \(worker.name): AX is back; listening again")
+                if let obs = worker.observer {
+                    CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+                }
+                self.installObserver(worker)
+            }
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, let appFocused,
                self.windows[appFocused] != nil {
                 self.focused = appFocused
@@ -293,7 +318,18 @@ final class WindowManager {
         }
     }
 
-    private func sync(worker: AppWorker, found: [DiscoveredWindow]) {
+    /// Current retry delay (s) for apps whose AX list is missing on-screen windows.
+    private var axRetry: [pid_t: Double] = [:]
+
+    /// Normal-layer windows the WindowServer has on screen (works when AX doesn't).
+    nonisolated static func onScreenWindowIDs() -> Set<WindowID> {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return Set(list.compactMap { w in
+            (w[kCGWindowLayer as String] as? Int) == 0 ? (w[kCGWindowNumber as String] as? WindowID) : nil
+        })
+    }
+
+    private func sync(worker: AppWorker, found: [DiscoveredWindow], keep: Set<WindowID> = []) {
         let pid = worker.pid
         let current = Set(windows.filter { $0.value.pid == pid }.map(\.key))
         var touched = Set<CGDirectDisplayID>()
@@ -353,7 +389,7 @@ final class WindowManager {
             }
             log("+ window \(w.wid) \(worker.name) “\(w.title)” \(floating ? (ruled ? "floating (rule)" : "floating") : "tiled")")
         }
-        let gone = current.subtracting(found.map(\.wid))
+        let gone = current.subtracting(found.map(\.wid)).subtracting(keep)
         for wid in gone { if let d = windows[wid]?.display { touched.insert(d) } }
         removeWindows(Array(gone), relayout: false)
         layout(touched)

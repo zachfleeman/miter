@@ -46,14 +46,18 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
 
     /// Enumerate this app's tileable windows and deliver them on main. Delivers
     /// `nil` when the app didn't answer: that means "unknown", not "no windows".
-    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?) -> Void) {
+    /// The app's manageable windows, its focused window, and the windows it
+    /// listed that aren't manageable (fullscreen, minimised, not standard), so
+    /// a window missing from both was left out by AX, not on purpose.
+    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, Set<WindowID>) -> Void) {
         urgent { [self] in
             var found: [DiscoveredWindow] = []
+            var skipped = Set<WindowID>()
             var seen = Set<WindowID>()
             var value: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
             if err == .cannotComplete {
-                DispatchQueue.main.async { done(nil, nil) }
+                DispatchQueue.main.async { done(nil, nil, []) }
                 return
             }
             if err == .success, let wins = value as? [AXUIElement] {
@@ -62,14 +66,14 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                     // Can fail transiently; a later rescan picks the window up.
                     guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { continue }
                     if roleTimedOut(w) {
-                        DispatchQueue.main.async { done(nil, nil) }
+                        DispatchQueue.main.async { done(nil, nil, []) }
                         return
                     }
                     guard string(w, kAXRoleAttribute) == (kAXWindowRole as String),
                           string(w, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String),
                           bool(w, kAXMinimizedAttribute) != true,
                           bool(w, "AXFullScreen") != true,
-                          let frame = frame(of: w) else { continue }
+                          let frame = frame(of: w) else { skipped.insert(wid); continue }
                     var settable: DarwinBoolean = false
                     AXUIElementIsAttributeSettable(w, kAXSizeAttribute as CFString, &settable)
                     AXUIElementSetMessagingTimeout(w, AppWorker.messagingTimeout)
@@ -85,7 +89,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                 generation[gone] = nil
             }
             let focused = focusedWindowID()
-            DispatchQueue.main.async { done(found, focused) }
+            DispatchQueue.main.async { done(found, focused, skipped) }
         }
     }
 
