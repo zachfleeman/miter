@@ -328,8 +328,9 @@ final class WindowManager {
                 log("  window \(w.wid) took its reserved slot")
                 touched.insert(slot.display)
             } else if !floating {
-                trees[display.id]?.insert(w.wid, splitting: focused, in: display.visible, gap: config.innerGap)
-                touched.insert(display.id)
+                // `home`: where it was saved, if it was (else where it is now).
+                trees[home.id]?.insert(w.wid, splitting: focused, in: home.visible, gap: config.innerGap)
+                touched.insert(home.id)
             } else if isOffscreen(w.frame) {
                 // Left off-screen (e.g. parked when a previous run crashed): bring it back.
                 recenter(w.wid, pid: pid, frame: w.frame)

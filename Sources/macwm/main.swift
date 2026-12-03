@@ -9,6 +9,11 @@ import AppKit
 //                    `macwm ctl focus left`, `macwm ctl dump`, `macwm ctl quit`
 // macwm service install|uninstall|start|stop|status   login item (from macwm.app)
 
+// --log <file>: append output there (an app started with `open` has nowhere to print).
+if let i = CommandLine.arguments.firstIndex(of: "--log"), i + 1 < CommandLine.arguments.count {
+    let path = NSString(string: CommandLine.arguments[i + 1]).expandingTildeInPath
+    freopen(path, "a", stdout); freopen(path, "a", stderr)
+}
 setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered, so a log file shows lines as they happen
 var signalSources: [DispatchSourceSignal] = []
 let commandNotification = Notification.Name("dev.macwm.command")

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build build/macwm.app (menu bar only, no Dock icon).
-# Signing: ad hoc by default, so macOS drops the Accessibility grant on every
-# rebuild. Set MACWM_SIGN_IDENTITY to a code-signing identity (see
-# `security find-identity -v -p codesigning`) to keep the grant across builds.
+# Signing: with the "macwm local signing" identity if it's in the keychain (a
+# stable identity keeps the Accessibility grant across rebuilds), else ad hoc
+# (macOS then drops the grant on every rebuild). MACWM_SIGN_IDENTITY overrides.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 swift build -c release
@@ -26,5 +26,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --sign "${MACWM_SIGN_IDENTITY:--}" "$APP"
+identities=$(security find-identity -p codesigning)   # not piped into grep -q: with pipefail that can fail
+if [ -z "${MACWM_SIGN_IDENTITY:-}" ] && [[ "$identities" == *'"macwm local signing"'* ]]; then
+    MACWM_SIGN_IDENTITY="macwm local signing"
+fi
+codesign --force --sign "${MACWM_SIGN_IDENTITY:--}" --identifier dev.macwm "$APP"
 echo "built $APP (signed: ${MACWM_SIGN_IDENTITY:-ad hoc})"
