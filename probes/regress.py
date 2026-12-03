@@ -144,8 +144,15 @@ def main():
         h = min(f[1] + f[3], g[1] + g[3]) - max(f[1], g[1])
         return max(0, w) * max(0, h) / min(f[2] * f[3], g[2] * g[3])
     tiled = lambda: [w for w in frames() if w in (a, b, c) or w in frames()]
+    def tiled_now():
+        # The windows macwm tiles on the showing workspaces (from its dump), so a
+        # floating window of the user's (e.g. Xcode's) doesn't count as overlap.
+        ctl("dump"); time.sleep(0.25)
+        last = log().rsplit("focused:", 1)[-1]
+        return {int(m) for m in re.findall(r"^  (\d+) ", last, re.M)}
     def any_overlap():
-        fr = frames(); ws = [w for w in fr if not parked(fr[w])]
+        fr = frames(); tiled = tiled_now()
+        ws = [w for w in fr if not parked(fr[w]) and w in tiled]
         return max([overlap(fr[x], fr[y]) for i, x in enumerate(ws) for y in ws[i + 1:]] or [0])
     time.sleep(0.6)
     ctl("focus", a); time.sleep(0.3); ctl("stack")
