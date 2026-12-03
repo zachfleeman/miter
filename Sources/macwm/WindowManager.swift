@@ -371,7 +371,15 @@ final class WindowManager {
                 workspace = place.workspace
             }
             var spot: Dwindle.Spot?
-            let inTree = placeInTrees(w.wid)
+            var inTree = placeInTrees(w.wid)
+            if inTree != nil, restored.place(of: w.wid, pid: pid) == nil {
+                // Restored tile belongs to a window with the same id from before
+                // a logout: not this one.
+                for set in spaces.values { set.remove(w.wid) }
+                minSizes[w.wid] = nil
+                inTree = nil
+                log("  window \(w.wid): its saved tile was another process's window; placing it as new")
+            }
             if let inTree {
                 home = inTree.display
                 workspace = inTree.workspace
@@ -474,6 +482,7 @@ final class WindowManager {
     /// reserving a slot, so the app's main thread is free when its new window
     /// arrives — AX calls are answered on that thread).
     private func layout(_ which: Set<CGDirectDisplayID>, instantFor instantApp: String? = nil, animated: Bool = true) {
+        floatingCache = nil
         guard !which.isEmpty else { return }
         var perApp: [pid_t: [(WindowID, Rect)]] = [:]
         for d in displays where which.contains(d.id) {
@@ -877,6 +886,7 @@ final class WindowManager {
     // MARK: Commands
 
     func run(_ command: Command) {
+        floatingCache = nil
         let t0 = nowNS()
         var what = ""
         switch command {
@@ -1352,28 +1362,54 @@ final class WindowManager {
     /// any app reports its windows; each window then finds its tile waiting.
     /// Windows that don't come back (closed meanwhile) are pruned shortly after.
     private func restoreLayouts() {
+        // Window ids restart at login, so only ids whose saved process is still
+        // running are trusted (sync checks the pid again when each one reports).
+        let alive = { (wid: WindowID) -> Bool in
+            guard let p = self.restored.windows[String(wid)] else { return false }
+            return NSRunningApplication(processIdentifier: p.pid) != nil
+        }
         var expected = Set<WindowID>()
+        var stale = 0
         for (key, saved) in restored.layouts ?? [:] {
             guard let id = CGDirectDisplayID(key), let set = spaces[id] else { continue }
             for (i, w) in saved.enumerated() where i < set.count {
                 set.trees[i].restore(w.tree)
+                let keep = Set(set.trees[i].windowIDs.filter(alive))
+                stale += set.trees[i].windowIDs.count - keep.count
+                set.trees[i].prune(keeping: keep)
                 set.modes[i] = w.mode
                 set.masterRatio[i] = w.masterRatio
                 expected.formUnion(set.trees[i].windowIDs)
             }
         }
-        for (key, m) in restored.minSizes ?? [:] { if let wid = WindowID(key) { minSizes[wid] = m } }
+        for (key, m) in restored.minSizes ?? [:] { if let wid = WindowID(key), alive(wid) { minSizes[wid] = m } }
+        if stale > 0 { log("ignored \(stale) saved tile(s) of processes no longer running") }
         guard !expected.isEmpty else { return }
         log("restored the layout of \(expected.count) window(s)")
+        pruneRestored(expected, tries: 8)
+    }
+
+    /// Drop restored tiles whose windows aren't on screen (closed while macwm
+    /// was stopped). Ones on screen but not reported yet (a slow app) are
+    /// checked again later.
+    private func pruneRestored(_ expected: Set<WindowID>, tries: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
             guard let self else { return }
-            let missing = expected.filter { self.windows[$0] == nil }
+            let missing = expected.filter { self.windows[$0] == nil && self.placeInTrees($0) != nil }
             guard !missing.isEmpty else { return }
-            for set in self.spaces.values { for tree in set.trees { for w in missing where tree.contains(w) { tree.remove(w) } } }
-            for w in missing { self.minSizes[w] = nil }
-            self.log("dropped \(missing.count) window(s) from the restored layout (closed meanwhile)")
-            self.layoutAll()
-            self.stateChanged()
+            let shown = WindowManager.onScreenWindowIDs()
+            let gone = tries > 1 ? missing.filter { !shown.contains($0) } : missing
+            for w in gone {
+                for set in self.spaces.values { for tree in set.trees where tree.contains(w) { tree.remove(w) } }
+                self.minSizes[w] = nil
+            }
+            if !gone.isEmpty {
+                self.log("dropped \(gone.count) window(s) from the restored layout (closed meanwhile)")
+                self.layoutAll()
+                self.stateChanged()
+            }
+            let waiting = missing.subtracting(gone)
+            if !waiting.isEmpty { self.pruneRestored(waiting, tries: tries - 1) }
         }
     }
 
@@ -1521,7 +1557,7 @@ final class WindowManager {
 
     private func neighbor(_ dir: Direction) -> WindowID? {
         // Tiles and the floating windows showing over them (where they are now).
-        let frames = frontFrames().merging(visibleFloating()) { tile, _ in tile }
+        let frames = frontFrames().merging(readFloating()) { tile, _ in tile }
         guard let f = focused, let current = frames[f] ?? lastFrames[f] else { return frames.keys.sorted().first }
         // Frames are global coordinates, so navigation crosses displays.
         var candidates = frames
@@ -1535,6 +1571,18 @@ final class WindowManager {
     /// Floating windows that are showing (on their display's active workspace,
     /// or the scratchpad while it's shown), at their current frames.
     private func visibleFloating() -> [WindowID: Rect] {
+        let now = nowNS()
+        if let c = floatingCache, now - c.at < 250_000_000 { return c.frames }
+        let frames = readFloating()
+        floatingCache = (now, frames)
+        return frames
+    }
+    /// Focus follows mouse asks on every move; a WindowServer read costs up to
+    /// ms while windows move, so this is cached briefly and dropped whenever
+    /// macwm acts or an app reports a window moved or resized.
+    private var floatingCache: (at: UInt64, frames: [WindowID: Rect])?
+
+    private func readFloating() -> [WindowID: Rect] {
         var out: [WindowID: Rect] = [:]
         for (wid, m) in windows where m.floating {
             let showing = m.workspace == WindowManager.scratchpad ? scratchVisible : m.workspace == spaces[m.display]?.active
@@ -1590,6 +1638,7 @@ final class WindowManager {
     fileprivate func handle(_ notification: String, element: AXUIElement, worker: AppWorker) {
         switch notification {
         case kAXWindowMovedNotification, kAXWindowResizedNotification:
+            floatingCache = nil
             // Our own writes fire these too; only a held left button means the
             // user is dragging. Act on mouse-up (see mouseUp).
             guard NSEvent.pressedMouseButtons & 1 != 0 else { return }

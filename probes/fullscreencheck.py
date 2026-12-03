@@ -61,6 +61,11 @@ finally:
     daemon.ctl("ffm", "on")
     daemon.restore_user_daemon()
 
+# Each window leaves management twice: going fullscreen, and when closed at
+# the end. More means it was dropped while another window was fullscreen.
+counts = {w: len(re.findall(rf"- window {w}\b", open(LOG).read())) for w in ids}
+check("windows left on the desktop are never dropped meanwhile", all(c <= 2 for c in counts.values()), str(counts))
+
 failed = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))
 print(f"daemon log: {LOG}")

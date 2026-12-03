@@ -33,3 +33,13 @@ All six steps done (2026-12-02). Left for the user to decide: installing the
 login item (`macwm service install` from build/macwm.app, after removing
 rift's), and a signing identity so rebuilds keep the Accessibility grant.
 Open: second-display behaviour untested. (Minimum sizes: done 2026-12-02.)
+
+## Follow-up (2026-12-03)
+Done: recovery from AX glitches, floating-window navigation, layout (splits,
+stacks, modes, minimums) across restarts, fullscreen back to the same tile,
+two displays tested (probes/displaycheck.py). macwm now runs as a signed
+build/macwm.app; tests post input through it (probes/daemon.py).
+Untested: a display dropping out and coming back; starting via launchd.
+Known: only fullscreen entered with macwm's key returns to its old tile
+(the green button's window comes back as a new tile); starting macwm while a
+fullscreen Space is showing records that Space as home.

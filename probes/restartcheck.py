@@ -71,6 +71,23 @@ try:
           all(inside(fr[w], d) for w in rest) and sum(fr[w][2] * fr[w][3] for w in rest) > 0.85 * d[2] * d[3],
           str({w: fr.get(w) for w in rest}))
 
+    # A saved tile only counts for the same process: a window whose id matches
+    # but whose pid doesn't (ids restart at login) is placed as new.
+    import json
+    daemon.stop()
+    state = os.path.expanduser("~/Library/Application Support/macwm/state.json")
+    st = json.load(open(state)); victim = ids[0]
+    st["windows"][str(victim)]["pid"] = 999999
+    json.dump(st, open(state, "w"))
+    assert daemon.start(LOG), "daemon didn't restart"
+    log_now = lambda: open(LOG).read().rsplit("macwm running", 1)[-1]
+    check("a saved tile with another pid isn't reused",
+          wait(lambda: "ignored 1 saved tile(s) of processes no longer running" in open(LOG).read(), 4)
+          and re.search(rf"\+ window {victim} .*tiled", log_now()) is not None)
+    time.sleep(0.8)
+    fr = frames()
+    check("...and that window is still tiled on the display", inside(fr[victim], d), f"{fr.get(victim)}")
+
     # A learned minimum size survives a restart (no second overflow to relearn it).
     cmd2 = f"{TMP}/m.cmd"; open(cmd2, "w").close()
     subprocess.Popen([f"{HERE}/helper", "1", cmd2, "--min", "2000x300", "--at", f"{d[0] + 200},{d[1] + 200}"],
