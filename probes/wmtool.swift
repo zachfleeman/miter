@@ -123,6 +123,23 @@ case "drag":
     }
     usleep(80000); post(.leftMouseUp, p2)
 
+case "axlist":   // axlist <pid>: the app's AX windows, as macwm's discovery sees them
+    let app = AXUIElementCreateApplication(pid_t(args[1])!)
+    var v: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
+    print("AXWindows err \(err.rawValue)")
+    func attr(_ e: AXUIElement, _ a: String) -> String {
+        var x: CFTypeRef?
+        let r = AXUIElementCopyAttributeValue(e, a as CFString, &x)
+        return r == .success ? "\(x!)".replacingOccurrences(of: "\n", with: " ") : "err\(r.rawValue)"
+    }
+    for w in (v as? [AXUIElement]) ?? [] {
+        var wid: CGWindowID = 0
+        _ = _AXUIElementGetWindow(w, &wid)
+        print(wid, attr(w, "AXRole"), attr(w, "AXSubrole"), "min", attr(w, "AXMinimized"), "fs", attr(w, "AXFullScreen"),
+              "main", attr(w, "AXMain"), "title", attr(w, "AXTitle"))
+    }
+
 case "focused":
     let pid = pid_t(args[1])!
     let app = AXUIElementCreateApplication(pid)

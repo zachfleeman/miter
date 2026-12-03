@@ -122,6 +122,9 @@ func startCommandPoller() {
                             let f = w.frame
                             emit("REPORT idx=\(i) wid=\(w.windowNumber) frame=\(Int(f.origin.x)),\(Int(f.origin.y)) \(Int(f.width))x\(Int(f.height))")
                         }
+                    case "hide":   // "close" by hiding, as some apps (Shapr3D) do: no AX destroyed event
+                        guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
+                        windows[i].orderOut(nil); emit("HIDDEN idx=\(i) t=\(nowNS())")
                     case "close":
                         guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
                         windows[i].close(); emit("CLOSED idx=\(i) t=\(nowNS())")

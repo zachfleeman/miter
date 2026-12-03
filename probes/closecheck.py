@@ -49,6 +49,28 @@ try:
     check("not mistaken for an AX glitch", "AX didn't list" not in tail)
     check("still on workspace 7 after the close (A, on hidden workspace 1, didn't pull us there)",
           active_workspace() == 7, " | ".join(l.strip() for l in tail.splitlines() if "workspace" in l or "close" in l)[:300])
+
+    # An app that "closes" a window by hiding it (Shapr3D): no AX destroyed
+    # event, but the neighbour must still take the space.
+    daemon.ctl("workspace", 1); time.sleep(0.5)
+    open(cmd, "a").write("stop\n"); time.sleep(0.8)
+    cmd2 = f"{TMP}/h2.cmd"; open(cmd2, "w").close()
+    subprocess.Popen([f"{HERE}/helper", "2", cmd2], stdout=open(f"{TMP}/h2.log", "w"), stderr=subprocess.STDOUT)
+    wait(lambda: "READY" in open(f"{TMP}/h2.log").read(), 5)
+    c, e = (int(x) for x in re.findall(r"WIN idx=\d+ wid=(\d+)", open(f"{TMP}/h2.log").read()))
+    wait(lambda: all(re.search(rf"\+ window {w} ", log()) for w in (c, e)), 5)
+    daemon.ctl("focus", c); time.sleep(0.4); daemon.ctl("move", 6); time.sleep(0.5)
+    daemon.ctl("focus", e); time.sleep(0.4); daemon.ctl("move", 6); time.sleep(0.8)   # both on 6, together
+    frames = lambda: {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in daemon.wmtool("list").splitlines()}
+    split = frames()[e]
+    daemon.ctl("focus", c); time.sleep(0.4)
+    open(cmd2, "a").write("hide 0\n")                    # C "closed" by hiding
+    dropped = wait(lambda: re.search(rf"- window {c}\b", log()) is not None, 3)
+    grew = wait(lambda: frames()[e][2] * frames()[e][3] > split[2] * split[3] * 1.5, 3)
+    check("a window hidden on close (no AX event) leaves the layout", dropped)
+    check("...and its neighbour takes the space", grew, f"{split} → {frames().get(e)}")
+    daemon.ctl("close", e); time.sleep(0.5)
+    open(cmd2, "a").write("stop\n")
 finally:
     for w in (a, b): daemon.ctl("close", w)
     time.sleep(0.8); open(cmd, "a").write("stop\n"); time.sleep(0.8)
