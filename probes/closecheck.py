@@ -69,7 +69,12 @@ try:
     grew = wait(lambda: frames()[e][2] * frames()[e][3] > split[2] * split[3] * 1.5, 3)
     check("a window hidden on close (no AX event) leaves the layout", dropped)
     check("...and its neighbour takes the space", grew, f"{split} → {frames().get(e)}")
-    daemon.ctl("close", e); time.sleep(0.5)
+    open(cmd2, "a").write("show 0\n")                    # ...and "reopened" by showing it again
+    back = wait(lambda: len(re.findall(rf"\+ window {c} ", log())) >= 2, 3)
+    check("a hidden window shown again (no AX event) is managed again", back)
+    shared = wait(lambda: frames().get(c) and frames()[e][2] * frames()[e][3] < split[2] * split[3] * 1.5, 3)
+    check("...and shares the workspace with its neighbour again", shared, f"C {frames().get(c)}, E {frames().get(e)}")
+    daemon.ctl("close", c); daemon.ctl("close", e); time.sleep(0.5)
     open(cmd2, "a").write("stop\n")
 finally:
     for w in (a, b): daemon.ctl("close", w)

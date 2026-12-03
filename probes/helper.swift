@@ -125,6 +125,10 @@ func startCommandPoller() {
                     case "hide":   // "close" by hiding, as some apps (Shapr3D) do: no AX destroyed event
                         guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
                         windows[i].orderOut(nil); emit("HIDDEN idx=\(i) t=\(nowNS())")
+                    case "show":   // "reopen" a hidden window, as Shapr3D does: no AX created event
+                        guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
+                        windows[i].makeKeyAndOrderFront(nil); app.activate(ignoringOtherApps: true)
+                        emit("SHOWN idx=\(i) t=\(nowNS())")
                     case "close":
                         guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
                         windows[i].close(); emit("CLOSED idx=\(i) t=\(nowNS())")

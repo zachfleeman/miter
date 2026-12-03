@@ -222,7 +222,7 @@ final class WindowManager {
         }
         nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let p = WindowManager.pid(n) else { return }
-            MainActor.assumeIsolated { self?.refreshFocus(pid: p); self?.checkVanished() }
+            MainActor.assumeIsolated { self?.refreshFocus(pid: p); self?.checkOnScreen() }
         }
         for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
             nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
@@ -463,18 +463,34 @@ final class WindowManager {
         if relayout { layout(touched) }
     }
 
-    /// Some apps "close" a window by hiding it (Shapr3D), which sends none of
-    /// the AX notifications we listen to. Focus moves when that happens, so
-    /// then: any window on a showing workspace that's no longer on screen gets
-    /// its app rescanned.
-    private func checkVanished() {
-        let onScreen = WindowManager.onScreenWindowIDs()
+    /// Some apps "close" a window by hiding it and "reopen" it by showing it
+    /// again (Shapr3D), which sends none of the AX notifications we listen to.
+    /// Focus moves when that happens, so then: a window on a showing workspace
+    /// that's gone from the screen, or an unmanaged one that has just come on
+    /// screen, gets its app rescanned.
+    private func checkOnScreen() {
+        let onScreen = WindowManager.onScreenWindows()
         var apps = Set<pid_t>()
-        for (wid, m) in windows where !onScreen.contains(wid) && !dragging.contains(wid) {
+        for (wid, m) in windows where onScreen[wid] == nil && !dragging.contains(wid) {
             let showing = m.workspace == WindowManager.scratchpad ? scratchVisible : m.workspace == spaces[m.display]?.active
             if showing { apps.insert(m.pid) }
         }
+        for (wid, pid) in onScreen where windows[wid] == nil && !lastOnScreen.contains(wid) && workers[pid] != nil {
+            apps.insert(pid)
+        }
+        lastOnScreen = Set(onScreen.keys)
         for pid in apps { scheduleRescan(pid) }
+    }
+    private var lastOnScreen = Set<WindowID>()
+
+    /// Normal-layer windows on screen, with their owners.
+    nonisolated static func onScreenWindows() -> [WindowID: pid_t] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var out: [WindowID: pid_t] = [:]
+        for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
+            if let wid = w[kCGWindowNumber as String] as? WindowID, let pid = w[kCGWindowOwnerPID as String] as? pid_t { out[wid] = pid }
+        }
+        return out
     }
 
     private func refreshFocus(pid: pid_t) {
@@ -1674,7 +1690,7 @@ final class WindowManager {
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == worker.pid {
                 refreshFocus(pid: worker.pid)
             }
-            checkVanished()
+            checkOnScreen()
         case kAXWindowCreatedNotification:
             if let bid = worker.bundleID, let slot = slots[bid]?.first,
                let d = displays.first(where: { $0.id == slot.display }),
