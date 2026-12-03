@@ -90,6 +90,23 @@ try:
     line = next((l for l in log()[mark:].splitlines() if f"+ window {c} " in l), "")
     check("reopened after a restart: lands on the current workspace (5), not its saved one (6)",
           back and "hidden workspace" not in line and active_workspace() == 5, line.strip())
+    # ...and the same when macwm restarts while the window is closed (hidden):
+    # once startup is over, its saved placement no longer applies.
+    daemon.ctl("move", 6); time.sleep(0.5)
+    daemon.stop(); assert daemon.start(LOG), "daemon didn't restart"     # saved: C on 6
+    wait(lambda: log().count(f"+ window {c} ") >= 4, 5)
+    daemon.ctl("ffm", "off"); daemon.ctl("workspace", 6); time.sleep(0.5)
+    open(cmd2, "a").write("hide 0\n"); time.sleep(1)
+    daemon.stop(); assert daemon.start(LOG), "daemon didn't restart"     # C hidden while it starts
+    daemon.ctl("ffm", "off")
+    time.sleep(16)                                                        # past startup
+    daemon.ctl("workspace", 5); time.sleep(0.5)
+    mark = len(log())
+    open(cmd2, "a").write("show 0\n")
+    back = wait(lambda: re.search(rf"\+ window {c} ", log()[mark:]) is not None, 3)
+    line = next((l for l in log()[mark:].splitlines() if f"+ window {c} " in l), "")
+    check("closed while macwm restarted, reopened later: lands on the current workspace",
+          back and "hidden workspace" not in line and active_workspace() == 5, line.strip())
     daemon.ctl("close", c); time.sleep(0.5)
     open(cmd2, "a").write("stop\n")
 finally:

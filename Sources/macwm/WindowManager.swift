@@ -345,13 +345,17 @@ final class WindowManager {
 
     private var loggedSkips: [WindowID: String] = [:]
     /// Windows that have left during this run. The previous run's saved
-    /// placement is only for windows reappearing after a restart; an app that
-    /// hides a window on close and shows the same one again (Bear, Shapr3D)
-    /// gets it on the current workspace, like any new window.
+    /// placements are for the windows apps report as macwm starts; one that
+    /// appears later, or comes back after leaving (Bear and Shapr3D hide a
+    /// window on close and show the same one again), is a new window and goes
+    /// to the current workspace.
     private var leftThisRun = Set<WindowID>()
+    private static let startupGrace: UInt64 = 15_000_000_000
+    private var starting: Bool { nowNS() - startedAt < WindowManager.startupGrace }
 
     private func savedPlace(_ wid: WindowID, pid: pid_t) -> SavedState.Place? {
-        leftThisRun.contains(wid) ? nil : restored.place(of: wid, pid: pid)
+        guard starting, !leftThisRun.contains(wid) else { return nil }
+        return restored.place(of: wid, pid: pid)
     }
     private let startedAt = nowNS()
 
@@ -1495,9 +1499,13 @@ final class WindowManager {
 
     private func currentState() -> SavedState {
         var s = SavedState()
-        // Keep entries for windows whose apps haven't answered yet this run.
-        for (key, place) in restored.windows where workers[place.pid] != nil || NSRunningApplication(processIdentifier: place.pid) != nil {
-            s.windows[key] = place
+        // Keep entries for windows whose apps haven't answered yet, while
+        // starting; after that, a window that hasn't shown up isn't coming back
+        // as it was.
+        if starting {
+            for (key, place) in restored.windows where workers[place.pid] != nil || NSRunningApplication(processIdentifier: place.pid) != nil {
+                s.windows[key] = place
+            }
         }
         for (wid, m) in windows {
             s.windows[String(wid)] = .init(display: m.display, workspace: m.workspace, pid: m.pid)
