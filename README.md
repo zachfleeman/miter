@@ -96,6 +96,10 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
     macwm ctl workspace 3 | move 2 [nofollow] | nextws [skip] | prevws | lastws
     macwm ctl newwindow <app> | retile | reload | dump | quit
 
+`macwm ctl exec` is refused unless macwm was started with `--allow-exec <path>`
+for that program (otherwise any local program could run things with macwm's
+Accessibility permission); `exec` bindings in the config are unaffected.
+
 ## Tests
     swift test                         # layout core
     caffeinate -di python3 probes/regress.py   # the app, end to end (test windows only)

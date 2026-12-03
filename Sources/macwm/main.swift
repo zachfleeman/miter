@@ -41,6 +41,13 @@ if let i = args.firstIndex(of: "--mod"), i + 1 < args.count {
     }
 }
 
+// `macwm ctl exec` would let any local program run something with macwm's
+// Accessibility permission, so it's refused unless started with
+// --allow-exec <path> for that program (the test harness allows wmtool).
+// exec bindings in the config aren't affected.
+var allowedExec = Set<String>()
+for (i, a) in args.enumerated() where a == "--allow-exec" && i + 1 < args.count { allowedExec.insert(args[i + 1]) }
+
 // --config <file>: another config (tests use one with rules for their windows).
 let configPath = args.firstIndex(of: "--config").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
 let config = Config.load(path: configPath ?? Config.defaultPath, fallbackMod: fallbackMod)
@@ -73,6 +80,10 @@ DistributedNotificationCenter.default().addObserver(
     MainActor.assumeIsolated {
         guard let cmd = Command(text) else { return }
         if manager == nil { if case .quit = cmd { exit(0) }; return }   // still waiting for permission
+        if case .exec(let argv) = cmd, !allowedExec.contains(argv[0]) {
+            print("refused 'ctl exec \(argv[0])': not allowed (start with --allow-exec <path>)")
+            return
+        }
         manager.run(cmd)
     }
 }

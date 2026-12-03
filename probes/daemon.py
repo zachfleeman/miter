@@ -28,10 +28,13 @@ def running():
     return subprocess.run(["pgrep", "-f", re.escape(BIN)], capture_output=True, text=True).stdout.strip()
 
 
-def start(log, verbose=True, timeout=6, extra=()):
-    """Start the app logging to `log`; True once it's managing windows."""
+def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True):
+    """Start the app logging to `log`; True once it's managing windows.
+    Test daemons allow `ctl exec` of wmtool (posting input); the user's don't."""
     start_at = os.path.getsize(log) if os.path.exists(log) else 0
     args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else []) + list(extra)
+    if allow_wmtool:
+        args += ["--allow-exec", WM]
     subprocess.run(args, check=True)
     end = time.time() + timeout
     while time.time() < end:
@@ -55,7 +58,7 @@ def stop(timeout=5):
 def restore_user_daemon():
     """Leave one quiet daemon running, as the user runs it."""
     stop()
-    start(USER_LOG, verbose=False)
+    start(USER_LOG, verbose=False, allow_wmtool=False)
 
 
 def post(*args, timeout=5):
