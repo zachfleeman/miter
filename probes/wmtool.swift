@@ -126,12 +126,17 @@ case "drag":
 case "axlist":   // axlist <pid>: the app's AX windows, as macwm's discovery sees them
     let app = AXUIElementCreateApplication(pid_t(args[1])!)
     var v: CFTypeRef?
+    let t0 = DispatchTime.now().uptimeNanoseconds
     let err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
-    print("AXWindows err \(err.rawValue)")
+    print("AXWindows err \(err.rawValue) in \(Int(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6)) ms")
+    AXUIElementSetMessagingTimeout(app, 0.25)        // as macwm does
     func attr(_ e: AXUIElement, _ a: String) -> String {
         var x: CFTypeRef?
+        let t0 = DispatchTime.now().uptimeNanoseconds
         let r = AXUIElementCopyAttributeValue(e, a as CFString, &x)
-        return r == .success ? "\(x!)".replacingOccurrences(of: "\n", with: " ") : "err\(r.rawValue)"
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+        let v = r == .success ? "\(x!)".replacingOccurrences(of: "\n", with: " ") : "err\(r.rawValue)"
+        return ms > 20 ? "\(v)(\(Int(ms))ms)" : v
     }
     for w in (v as? [AXUIElement]) ?? [] {
         var wid: CGWindowID = 0

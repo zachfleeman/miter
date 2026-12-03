@@ -282,38 +282,40 @@ final class WindowManager {
     private func rescan(_ pid: pid_t) {
         guard let worker = workers[pid] else { return }
         let hidden = NSRunningApplication(processIdentifier: pid)?.isHidden ?? false
-        worker.discover { [weak self] found, appFocused, skipped in
+        worker.discover { [weak self] found, appFocused, skipped, stuck in
             guard let self, self.workers[pid] != nil else { return }
+            let onScreen = WindowManager.onScreenWindowIDs()
+            let mine = self.windows.filter { $0.value.pid == pid }
+            // Should be visible (its workspace is showing) but isn't on screen:
+            // closed or hidden by the app, whatever AX says.
+            let vanished = self.away ? [] : Set(mine.filter { !onScreen.contains($0.key) && self.isShowing($0.value) }.map(\.key))
             guard let found else {
-                // App didn't answer: keep its windows as they are and try again.
-                self.log("  \(worker.name) not responding; keeping its windows, retrying")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.rescan(pid) }
+                // App didn't answer at all: keep its windows as they are, except
+                // ones that have left the screen, and ask again later.
+                if !vanished.isEmpty { self.removeWindows(Array(vanished)) }
+                self.retry(pid, "\(worker.name) not responding; keeping its windows")
                 return
             }
             let listed = Set(found.map(\.wid))
-            let unlisted = hidden ? [] : self.windows.filter {
-                $0.value.pid == pid && !listed.contains($0.key) && !skipped.contains($0.key)
-            }.map(\.key)
-            // The WindowServer still shows windows the app's AX list left out:
-            // AX is glitching (it can return junk for every app for a while, or
-            // the permission was revoked), not windows closing. Keep them and
-            // look again, backing off.
+            let unlisted = hidden ? [] : mine.keys.filter { !listed.contains($0) && !skipped.contains($0) && !stuck.contains($0) }
             if !unlisted.isEmpty, self.away {
                 // On another Space (fullscreen app): the desktop's windows are
                 // just out of sight. Keep them as they are; coming back rescans.
-                self.sync(worker: worker, found: found, keep: Set(unlisted).intersection(WindowManager.existingWindowIDs()))
+                self.sync(worker: worker, found: found, keep: Set(unlisted).intersection(WindowManager.existingWindowIDs()).union(stuck))
                 return
             }
-            let glitched = unlisted.isEmpty ? [] : Set(unlisted).intersection(WindowManager.onScreenWindowIDs())
-            self.sync(worker: worker, found: hidden ? [] : found, keep: Set(glitched))
+            // The WindowServer still shows windows the app's AX list left out:
+            // AX is glitching (it can return junk for every app for a while, or
+            // the permission was revoked), not windows closing. Keep them, and
+            // windows whose attributes timed out, unless they've left the screen.
+            let glitched = Set(unlisted).intersection(onScreen)
+            let keep = glitched.union(stuck.subtracting(vanished))
+            self.sync(worker: worker, found: hidden ? [] : found, keep: keep)
             if !glitched.isEmpty {
-                let delay = min(16, (self.axRetry[pid] ?? 0.5) * 2)
-                if self.axRetry[pid] == nil {
-                    self.log("  \(worker.name): AX didn't list \(glitched.count) window(s) that are still on screen; "
-                        + "keeping them, retrying" + (AXIsProcessTrusted() ? "" : " (Accessibility permission is off)"))
-                }
-                self.axRetry[pid] = delay
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.rescan(pid) }
+                self.retry(pid, "\(worker.name): AX didn't list \(glitched.count) window(s) that are still on screen; keeping them"
+                    + (AXIsProcessTrusted() ? "" : " (Accessibility permission is off)"))
+            } else if !stuck.isEmpty {
+                self.retry(pid, "\(worker.name): \(stuck.count) window(s) didn't answer in time; leaving them as they are")
             } else if self.axRetry.removeValue(forKey: pid) != nil {
                 // Recovered. An observer made while AX was broken may never fire.
                 self.log("  \(worker.name): AX is back; listening again")
@@ -328,6 +330,24 @@ final class WindowManager {
             }
         }
     }
+
+    private func isShowing(_ m: Managed) -> Bool {
+        m.workspace == WindowManager.scratchpad ? scratchVisible : m.workspace == spaces[m.display]?.active
+    }
+
+    /// One pending retry per app, backing off 1 → 16 s; logged once per episode.
+    private func retry(_ pid: pid_t, _ reason: String) {
+        guard !retryPending.contains(pid) else { return }
+        if axRetry[pid] == nil { log("  \(reason), retrying") }
+        let delay = min(16, (axRetry[pid] ?? 0.5) * 2)
+        axRetry[pid] = delay
+        retryPending.insert(pid)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.retryPending.remove(pid)
+            self?.rescan(pid)
+        }
+    }
+    private var retryPending = Set<pid_t>()
 
     /// Current retry delay (s) for apps whose AX list is missing on-screen windows.
     private var axRetry: [pid_t: Double] = [:]

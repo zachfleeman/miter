@@ -47,6 +47,38 @@ try:
     check("AX back: macwm notices on its own (retry)", wait(lambda: "AX is back" in log(), 6))
     m = managed()
     check("both windows still managed after recovery", f" {a} " in m and f" {b} " in m)
+    # An app that stops answering altogether: retries don't pile up, its
+    # windows stay, and it's picked up again when it answers.
+    mark = len(log())
+    open(cmd, "a").write("freeze 4\n"); time.sleep(0.3)
+    for _ in range(5):
+        daemon.ctl("retile"); time.sleep(0.4)
+    time.sleep(5)
+    tail = log()[mark:]
+    check("frozen app: 'not responding' logged once, retries don't pile up",
+          tail.count("not responding") == 1, f"{tail.count('not responding')} times")
+    m = managed()
+    check("frozen app: its windows stay managed", f" {a} " in m and f" {b} " in m)
+    check("frozen app: picked up again once it answers", wait(lambda: "AX is back" in log()[mark:], 20))
+    # A window that disappears while its app isn't answering (Shapr3D after a
+    # close) still leaves the layout.
+    daemon.ctl("focus", a); time.sleep(0.5)                # B isn't focused: hiding it moves no focus
+    mark1 = len(log())
+    open(cmd, "a").write("hide 1\n")
+    off = lambda: str(b) not in daemon.wmtool("list")
+    wait(off, 2)                                            # hidden on screen first (a real app's hide)
+    mark2 = len(log())
+    open(cmd, "a").write("freeze 4\n"); time.sleep(0.2)
+    daemon.ctl("retile")
+    # (Hiding usually makes the app send an AX event, so it's often caught
+    # before the freeze; either way it mustn't wait for the app to answer.)
+    def dropped_before_thaw():
+        t = log()[mark1:]
+        i = re.search(rf"- window {b}\b", t)
+        j = t.find("AX is back")
+        return i is not None and (j < 0 or i.start() < j)
+    check("frozen app: a window that left the screen is dropped without waiting for it", wait(dropped_before_thaw, 2.5))
+    time.sleep(4)
     daemon.ctl("close", a)
     check("a window that really closes is dropped", wait(lambda: re.search(rf"- window {a}\b", log()) is not None, 3))
 finally:

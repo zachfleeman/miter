@@ -49,15 +49,18 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
     /// The app's manageable windows, its focused window, and the windows it
     /// listed that aren't manageable (fullscreen, minimised, not standard), so
     /// a window missing from both was left out by AX, not on purpose.
-    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, Set<WindowID>) -> Void) {
+    /// `stuck`: windows whose attributes timed out (left as they are, rather
+    /// than giving up on the whole app).
+    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, Set<WindowID>, Set<WindowID>) -> Void) {
         urgent { [self] in
             var found: [DiscoveredWindow] = []
             var skipped = Set<WindowID>()
+            var stuck = Set<WindowID>()
             var seen = Set<WindowID>()
             var value: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
             if err == .cannotComplete {
-                DispatchQueue.main.async { done(nil, nil, []) }
+                DispatchQueue.main.async { done(nil, nil, [], []) }
                 return
             }
             if err == .success, let wins = value as? [AXUIElement] {
@@ -66,8 +69,8 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                     // Can fail transiently; a later rescan picks the window up.
                     guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { continue }
                     if roleTimedOut(w) {
-                        DispatchQueue.main.async { done(nil, nil, []) }
-                        return
+                        stuck.insert(wid); seen.insert(wid)   // keep its element; ask again later
+                        continue
                     }
                     guard string(w, kAXRoleAttribute) == (kAXWindowRole as String),
                           string(w, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String),
@@ -97,7 +100,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                 generation[gone] = nil
             }
             let focused = focusedWindowID()
-            DispatchQueue.main.async { done(found, focused, skipped) }
+            DispatchQueue.main.async { done(found, focused, skipped, stuck) }
         }
     }
 

@@ -129,6 +129,9 @@ func startCommandPoller() {
                         guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
                         windows[i].makeKeyAndOrderFront(nil); app.activate(ignoringOtherApps: true)
                         emit("SHOWN idx=\(i) t=\(nowNS())")
+                    case "freeze":   // block the main thread: AX requests to the app time out
+                        guard parts.count == 2, let secs = Double(parts[1]) else { return }
+                        emit("FREEZE t=\(nowNS())"); usleep(useconds_t(secs * 1e6)); emit("THAWED t=\(nowNS())")
                     case "close":
                         guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
                         windows[i].close(); emit("CLOSED idx=\(i) t=\(nowNS())")
