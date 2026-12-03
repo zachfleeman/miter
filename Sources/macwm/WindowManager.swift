@@ -344,6 +344,15 @@ final class WindowManager {
     }
 
     private var loggedSkips: [WindowID: String] = [:]
+    /// Windows that have left during this run. The previous run's saved
+    /// placement is only for windows reappearing after a restart; an app that
+    /// hides a window on close and shows the same one again (Bear, Shapr3D)
+    /// gets it on the current workspace, like any new window.
+    private var leftThisRun = Set<WindowID>()
+
+    private func savedPlace(_ wid: WindowID, pid: pid_t) -> SavedState.Place? {
+        leftThisRun.contains(wid) ? nil : restored.place(of: wid, pid: pid)
+    }
     private let startedAt = nowNS()
 
     private func isShowing(_ m: Managed) -> Bool {
@@ -403,14 +412,14 @@ final class WindowManager {
             // Seen before this restart? Put it back on its workspace.
             var home = display
             var workspace = spaces[display.id]?.active ?? 0
-            if let place = restored.place(of: w.wid, pid: pid), let d = displays.first(where: { $0.id == place.display }),
+            if let place = savedPlace(w.wid, pid: pid), let d = displays.first(where: { $0.id == place.display }),
                let set = spaces[d.id], (0..<set.count).contains(place.workspace) {
                 home = d
                 workspace = place.workspace
             }
             var spot: Dwindle.Spot?
             var inTree = placeInTrees(w.wid)
-            if inTree != nil, restored.place(of: w.wid, pid: pid) == nil {
+            if inTree != nil, savedPlace(w.wid, pid: pid) == nil {
                 // Restored tile belongs to a window with the same id from before
                 // a logout: not this one.
                 for set in spaces.values { set.remove(w.wid) }
@@ -429,7 +438,7 @@ final class WindowManager {
                 workspace = back.workspace
                 spot = back.spot
             }
-            if let place = restored.place(of: w.wid, pid: pid), place.workspace == WindowManager.scratchpad {
+            if let place = savedPlace(w.wid, pid: pid), place.workspace == WindowManager.scratchpad {
                 // It was in the scratchpad: still there, still hidden.
                 windows[w.wid] = Managed(pid: pid, display: home.id, floating: true, workspace: WindowManager.scratchpad)
                 hide(w.wid)
@@ -492,6 +501,7 @@ final class WindowManager {
             openedAt[wid] = nil
             touched.insert(m.display)
             if focused == wid { focused = nil }
+            leftThisRun.insert(wid)
             log("- window \(wid)")
         }
         if !wids.isEmpty { updateCovers(); stateChanged() }

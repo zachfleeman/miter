@@ -74,7 +74,23 @@ try:
     check("a hidden window shown again (no AX event) is managed again", back)
     shared = wait(lambda: frames().get(c) and frames()[e][2] * frames()[e][3] < split[2] * split[3] * 1.5, 3)
     check("...and shares the workspace with its neighbour again", shared, f"C {frames().get(c)}, E {frames().get(e)}")
-    daemon.ctl("close", c); daemon.ctl("close", e); time.sleep(0.5)
+    # Bear: the saved placement from before a restart doesn't pull a window
+    # that was closed (hidden) and reopened back to its old workspace.
+    daemon.ctl("close", e); time.sleep(0.5)                  # C alone on workspace 6
+    daemon.stop(); assert daemon.start(LOG), "daemon didn't restart"   # saved: C on 6
+    wait(lambda: len(re.findall(rf"\+ window {c} ", log())) >= 3, 5)
+    daemon.ctl("ffm", "off")
+    daemon.ctl("workspace", 6); time.sleep(0.5)
+    open(cmd2, "a").write("hide 0\n")
+    wait(lambda: len(re.findall(rf"- window {c}\b", log())) >= 2, 3)
+    daemon.ctl("workspace", 5); time.sleep(0.5)
+    mark = len(log())
+    open(cmd2, "a").write("show 0\n")
+    back = wait(lambda: re.search(rf"\+ window {c} ", log()[mark:]) is not None, 3)
+    line = next((l for l in log()[mark:].splitlines() if f"+ window {c} " in l), "")
+    check("reopened after a restart: lands on the current workspace (5), not its saved one (6)",
+          back and "hidden workspace" not in line and active_workspace() == 5, line.strip())
+    daemon.ctl("close", c); time.sleep(0.5)
     open(cmd2, "a").write("stop\n")
 finally:
     for w in (a, b): daemon.ctl("close", w)
