@@ -11,14 +11,16 @@ import os, re, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-BIN = f"{ROOT}/.build/release/macwm"
+sys.path.insert(0, HERE)
+import daemon
+BIN = daemon.BIN
 WM, BT = f"{HERE}/wmtool", f"{HERE}/bordertool"
 TMP = tempfile.mkdtemp()
 LOG = f"{TMP}/daemon.log"
-subprocess.run(["make", "-s", "-C", HERE, "helper", "wmtool", "bordertool"], check=True)
+daemon.build()
 
 def ctl(*a): subprocess.run([BIN, "ctl", *map(str, a)], capture_output=True, timeout=5)
-def wm(*a): return subprocess.run([WM, *map(str, a)], capture_output=True, text=True).stdout
+def wm(*a): return daemon.wmtool(*a)
 def frames(): return {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in wm("list").splitlines()}
 def displays(): return [tuple(int(x) for x in l.split()) for l in wm("displays").splitlines()]
 def dump():
@@ -62,9 +64,8 @@ if len(ds) != 2: sys.exit(f"needs exactly two displays, found {ds}")
 d1, d2 = sorted(ds)
 user_before = frames()
 
-ctl("quit"); time.sleep(1.2)
-daemon = subprocess.Popen([BIN, "--verbose"], stdout=open(LOG, "w"), stderr=subprocess.STDOUT)
-time.sleep(2.5)
+daemon.stop()
+assert daemon.start(LOG), "daemon didn't start"
 helpers = []
 def helper(n, at, tag):
     cmd, log = f"{TMP}/{tag}.cmd", f"{TMP}/{tag}.log"
@@ -76,9 +77,13 @@ def helper(n, at, tag):
     wait(lambda: all(re.search(rf"\+ window {w} ", open(LOG).read()) for w in ids), 5)
     return ids
 
+def display2_to_workspace1():
+    ctl("display", "right"); time.sleep(0.3); ctl("workspace", 1); time.sleep(0.4)
+
 ids = []
 try:
     ctl("ffm", "off")
+    display2_to_workspace1()            # start from a known state
     a, b, c = helper(3, (d2[0] + 100, d2[1] + 150), "h2"); ids += [a, b, c]
     time.sleep(1)
     fr = frames()
@@ -152,8 +157,10 @@ try:
     # Focus follows mouse across displays
     ctl("ffm", "on"); time.sleep(0.3)
     for w in (d, a):
-        r = frames()[w]; wm("move", r[0] + r[2] // 2, r[1] + r[3] // 2); time.sleep(0.5)
-        check(f"ffm onto {'D (display 1)' if w == d else 'A (display 2)'}", focused() == w and hugs(border(), frames()[w]), f"{focused()}")
+        r = frames()[w]; wm("move", r[0] + r[2] // 2, r[1] + r[3] // 2)
+        ok = wait(lambda: focused() == w and hugs(border(), frames()[w]), 2)
+        check(f"ffm onto {'D (display 1)' if w == d else 'A (display 2)'}", ok,
+              f"wanted {w}, focused {focused()}, border {border()}, window {frames()[w]}")
     ctl("ffm", "off")
 except Abort:
     pass
@@ -164,13 +171,12 @@ finally:
     time.sleep(0.8)
     ctl("display", "left"); time.sleep(0.3)
     ctl("workspace", 1); time.sleep(0.5)
+    display2_to_workspace1()
+    ctl("display", "left"); time.sleep(0.3)
     ctl("ffm", "on")
-    ctl("quit"); daemon.wait(timeout=5)
-    subprocess.Popen(f"nohup '{BIN}' >> ~/Library/Logs/macwm.log 2>&1 &", shell=True)
-    time.sleep(1.5)
-    after = frames()
-    check("user's windows back where they were", all(after.get(w) == user_before[w] for w in user_before if w in after),
-          str({w: after.get(w) for w in user_before}))
+    daemon.restore_user_daemon()
+    back = lambda: all(frames().get(w) == user_before[w] for w in user_before if w in frames())
+    check("user's windows back where they were", wait(back, 4), str({w: frames().get(w) for w in user_before}))
 
 failed = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))

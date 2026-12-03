@@ -393,6 +393,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
             let r = WindowManager.parkRect(display: display, width: f.width, height: f.height, others: others)
             setPosition(el, r)
             lastApplied[wid] = nil
+            generation[wid] = (generation[wid] ?? 0) + 1   // a pending recheck mustn't bring it back
         }
     }
 

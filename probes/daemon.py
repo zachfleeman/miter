@@ -1,0 +1,84 @@
+"""Run the macwm app for tests.
+
+macwm runs as build/macwm.app (signed with the local identity), so it has its
+own Accessibility grant; the test process doesn't. Anything that needs the
+grant, like posting mouse and key events, runs through the daemon:
+`macwm ctl exec wmtool ...` starts wmtool as a child of macwm.app.
+"""
+import os, re, subprocess, time, uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+APP = f"{ROOT}/build/macwm.app"
+BIN = f"{APP}/Contents/MacOS/macwm"
+WM = f"{HERE}/wmtool"
+USER_LOG = os.path.expanduser("~/Library/Logs/macwm.log")
+
+
+def build():
+    subprocess.run([f"{ROOT}/scripts/bundle.sh"], check=True, capture_output=True)
+    subprocess.run(["make", "-s", "-C", HERE, "helper", "wmtool", "bordertool"], check=True)
+
+
+def ctl(*a):
+    subprocess.run([BIN, "ctl", *map(str, a)], capture_output=True, timeout=5)
+
+
+def running():
+    return subprocess.run(["pgrep", "-f", re.escape(BIN)], capture_output=True, text=True).stdout.strip()
+
+
+def start(log, verbose=True, timeout=6):
+    """Start the app logging to `log`; True once it's managing windows."""
+    start_at = os.path.getsize(log) if os.path.exists(log) else 0
+    args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else [])
+    subprocess.run(args, check=True)
+    end = time.time() + timeout
+    while time.time() < end:
+        if os.path.exists(log):
+            with open(log) as f:
+                f.seek(start_at)
+                if "macwm running" in f.read():
+                    return True
+        time.sleep(0.1)
+    return False
+
+
+def stop(timeout=5):
+    ctl("quit")
+    end = time.time() + timeout
+    while time.time() < end and running():
+        time.sleep(0.1)
+    return not running()
+
+
+def restore_user_daemon():
+    """Leave one quiet daemon running, as the user runs it."""
+    stop()
+    start(USER_LOG, verbose=False)
+
+
+def post(*args, timeout=5):
+    """Run wmtool through the daemon (so its events come from macwm.app);
+    waits for it to finish and returns what it printed."""
+    out = f"/tmp/macwm-wmtool-{uuid.uuid4().hex}.out"
+    ctl("exec", WM, "--out", out, *map(str, args))
+    end = time.time() + timeout
+    while time.time() < end and not os.path.exists(out):
+        time.sleep(0.02)
+    text = open(out).read() if os.path.exists(out) else ""
+    for p in (out, out + ".part"):
+        if os.path.exists(p):
+            os.remove(p)
+    return text
+
+
+# wmtool subcommands that need the Accessibility grant (AX reads or posted
+# events) run through the daemon; the rest (window lists) run directly.
+NEEDS_GRANT = {"press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
+
+
+def wmtool(*args, timeout=15):
+    if args and args[0] in NEEDS_GRANT:
+        return post(*args, timeout=timeout)
+    return subprocess.run([WM, *map(str, args)], capture_output=True, text=True).stdout

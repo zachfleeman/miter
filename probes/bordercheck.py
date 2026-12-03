@@ -5,9 +5,12 @@ Also reports how the border tracks during animations. Stops before acting if
 focus lands on a window that isn't a test window. Run under `caffeinate -di`.
 """
 import subprocess, time, os, re, sys, tempfile
-ROOT = os.path.expanduser("~/workspace/macwm"); BIN = f"{ROOT}/.build/release/macwm"
+ROOT = os.path.expanduser("~/workspace/macwm")
+sys.path.insert(0, f"{ROOT}/probes")
+import daemon
+BIN = daemon.BIN
 BT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bordertool")
-subprocess.run(["make", "-s", "-C", os.path.dirname(os.path.abspath(__file__)), "bordertool", "helper"], check=True)
+daemon.build()
 TMP = tempfile.mkdtemp(); LOG = f"{TMP}/daemon.log"
 def ctl(*a): subprocess.run([BIN, "ctl", *map(str, a)], capture_output=True, timeout=5)
 def snap():
@@ -46,8 +49,8 @@ def track(name, wid, action, secs=0.6):
     time.sleep(0.02); action(); out = p.communicate()[0].strip()
     print(f"        tracking {name}: {out}", flush=True)
 
-ctl("quit"); time.sleep(1.2)
-d = subprocess.Popen([BIN, "--verbose"], stdout=open(LOG, "w"), stderr=subprocess.STDOUT); time.sleep(2.5)
+daemon.stop()
+assert daemon.start(LOG), "daemon didn't start"
 cmd = f"{TMP}/h.cmd"; open(cmd, "w").close()
 subprocess.Popen([f"{ROOT}/probes/helper", "3", cmd], stdout=open(f"{TMP}/h.log", "w"), stderr=subprocess.STDOUT)
 time.sleep(3)
@@ -81,7 +84,7 @@ try:
     ctl("focus", a); ctl("ffm", "on"); time.sleep(0.3)
     for target, label in ((c, "C"), (a, "A")):
         border, wins = snap(); x, y, w_, h_ = wins[target]
-        subprocess.run([f"{ROOT}/probes/wmtool", "move", str(x + w_ // 2), str(y + h_ // 2)])
+        daemon.wmtool("move", x + w_ // 2, y + h_ // 2)
         check(f"ffm onto {label}")
         if focused() != target: print(f"        (expected {target})")
     ctl("ffm", "off")
@@ -93,7 +96,6 @@ except Abort:
 finally:
     for w in ids: ctl("close", w)
     time.sleep(0.8); open(cmd, "a").write("stop\n"); time.sleep(0.8); ctl("ffm", "on")
-    ctl("quit"); d.wait(timeout=5)
-    subprocess.Popen(f"nohup '{BIN}' >> ~/Library/Logs/macwm.log 2>&1 &", shell=True); time.sleep(2)
+    daemon.restore_user_daemon()
 fails = [n for n, ok in results if not ok]
 print(f"{len(results) - len(fails)}/{len(results)} passed" + (f"; FAILED: {fails}" if fails else ""))

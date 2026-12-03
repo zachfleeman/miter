@@ -75,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 w.collectionBehavior = [.ignoresCycle, .stationary]
             }
             w.orderFrontRegardless()
+            if origin != nil { w.setFrame(w.frameRect(forContentRect: rect), display: true) }   // AppKit moved it on open
             windows.append(w)
             emit("WIN idx=\(i) wid=\(w.windowNumber) t=\(nowNS())")
         }

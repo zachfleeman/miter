@@ -67,7 +67,14 @@ func focusedNow() -> (pid_t, CGWindowID) {
     return (pid, wid)
 }
 
-let args = Array(CommandLine.arguments.dropFirst())
+var args = Array(CommandLine.arguments.dropFirst())
+// --out FILE: write output to FILE (via FILE.part, renamed at exit), for runs
+// launched by the daemon (`macwm ctl exec …`) so they post events as macwm.app.
+if args.first == "--out", args.count > 1 {
+    let out = args[1]; args.removeFirst(2)
+    freopen(out + ".part", "w", stdout)
+    atexit_b { fflush(stdout); rename(out + ".part", out) }
+}
 guard let cmd = args.first else { print("usage: see header"); exit(2) }
 let n = args.dropFirst().compactMap(Double.init)
 

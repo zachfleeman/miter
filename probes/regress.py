@@ -5,20 +5,24 @@ Restarts the daemon, adds test windows (two helper apps), checks behaviour
 through an independent observer (wmtool / the WindowServer / the apps
 themselves), closes every test window by id, and leaves the daemon running.
 
-    python3 probes/regress.py [path/to/macwm]
+    python3 probes/regress.py
+
+Builds and runs build/macwm.app (see daemon.py for why).
 """
 import os, re, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MACWM = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else f"{ROOT}/.build/debug/macwm"
 PROBES = f"{ROOT}/probes"
+sys.path.insert(0, PROBES)
+import daemon
+MACWM = daemon.BIN
 TMP = tempfile.mkdtemp(prefix="macwm-regress-")
 LOG = f"{TMP}/macwm.log"
 results = []
 
 def run(*a, **kw): return subprocess.run(list(map(str, a)), capture_output=True, text=True, **kw).stdout
 def ctl(*a): run(MACWM, "ctl", *a)
-def wm(*a): return run(f"{PROBES}/wmtool", *a)
+def wm(*a): return daemon.wmtool(*a)
 def log(): return open(LOG).read() if os.path.exists(LOG) else ""
 
 def wait(pred, timeout=3.0, step=0.05):
@@ -51,13 +55,8 @@ def parked(f):
         if vw > 45 and vh > 40: return False
     return True
 
-def start_daemon():
-    subprocess.Popen(f"nohup '{MACWM}' --verbose > '{LOG}' 2>&1 &", shell=True)
-    return wait(lambda: "macwm running" in log(), 5)
-
-def stop_daemon():
-    ctl("quit")
-    wait(lambda: not run("pgrep", "-f", re.escape(MACWM) + "( |$)").strip(), 4)   # with or without flags
+def start_daemon(): return daemon.start(LOG)
+def stop_daemon(): daemon.stop()
 
 def helper(count, cmdfile, logfile, extra=()):
     open(cmdfile, "w").close()
@@ -71,7 +70,7 @@ def helper(count, cmdfile, logfile, extra=()):
 def registered(wid): return re.search(rf"\+ window {wid} ", log())
 
 def main():
-    subprocess.run(["make", "-s", "-C", PROBES, "helper", "wmtool"], check=True)
+    daemon.build()
     DISPLAYS.extend(tuple(map(int, l.split())) for l in wm("displays").splitlines())
     stop_daemon()
     assert start_daemon(), "daemon didn't start"
@@ -225,11 +224,16 @@ def main():
     stop_daemon()
     check("quitting brings parked windows back on screen", not parked(frames()[a]), f"A at {frames()[a]}")
 
-    # 8. Restart: A goes back to workspace 2 (hidden), B and C stay on 1.
+    # 8. Restart: A goes back to workspace 2 (hidden), B stays on 1, C stays in
+    # the (hidden) scratchpad.
     start_daemon()
     wait(lambda: all(registered(w) for w in (a, b, c)), 5)
-    ok = wait(lambda: parked(frames()[a]) and not parked(frames()[b]) and not parked(frames()[c]), 3)
-    check("restart puts windows back on their workspaces", bool(ok), f"A {frames()[a]}")
+    ok = wait(lambda: parked(frames()[a]) and not parked(frames()[b]) and parked(frames()[c]), 3)
+    check("restart puts windows back on their workspaces (and C in the scratchpad)", bool(ok),
+          f"A {frames()[a]}, C {frames()[c]}")
+    ctl("scratchpad")
+    check("after restart, the scratchpad still shows C", bool(wait(lambda: not parked(frames()[c]), 2)), f"C {frames()[c]}")
+    ctl("scratchpad")
 
     # 9. Minimum size: a window that won't shrink below 900 px wide gets at
     # least that, and no tile overlaps another or leaves the screen.
@@ -243,7 +247,8 @@ def main():
         if m not in vis or vis[m][2] < 900: return False
         ws = list(vis)
         overl = any(overlap(vis[x], vis[y]) > 0.01 for i, x in enumerate(ws) for y in ws[i + 1:])
-        off = any(r[0] < dx - 2 or r[0] + r[2] > dx + dw + 2 for r in vis.values())
+        def within(r, d): return r[0] >= d[0] - 2 and r[0] + r[2] <= d[0] + d[2] + 2 and r[1] + r[3] <= d[1] + d[3] + 2
+        off = any(not any(within(r, d) for d in DISPLAYS) for r in vis.values())
         return not overl and not off
     check("min size: 900 px window keeps 900 px, no overlap or overflow", bool(wait(min_ok, 4)),
           f"{ {w: r for w, r in frames().items() if not parked(r)} }")
@@ -262,9 +267,7 @@ def main():
     check("test windows cleaned up", not left, f"left: {left}" if left else "")
 
     # Hand back to one quiet daemon (never leave the --verbose test daemon running).
-    stop_daemon()
-    subprocess.Popen(f"nohup '{MACWM}' >> ~/Library/Logs/macwm.log 2>&1 &", shell=True)
-    time.sleep(1.5)
+    daemon.restore_user_daemon()
 
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))

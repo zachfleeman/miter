@@ -130,7 +130,16 @@ final class WindowManager {
     private var zoomed: [CGDirectDisplayID: WindowID] = [:]
     private var displays: [Display] = []
     private var lastFrames: [WindowID: Rect] = [:]
-    private var focused: WindowID?
+    private var focused: WindowID? {
+        didSet {
+            // Hyprland's focused monitor: commands without a focused window
+            // (an empty workspace) act on the display focus was last on.
+            guard let f = focused, let m = windows[f], m.workspace != WindowManager.scratchpad else { return }
+            focusedDisplay = m.display
+            if let set = spaces[m.display], m.workspace == set.active { set.lastFocused[m.workspace] = f }
+        }
+    }
+    private var focusedDisplay: CGDirectDisplayID?
     private var pendingRescan = Set<pid_t>()
     private var mouseRejected: (wid: WindowID, at: UInt64)?
     static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
@@ -308,6 +317,13 @@ final class WindowManager {
                 home = d
                 workspace = back.workspace
             }
+            if let place = restored.place(of: w.wid, pid: pid), place.workspace == WindowManager.scratchpad {
+                // It was in the scratchpad: still there, still hidden.
+                windows[w.wid] = Managed(pid: pid, display: home.id, floating: true, workspace: WindowManager.scratchpad)
+                hide(w.wid)
+                log("+ window \(w.wid) \(worker.name) “\(w.title)” back in the scratchpad")
+                continue
+            }
             windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
             openedAt[w.wid] = w.frame
             if let set = spaces[home.id], workspace != set.active {
@@ -451,6 +467,17 @@ final class WindowManager {
     }
 
     private func layoutAll() { layout(Set(displays.map(\.id))) }
+
+    /// Swap two tiled windows' places, across displays too (where the
+    /// workspaces differ as well as the trees).
+    private func swapTiles(_ a: WindowID, _ b: WindowID) {
+        guard let ma = windows[a], let mb = windows[b] else { return }
+        trees[ma.display]?.swap(a, b)
+        if mb.display != ma.display { trees[mb.display]?.swap(a, b) }
+        windows[a]?.display = mb.display; windows[a]?.workspace = mb.workspace
+        windows[b]?.display = ma.display; windows[b]?.workspace = ma.workspace
+        stateChanged()
+    }
 
     // MARK: Minimum sizes
 
@@ -710,10 +737,7 @@ final class WindowManager {
                 what = "resized \(wid) \(name(wid)) by \(Int(dw))×\(Int(dh)) px → split adjusted"
             } else if let target = lastFrames.first(where: { $0.key != wid && contains($0.value, p) })?.key,
                       let tm = windows[target], !tm.floating {
-                trees[m.display]?.swap(wid, target)
-                if tm.display != m.display { trees[tm.display]?.swap(wid, target) }
-                windows[wid]?.display = tm.display
-                windows[target]?.display = m.display
+                swapTiles(wid, target)
                 touched.insert(tm.display)
                 what = "dropped \(wid) \(name(wid)) on \(target) \(name(target)) → swapped"
             } else if let d = displays.first(where: { contains($0.frame, p) }), d.id != m.display,
@@ -788,10 +812,8 @@ final class WindowManager {
         case .swap(let dir):
             guard let f = focused, let fm = windows[f], !fm.floating,
                   let target = neighbor(dir), let tm = windows[target], !tm.floating else { what = "swap: nothing"; break }
-            trees[fm.display]?.swap(f, target)
-            if tm.display != fm.display { trees[tm.display]?.swap(f, target) }
-            windows[f]?.display = tm.display
-            windows[target]?.display = fm.display
+            swapTiles(f, target)
+            focusedDisplay = tm.display
             layout([fm.display, tm.display])
             what = "swap \(dir) \(f)↔\(target)"
 
@@ -945,6 +967,7 @@ final class WindowManager {
             } else {
                 // Nothing to focus there: move the pointer, so the next command acts on that display.
                 focused = nil
+                focusedDisplay = target.id
                 CGWarpMouseCursorPosition(CGPoint(x: target.visible.midX, y: target.visible.midY))
                 what = "focus display \(target.id) (empty)"
             }
@@ -1096,6 +1119,7 @@ final class WindowManager {
     /// one under the pointer.
     private func commandDisplay() -> CGDirectDisplayID? {
         if let f = focused, let d = windows[f]?.display { return d }
+        if let d = focusedDisplay, displays.contains(where: { $0.id == d }) { return d }
         let p = NSEvent.mouseLocation
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let ax = CGPoint(x: p.x, y: primaryHeight - p.y)
@@ -1108,6 +1132,7 @@ final class WindowManager {
     @discardableResult
     private func switchWorkspace(_ d: CGDirectDisplayID, to i: Int, focus target: WindowID? = nil) -> String {
         guard let set = spaces[d] else { return "workspace: no display" }
+        focusedDisplay = d
         if let f = focused, windows[f]?.display == d, windows[f]?.workspace == set.active { set.lastFocused[set.active] = f }
         guard let old = set.activate(i, backAndForth: config.backAndForth) else { return "workspace \(i + 1): already showing" }
         let new = set.active
