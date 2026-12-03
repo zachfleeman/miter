@@ -34,6 +34,10 @@ if let i = args.firstIndex(of: "--at"), i + 1 < args.count {
     let p = args[i + 1].split(separator: ",").compactMap { Double($0) }
     if p.count == 2 { origin = NSPoint(x: p[0], y: p[1]) }
 }
+var openDelay = 0.0   // --delay <s>: open the windows this long after launch (a slow app)
+if let i = args.firstIndex(of: "--delay"), i + 1 < args.count { openDelay = Double(args[i + 1]) ?? 0 }
+var plainFirst = 0.0  // --plain-first <s>: open borderless, become a normal window later (no AX event)
+if let i = args.firstIndex(of: "--plain-first"), i + 1 < args.count { plainFirst = Double(args[i + 1]) ?? 0 }
 var minSize: NSSize? = nil
 if let i = args.firstIndex(of: "--min"), i + 1 < args.count {
     let p = args[i + 1].split(separator: "x").compactMap { Double($0) }
@@ -65,6 +69,14 @@ var windows: [NSWindow] = []
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
+        if openDelay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + openDelay) { self.openWindows() }
+        } else {
+            openWindows()
+        }
+    }
+
+    func openWindows() {
         let colors: [NSColor] = [.systemRed, .systemBlue, .systemGreen, .systemOrange]
         for i in 0..<count {
             var rect = NSRect(x: 120 + i * 60, y: 120 + i * 40, width: 420, height: 320)
@@ -72,10 +84,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
                 rect.origin = NSPoint(x: origin.x + Double(i * 60), y: primaryHeight - origin.y - Double(i * 40) - 352)
             }
-            let style: NSWindow.StyleMask = quiet
+            var style: NSWindow.StyleMask = quiet
                 ? (args.contains("--resizable") ? [.borderless, .resizable] : [.borderless])
                 : [.titled, .closable, .miniaturizable, .resizable]
+            if plainFirst > 0 { style = [.borderless] }
             let w = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+            if plainFirst > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + plainFirst) {
+                    w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+                    emit("NORMAL wid=\(w.windowNumber) t=\(nowNS())")
+                }
+            }
             w.title = "probe-\(i)"
             w.isReleasedWhenClosed = false
             w.backgroundColor = colors[i % colors.count].withAlphaComponent(0.9)

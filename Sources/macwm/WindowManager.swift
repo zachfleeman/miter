@@ -254,6 +254,14 @@ final class WindowManager {
         let pid = app.processIdentifier
         guard app.activationPolicy == .regular, pid != getpid(), workers[pid] == nil else { return }
         let worker = AppWorker(app: app)
+        // A launching app's windows can take a few seconds to become ordinary
+        // windows, with no event when they do (Bear): look again meanwhile, so
+        // they're tiled where the user is, not at some later rescan.
+        if nowNS() - startedAt > 2_000_000_000 {          // launched while macwm runs
+            for delay in [1.0, 2.5, 5.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.rescan(app.processIdentifier) }
+            }
+        }
         worker.onMinSize = { [weak self] wid, w, h in
             DispatchQueue.main.async { self?.learnMinSize(wid, width: w, height: h) }
         }
@@ -297,7 +305,11 @@ final class WindowManager {
                 return
             }
             let listed = Set(found.map(\.wid))
-            let unlisted = hidden ? [] : mine.keys.filter { !listed.contains($0) && !skipped.contains($0) && !stuck.contains($0) }
+            let unlisted = hidden ? [] : mine.keys.filter { !listed.contains($0) && skipped[$0] == nil && !stuck.contains($0) }
+            for (wid, why) in skipped where self.loggedSkips[wid] != why && why != "closed" {
+                self.loggedSkips[wid] = why
+                self.log("  \(worker.name): not tiling window \(wid) (\(why))")
+            }
             if !unlisted.isEmpty, self.away {
                 // On another Space (fullscreen app): the desktop's windows are
                 // just out of sight. Keep them as they are; coming back rescans.
@@ -330,6 +342,9 @@ final class WindowManager {
             }
         }
     }
+
+    private var loggedSkips: [WindowID: String] = [:]
+    private let startedAt = nowNS()
 
     private func isShowing(_ m: Managed) -> Bool {
         m.workspace == WindowManager.scratchpad ? scratchVisible : m.workspace == spaces[m.display]?.active

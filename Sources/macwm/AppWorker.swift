@@ -51,16 +51,17 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
     /// a window missing from both was left out by AX, not on purpose.
     /// `stuck`: windows whose attributes timed out (left as they are, rather
     /// than giving up on the whole app).
-    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, Set<WindowID>, Set<WindowID>) -> Void) {
+    /// `skipped` maps each listed-but-unmanageable window to why.
+    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, [WindowID: String], Set<WindowID>) -> Void) {
         urgent { [self] in
             var found: [DiscoveredWindow] = []
-            var skipped = Set<WindowID>()
+            var skipped: [WindowID: String] = [:]
             var stuck = Set<WindowID>()
             var seen = Set<WindowID>()
             var value: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
             if err == .cannotComplete {
-                DispatchQueue.main.async { done(nil, nil, [], []) }
+                DispatchQueue.main.async { done(nil, nil, [:], []) }
                 return
             }
             if err == .success, let wins = value as? [AXUIElement] {
@@ -76,7 +77,12 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                           string(w, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String),
                           bool(w, kAXMinimizedAttribute) != true,
                           bool(w, "AXFullScreen") != true,
-                          let frame = frame(of: w) else { skipped.insert(wid); continue }
+                          let frame = frame(of: w) else {
+                        skipped[wid] = "\(string(w, kAXRoleAttribute) ?? "?")/\(string(w, kAXSubroleAttribute) ?? "?")"
+                            + (bool(w, kAXMinimizedAttribute) == true ? " minimised" : "")
+                            + (bool(w, "AXFullScreen") == true ? " fullscreen" : "")
+                        continue
+                    }
                     var settable: DarwinBoolean = false
                     AXUIElementIsAttributeSettable(w, kAXSizeAttribute as CFString, &settable)
                     AXUIElementSetMessagingTimeout(w, AppWorker.messagingTimeout)
@@ -92,7 +98,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                 if let el = elements[gone] {
                     var role: CFTypeRef?
                     if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .invalidUIElement {
-                        skipped.insert(gone)
+                        skipped[gone] = "closed"
                     }
                 }
                 elements[gone] = nil
