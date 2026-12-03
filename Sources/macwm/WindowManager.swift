@@ -905,7 +905,8 @@ final class WindowManager {
         focused = hit
         updateBorder()
         let display = m.display
-        workers[m.pid]?.focus(hit, raise: zoomed[m.display] != nil) { [weak self] in
+        workers[m.pid]?.focus(hit, raise: zoomed[m.display] != nil,
+                              keepOrder: !m.floating && otherAppFloating(on: display, than: m.pid)) { [weak self] in
             if !m.floating { self?.raiseFloating(on: display) }
         }
         log("mouse → focus \(hit) \(workers[m.pid]?.name ?? "")")
@@ -1683,7 +1684,7 @@ final class WindowManager {
             // a tile is focused (after its app has come forward).
             let display = m.display
             workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil,
-                                  afterFrames: afterFrames) { [weak self] in
+                                  afterFrames: afterFrames, keepOrder: !m.floating && otherAppFloating(on: display, than: m.pid)) { [weak self] in
                 if !m.floating { self?.raiseFloating(on: display) }
             }
         }
@@ -1731,6 +1732,13 @@ final class WindowManager {
         next(behind[...])
     }
     private var hoppingFloating = false
+
+    /// Another app's floating window showing on `display`? Then a tile is
+    /// focused without being raised (tiles don't overlap; raising one would
+    /// only put it over that floating window).
+    private func otherAppFloating(on display: CGDirectDisplayID, than pid: pid_t) -> Bool {
+        windows.contains { $0.value.floating && $0.value.display == display && $0.value.pid != pid && isShowing($0.value) }
+    }
 
     /// Normal-layer windows on screen, front to back.
     nonisolated static func onScreenOrder() -> [WindowID] {

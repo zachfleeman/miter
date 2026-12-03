@@ -342,15 +342,22 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
     /// `afterFrames`: run once the frames already queued for this app are
     /// applied (a workspace switch shouldn't hold its windows back for the
     /// ~17 ms make-key call); otherwise ahead of them.
-    func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false,
+    /// `keepOrder`: make it key without bringing any window forward (so a
+    /// floating window of another app stays in front of it), unless it has
+    /// to become its app's main window first, which raises it anyway.
+    func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false, keepOrder: Bool = false,
                done: (@MainActor @Sendable () -> Void)? = nil) {
         let work = { [self] in
             // AXMain first: the make-key call brings the app forward but doesn't
             // switch between two windows of the same app on its own.
+            var noRaise = keepOrder && !raise
             if let el = elements[wid] {
-                AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue)
+                if !noRaise || bool(el, kAXMainAttribute) != true {
+                    AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    noRaise = false                 // becoming main raised it
+                }
             }
-            SkyLight.makeKeyWindow(pid: pid, wid: wid)
+            SkyLight.makeKeyWindow(pid: pid, wid: wid, raising: !noRaise)
             if raise, let el = elements[wid] {
                 AXUIElementPerformAction(el, kAXRaiseAction as CFString)
             }
