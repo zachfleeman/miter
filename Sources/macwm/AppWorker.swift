@@ -342,7 +342,8 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
     /// `afterFrames`: run once the frames already queued for this app are
     /// applied (a workspace switch shouldn't hold its windows back for the
     /// ~17 ms make-key call); otherwise ahead of them.
-    func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false) {
+    func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false,
+               done: (@MainActor @Sendable () -> Void)? = nil) {
         let work = { [self] in
             // AXMain first: the make-key call brings the app forward but doesn't
             // switch between two windows of the same app on its own.
@@ -353,6 +354,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
             if raise, let el = elements[wid] {
                 AXUIElementPerformAction(el, kAXRaiseAction as CFString)
             }
+            if let done { DispatchQueue.main.async { done() } }
         }
         guard afterFrames else { return urgent(work) }
         lock.lock()

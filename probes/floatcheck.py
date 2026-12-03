@@ -57,7 +57,7 @@ try:
         daemon.ctl("focus", c); time.sleep(0.25)
         daemon.ctl("focus", direction); time.sleep(0.3)
         f = focused()
-        if f in tiles: came_back.append((direction, f))
+        if f is not None and f != c: came_back.append((direction, f))   # any other window (the user's count too)
     check("directional focus gets from the floating window back to a tile", bool(came_back), str(came_back))
     daemon.ctl("focus", c); time.sleep(0.4)
     check("border around the focused floating window", wait(lambda: hugs(border(), frames()[c])), f"{border()} {frames()[c]}")
@@ -67,17 +67,43 @@ try:
     check("focus follows mouse onto the floating window", wait(lambda: focused() == c), f"{focused()}")
     # a tile spot not under the floating window
     fr = frames()
+    def topmost(x, y):          # front-to-back order from the WindowServer
+        for l in daemon.wmtool("list").splitlines():
+            w, _, _, wx, wy, ww, wh = l.split()
+            if int(wx) <= x < int(wx) + int(ww) and int(wy) <= y < int(wy) + int(wh): return int(w)
     spot = next(((x, y) for t in tiles for (x, y) in
-                 [(fr[t][0] + 30, fr[t][1] + 30), (fr[t][0] + fr[t][2] - 30, fr[t][1] + fr[t][3] - 30)]
-                 if not (r[0] <= x <= r[0] + r[2] and r[1] <= y <= r[1] + r[3])), None)
+                 [(fr[t][0] + fx * fr[t][2] // 8, fr[t][1] + fy * fr[t][3] // 8) for fx in range(1, 8) for fy in range(1, 8)]
+                 if topmost(x, y) == t), None)
     if spot:
         daemon.wmtool("move", *spot)
         target = next(t for t in tiles if fr[t][0] <= spot[0] <= fr[t][0] + fr[t][2] and fr[t][1] <= spot[1] <= fr[t][1] + fr[t][3])
         check("...and back onto a tile next to it", wait(lambda: focused() == target), f"{focused()} (wanted {target})")
     daemon.ctl("ffm", "off")
+
+    # Floating windows stay in front of the tiles: focus a tile of another app
+    # (which brings that app forward) and the floating window is still above
+    # it, without taking the keyboard focus.
+    cmd2 = f"{TMP}/h2.cmd"; open(cmd2, "w").close()
+    subprocess.Popen([f"{HERE}/helper", "1", cmd2, "--at", f"{d[0] + 300},{d[1] + 300}"],
+                     stdout=open(f"{TMP}/h2.log", "w"), stderr=subprocess.STDOUT)
+    wait(lambda: "READY" in open(f"{TMP}/h2.log").read(), 5)
+    h2 = open(f"{TMP}/h2.log").read()
+    (t,) = [int(x) for x in re.findall(r"WIN idx=\d+ wid=(\d+)", h2)]
+    tpid = int(re.search(r"READY pid=(\d+)", h2)[1]); ids.append(t)
+    wait(lambda: re.search(rf"\+ window {t} ", open(LOG).read()) is not None, 5)
+    time.sleep(0.6)
+    def order(): return [int(l.split()[0]) for l in daemon.wmtool("list").splitlines()]
+    for target in (t,):           # a tile of another app (same-app floating windows stay behind its key window)
+        daemon.ctl("focus", target); time.sleep(0.6)
+        o = order(); front = int((daemon.wmtool("focused", 1) or "0").split()[0])
+        target_pid = tpid if target == t else int(re.search(r"READY pid=(\d+)", open(f"{TMP}/h.log").read())[1])
+        check(f"after focusing tile {target}: floating C is in front of it, and its app keeps focus",
+              o.index(c) < o.index(target) and front == target_pid, f"front-to-back {o[:5]}, frontmost pid {front}")
 finally:
     for w in ids: daemon.ctl("close", w)
-    time.sleep(0.8); open(cmd, "a").write("stop\n"); time.sleep(0.8)
+    time.sleep(0.8); open(cmd, "a").write("stop\n")
+    if os.path.exists(f"{TMP}/h2.cmd"): open(f"{TMP}/h2.cmd", "a").write("stop\n")
+    time.sleep(0.8)
     daemon.ctl("ffm", "on")
     daemon.restore_user_daemon()
 

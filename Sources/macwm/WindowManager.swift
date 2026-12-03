@@ -547,6 +547,7 @@ final class WindowManager {
             guard let self, let wid, let m = self.windows[wid] else { return }
             self.focused = wid
             self.updateBorder()
+            if !m.floating { self.raiseFloating(on: m.display) }   // a click or Cmd+Tab put a tile in front
             // An app brought forward a window that lives on a hidden workspace
             // (Cmd+Tab, a notification, a Dock click): show that workspace, like
             // Omarchy. Ignored briefly after our own switches, whose parking
@@ -869,7 +870,10 @@ final class WindowManager {
         }
         focused = hit
         updateBorder()
-        workers[m.pid]?.focus(hit, raise: zoomed[m.display] != nil)
+        let display = m.display
+        workers[m.pid]?.focus(hit, raise: zoomed[m.display] != nil) { [weak self] in
+            if !m.floating { self?.raiseFloating(on: display) }
+        }
         log("mouse → focus \(hit) \(workers[m.pid]?.name ?? "")")
     }
 
@@ -1638,8 +1642,26 @@ final class WindowManager {
             // Tiled windows don't overlap, so no raise unless zoomed or stacked.
             let stacked = trees[m.display]?.stack(of: target) != nil
             if stacked { trees[m.display]?.activate(target) }
+            // Hyprland keeps floating windows above the tiles; macOS can't pin
+            // another app's window on top, so put them back in front each time
+            // a tile is focused (after its app has come forward).
+            let display = m.display
             workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil,
-                                  afterFrames: afterFrames)
+                                  afterFrames: afterFrames) { [weak self] in
+                if !m.floating { self?.raiseFloating(on: display) }
+            }
+        }
+    }
+
+    /// Bring the floating windows showing on `display` in front of the tiles.
+    /// Not ones of the focused window's own app: raising those makes them the
+    /// app's main window, taking the keyboard focus (and macOS keeps an app's
+    /// key window in front of its other windows anyway).
+    private func raiseFloating(on display: CGDirectDisplayID) {
+        let focusedApp = focused.flatMap { windows[$0]?.pid }
+        for (wid, m) in windows where m.floating && m.display == display && isShowing(m)
+            && wid != focused && m.pid != focusedApp {
+            workers[m.pid]?.raise(wid)
         }
     }
 
