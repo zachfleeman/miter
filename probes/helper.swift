@@ -7,6 +7,7 @@
 //   --quiet        borderless floating panels, which tiling WMs ignore
 //   --slow-resize  block the main thread on every size change, like a heavy app
 //   --min          give window 0 a minimum size (like Music's 980 px width)
+//   --at           open the windows at this top-left point (global, AX coordinates)
 //
 // Commands, one per line appended to <cmdfile>:
 //   move <idx> <x> <y>   setFrameOrigin (AppKit coordinates)
@@ -28,6 +29,11 @@ let cmdfile = args[2]
 let quiet = args.contains("--quiet")
 var slowResizeMS: Double = 0
 if let i = args.firstIndex(of: "--slow-resize"), i + 1 < args.count { slowResizeMS = Double(args[i + 1]) ?? 0 }
+var origin: NSPoint? = nil
+if let i = args.firstIndex(of: "--at"), i + 1 < args.count {
+    let p = args[i + 1].split(separator: ",").compactMap { Double($0) }
+    if p.count == 2 { origin = NSPoint(x: p[0], y: p[1]) }
+}
 var minSize: NSSize? = nil
 if let i = args.firstIndex(of: "--min"), i + 1 < args.count {
     let p = args[i + 1].split(separator: "x").compactMap { Double($0) }
@@ -50,7 +56,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         let colors: [NSColor] = [.systemRed, .systemBlue, .systemGreen, .systemOrange]
         for i in 0..<count {
-            let rect = NSRect(x: 120 + i * 60, y: 120 + i * 40, width: 420, height: 320)
+            var rect = NSRect(x: 120 + i * 60, y: 120 + i * 40, width: 420, height: 320)
+            if let origin {   // AX (top-left) → AppKit (bottom-left of the primary screen)
+                let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+                rect.origin = NSPoint(x: origin.x + Double(i * 60), y: primaryHeight - origin.y - Double(i * 40) - 352)
+            }
             let style: NSWindow.StyleMask = quiet
                 ? (args.contains("--resizable") ? [.borderless, .resizable] : [.borderless])
                 : [.titled, .closable, .miniaturizable, .resizable]

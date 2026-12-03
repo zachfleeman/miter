@@ -27,17 +27,6 @@ if args.first == "ctl" {
     exit(0)
 }
 
-// Without Accessibility permission, ask for it and wait (exiting would make a
-// launch agent restart us in a loop).
-if !AXIsProcessTrusted() {
-    print("macwm needs Accessibility permission (System Settings → Privacy & Security → "
-        + "Accessibility). Waiting for it…")
-    let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-    _ = AXIsProcessTrustedWithOptions(prompt)
-    while !AXIsProcessTrusted() { sleep(1) }
-    print("permission granted")
-}
-
 var fallbackMod: CGEventFlags = .maskCommand
 if let i = args.firstIndex(of: "--mod"), i + 1 < args.count {
     switch args[i + 1] {
@@ -58,17 +47,15 @@ if !config.unsupported.isEmpty {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+var hotkeys: Hotkeys?
+var statusBar: StatusBar?
 
-manager = WindowManager(config: config, verbose: args.contains("--verbose"))
-let statusBar = StatusBar()
-manager.onWorkspacesChanged = { statusBar.show(active: $0, occupied: $1) }
-let hotkeys = Hotkeys(bindings: config.bindings)
-manager.onConfigReload = { hotkeys.update($0.bindings) }
-manager.start()
-
-guard hotkeys.start() else {
-    print("could not create the keyboard event tap (Accessibility permission?)")
-    exit(1)
+for sig in [SIGINT, SIGTERM] {
+    signal(sig, SIG_IGN)
+    let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    src.setEventHandler { if manager == nil { exit(0) } else { manager.restoreAndExit() } }
+    src.resume()
+    signalSources.append(src)
 }
 
 DistributedNotificationCenter.default().addObserver(
@@ -76,16 +63,45 @@ DistributedNotificationCenter.default().addObserver(
 ) { note in
     // Delivered on the main queue.
     guard let text = note.object as? String else { return }
-    MainActor.assumeIsolated { if let cmd = Command(text) { manager.run(cmd) } }
+    MainActor.assumeIsolated {
+        guard let cmd = Command(text) else { return }
+        if manager == nil { if case .quit = cmd { exit(0) }; return }   // still waiting for permission
+        manager.run(cmd)
+    }
 }
 
-for sig in [SIGINT, SIGTERM] {
-    signal(sig, SIG_IGN)
-    let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-    src.setEventHandler { manager.restoreAndExit() }
-    src.resume()
-    signalSources.append(src)
-}
+@MainActor func startManaging() {
+manager = WindowManager(config: config, verbose: args.contains("--verbose"))
+let bar = StatusBar()
+statusBar = bar
+manager.onWorkspacesChanged = { bar.show(active: $0, occupied: $1) }
+let keys = Hotkeys(bindings: config.bindings)
+hotkeys = keys
+manager.onConfigReload = { keys.update($0.bindings) }
+manager.start()
 
+guard keys.start() else {
+    print("could not create the keyboard event tap (Accessibility permission?)")
+    exit(1)
+}
 print("macwm running — emergency quit: Cmd+Alt+Ctrl+Shift+Escape, or `macwm ctl quit`")
+}
+
+if AXIsProcessTrusted() {
+    startManaging()
+} else {
+    // Ask once, then keep checking without blocking the main thread, so quit
+    // and signals still work (exiting would make a launch agent restart us in
+    // a loop).
+    print("macwm needs Accessibility permission (System Settings → Privacy & Security → "
+        + "Accessibility). Waiting for it…")
+    let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(prompt)
+    Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in
+        guard AXIsProcessTrusted() else { return }
+        timer.invalidate()
+        print("permission granted")
+        MainActor.assumeIsolated { startManaging() }
+    }
+}
 app.run()

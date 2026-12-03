@@ -588,29 +588,65 @@ final class WindowManager {
             ?? displays[0]
     }
 
+    /// Workspaces of displays that went away, kept so they come back with the
+    /// display (a display can drop out for a moment, e.g. while waking).
+    private var departed: [CGDirectDisplayID: (set: WorkspaceSet, active: Int)] = [:]
+    /// Where each window lived before its display went away.
+    private var exiled: [WindowID: (display: CGDirectDisplayID, workspace: Int, host: CGDirectDisplayID)] = [:]
+
     private func displaysChanged() {
         let new = WindowManager.readDisplays()
         let newIDs = Set(new.map(\.id))
         let primary = new.first?.id ?? 0
         for (id, set) in spaces where !newIDs.contains(id) {
-            // Display went away: its workspaces merge into the primary display's.
+            // Display went away: its windows join the primary display's matching
+            // workspaces until it comes back.
             let target = spaces[primary] ?? newWorkspaceSet()
             spaces[primary] = target
             for i in 0..<set.count {
                 let j = min(i, target.count - 1)
                 for wid in set.trees[i].windowIDs {
+                    exiled[wid] = (id, i, primary)
                     windows[wid]?.display = primary
                     windows[wid]?.workspace = j
                     target.trees[j].insert(wid, splitting: nil)
                 }
             }
-            for (wid, m) in windows where m.display == id { windows[wid]?.display = primary }
+            for (wid, m) in windows where m.display == id {
+                if m.floating { exiled[wid] = (id, m.workspace, primary) }
+                windows[wid]?.display = primary
+            }
+            departed[id] = (set, set.active)
             spaces[id] = nil
             zoomed[id] = nil
+            log("display \(id) went away: its windows moved to display \(primary) for now")
         }
-        for d in new where spaces[d.id] == nil { spaces[d.id] = newWorkspaceSet() }
+        for d in new where spaces[d.id] == nil {
+            guard let back = departed.removeValue(forKey: d.id) else { spaces[d.id] = newWorkspaceSet(); continue }
+            // It came back: its windows return, unless they've been moved since.
+            let set = back.set
+            spaces[d.id] = set
+            set.activate(back.active)
+            var returned = 0
+            for (wid, home) in exiled where home.display == d.id {
+                exiled[wid] = nil
+                guard let m = windows[wid], m.display == home.host else {
+                    set.remove(wid); continue                       // closed or moved meanwhile
+                }
+                spaces[home.host]?.remove(wid)
+                windows[wid]?.display = d.id
+                windows[wid]?.workspace = home.workspace
+                returned += 1
+            }
+            for wid in set.allWindows where windows[wid]?.display != d.id { set.remove(wid) }
+            log("display \(d.id) came back: \(returned) window(s) returned to it")
+        }
         displays = new
         log("displays changed: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
+        // Windows on workspaces that aren't showing stay parked.
+        for (wid, m) in windows where m.workspace != (spaces[m.display]?.active ?? 0) && m.workspace != WindowManager.scratchpad {
+            hide(wid)
+        }
         updateCovers()
         stateChanged()
         layoutAll()
