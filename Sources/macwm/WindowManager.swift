@@ -728,9 +728,11 @@ final class WindowManager {
            let r = lastFrames[z], contains(r, p) {
             hit = z
         } else {
-            hit = frontFrames().first { contains($0.value, p) }?.key
+            // Floating windows sit above the tiles, so they're hit first.
+            hit = visibleFloating().first { contains($0.value, p) }?.key
+                ?? frontFrames().first { contains($0.value, p) }?.key
         }
-        guard let hit, hit != focused, let m = windows[hit], !m.floating else { return }
+        guard let hit, hit != focused, let m = windows[hit] else { return }
         if let r = mouseRejected, r.wid == hit, nowNS() - r.at < 150_000_000 { return }
         // Something else under the pointer (menu, popover, Dock, floating
         // window)? Then leave focus alone.
@@ -1435,17 +1437,30 @@ final class WindowManager {
     private func name(_ wid: WindowID) -> String { windows[wid].flatMap { workers[$0.pid]?.name } ?? "" }
 
     private func neighbor(_ dir: Direction) -> WindowID? {
-        let frames = frontFrames()
-        guard let f = focused, frames[f] != nil || lastFrames[f] != nil else { return frames.keys.sorted().first }
+        // Tiles and the floating windows showing over them (where they are now).
+        let frames = frontFrames().merging(visibleFloating()) { tile, _ in tile }
+        guard let f = focused, let current = frames[f] ?? lastFrames[f] else { return frames.keys.sorted().first }
         // Frames are global coordinates, so navigation crosses displays.
         var candidates = frames
-        candidates[f] = lastFrames[f]
+        candidates[f] = current
         // Stack members behind the focused one are the same tile: skip them.
         for w in trees[windows[f]?.display ?? 0]?.stack(of: f) ?? [] where w != f { candidates[w] = nil }
         return Navigation.neighbor(of: f, in: candidates, direction: dir)
     }
 
     /// Visible tiles: every stack counts as its front window only.
+    /// Floating windows that are showing (on their display's active workspace,
+    /// or the scratchpad while it's shown), at their current frames.
+    private func visibleFloating() -> [WindowID: Rect] {
+        var out: [WindowID: Rect] = [:]
+        for (wid, m) in windows where m.floating {
+            let showing = m.workspace == WindowManager.scratchpad ? scratchVisible : m.workspace == spaces[m.display]?.active
+            guard showing, let b = SkyLight.bounds(wid) else { continue }
+            out[wid] = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
+        }
+        return out
+    }
+
     private func frontFrames() -> [WindowID: Rect] {
         var behind = Set<WindowID>()
         for d in displays { behind.formUnion(trees[d.id]?.stackedBehind ?? []) }
