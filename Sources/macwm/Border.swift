@@ -40,24 +40,48 @@ final class Border {
         v.layer?.addSublayer(gradient)
     }
 
-    /// Outline `frame` (AX coordinates); nil hides. Hidden by alpha, not
-    /// ordered out, so showing never waits on the WindowServer.
+    /// Outline `frame` (AX coordinates) at once; nil hides at once.
     func show(around frame: CGRect?) {
-        guard let frame else { window.alphaValue = 0; return }
+        guard let frame else { setAlpha(0, over: 0); return }
+        place(frame)
+        setAlpha(1, over: 0)
+    }
+
+    /// Fade out (while the focused window animates: a border drawn by another
+    /// process can't keep pace with it, so it steps aside instead).
+    func fadeOut(over seconds: Double = 0.02) { setAlpha(0, over: seconds) }
+
+    /// Move to `frame` while invisible, then fade in.
+    func fadeIn(around frame: CGRect, over seconds: Double = 0.18) {
+        setAlpha(0, over: 0)
+        place(frame)
+        setAlpha(1, over: seconds)
+    }
+
+    private func place(_ frame: CGRect) {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let outer = frame.insetBy(dx: -width, dy: -width)
         let appKit = NSRect(x: outer.minX, y: primaryHeight - outer.maxY, width: outer.width, height: outer.height)
+        guard window.frame != appKit else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if window.frame != appKit {
-            window.setFrame(appKit, display: false)
-            let bounds = CGRect(origin: .zero, size: appKit.size)
-            gradient.frame = bounds
-            mask.path = CGPath(roundedRect: bounds.insetBy(dx: width / 2, dy: width / 2),
-                               cornerWidth: radius, cornerHeight: radius, transform: nil)
-        }
+        window.setFrame(appKit, display: false)
+        let bounds = CGRect(origin: .zero, size: appKit.size)
+        gradient.frame = bounds
+        mask.path = CGPath(roundedRect: bounds.insetBy(dx: width / 2, dy: width / 2),
+                           cornerWidth: radius, cornerHeight: radius, transform: nil)
         CATransaction.commit()
-        if !window.isVisible { window.orderFrontRegardless() }
-        window.alphaValue = 1
+    }
+
+    /// Every alpha change goes through the animator, so an instant one also
+    /// replaces a fade still running. Hidden by alpha, never ordered out, so
+    /// showing never waits on the WindowServer.
+    private func setAlpha(_ alpha: CGFloat, over seconds: Double) {
+        if !window.isVisible { window.alphaValue = 0; window.orderFrontRegardless() }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = seconds
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            window.animator().alphaValue = alpha
+        }
     }
 }

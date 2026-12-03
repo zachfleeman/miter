@@ -549,10 +549,14 @@ final class WindowManager {
                 DispatchQueue.main.async { self?.log(String(format: "  applied %d frame(s) to %@ in %.1f ms", count, name, Double(ns) / 1e6)) }
             }
         }
+        if let f = focused, anims[f] != nil, borderFadedFor != f, let border {
+            border.fadeOut()           // before the first frame moves the window
+            borderFadedFor = f
+        }
         updateBorder()
         if !anims.isEmpty {
             tick()            // first frame goes out with the key press
-            if !anims.isEmpty || borderChase != nil { startTicker() }
+            if !anims.isEmpty { startTicker() }
         }
         for d in displays where which.contains(d.id) {
             if let z = zoomed[d.id], let m = windows[z] { workers[m.pid]?.raise(z) }
@@ -651,7 +655,7 @@ final class WindowManager {
             }
         }
         for (pid, batch) in moving { workers[pid]?.submit(batch, final: false) }
-        chaseBorder(now: now)
+        if let f = focused, landed.values.contains(where: { $0.contains { $0.0 == f } }) { updateBorder() }
         for (pid, batch) in landed {
             let name = workers[pid]?.name ?? "?"
             let count = batch.count
@@ -659,35 +663,15 @@ final class WindowManager {
                 DispatchQueue.main.async { self?.log("  animated \(count) window(s) of \(name): \(steps) frame(s) applied") }
             }
         }
-        if anims.isEmpty && borderChase == nil {
+        if anims.isEmpty {
             ticker?.cancel()
             ticker = nil
         }
     }
 
-    /// While the focused window animates, the border follows where the window
-    /// actually is on screen (one read per animation tick, ~0.5 ms while windows move), so it moves
-    /// when the app redraws the window, never ahead. Reading more often than
-    /// the tick doesn't help: the border still lands one refresh behind.
-    private var borderChase: (wid: WindowID, until: UInt64)?
-    private var borderAt: CGRect?
-
-    private func chaseBorder(now: UInt64) {
-        guard let border, let f = focused, borderShows(f) else { borderChase = nil; return }
-        if anims[f] != nil {
-            borderChase = (f, now + 250_000_000)
-        } else if borderChase?.wid != f {
-            borderChase = nil; return
-        }
-        let actual = SkyLight.bounds(f)
-        if let actual, actual != borderAt { borderAt = actual; border.show(around: actual) }
-        guard anims[f] == nil, let c = borderChase else { return }
-        let rest = lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
-        if actual == rest || now > c.until {
-            if let target = rest ?? actual, target != borderAt { borderAt = target; border.show(around: target) }
-            borderChase = nil
-        }
-    }
+    /// The window whose animation the border faded out for (it fades back in
+    /// when that window lands).
+    private var borderFadedFor: WindowID?
 
     // MARK: Displays
 
@@ -1484,7 +1468,7 @@ final class WindowManager {
     /// Ctrl-C, or the emergency key) never strands windows off-screen.
     func restoreAndExit() -> Never {
         currentState().save()
-        borderAt = nil; border?.show(around: nil)
+        border?.show(around: nil)
         covers.hideAll()
         let group = DispatchGroup()
         for (id, set) in spaces {
@@ -1539,18 +1523,28 @@ final class WindowManager {
     }
 
     /// Move the border to the focused window's resting frame, just after the
-    /// command. While that window animates, tick follows it (chaseBorder).
+    /// command. While that window animates the border is faded out, and it
+    /// fades back in around it when it lands (tick calls this again).
     private func updateBorder() {
         guard let border else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            guard let f = self.focused, self.borderShows(f) else { self.borderAt = nil; border.show(around: nil); return }
-            if self.anims[f] != nil || self.borderChase?.wid == f { return }   // tick is following it
+            guard let f = self.focused, self.borderShows(f) else {
+                self.borderFadedFor = nil; border.show(around: nil); return
+            }
+            if self.anims[f] != nil {
+                if self.borderFadedFor != f { border.fadeOut(); self.borderFadedFor = f }
+                return
+            }
             let frame = self.lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
                 ?? self.shown[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
                 ?? SkyLight.bounds(f)
-            self.borderAt = frame
-            border.show(around: frame)
+            if self.borderFadedFor == f, let frame {
+                border.fadeIn(around: frame)          // its animation just landed
+            } else {
+                border.show(around: frame)
+            }
+            self.borderFadedFor = nil
         }
     }
 

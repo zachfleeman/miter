@@ -129,7 +129,12 @@ observer sees the result. macwm animation off; rift's config has
   - border following the window's actual bounds (SLS read each 8 ms tick; ~0.5 ms a read while windows move, not the 12 µs measured idle):
     never ahead, one refresh **behind**, median ~10 px, worst ~100–200 px in
     the fastest first 50 ms. Moving our window via SLSMoveWindow instead of
-    AppKit didn't change that. Kept this one.
+    AppKit didn't change that.
+  - Replaced (2026-12-03, the user disliked the lag) by fading the border out
+    (20 ms, started before the first frame) and back in at the resting frame
+    (180 ms). No WindowServer reads per frame: 52 vs 65 ms CPU per swap on the
+    3360 px display. A 50 ms fade-out left the old border visible for a few
+    frames while easeOutQuint's first frames jump the window.
 - AX broke system-wide once for ~1.5 h (2026-12-02): every app's AXWindows
   returned non-window elements and _AXUIElementGetWindow failed, with or
   without macwm running; it recovered on its own. Same symptom as the earlier

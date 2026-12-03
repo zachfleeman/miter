@@ -15,11 +15,13 @@ if a[1] == "snap" {
     print(s + " | " + ws.joined(separator: " "))
 } else {
     let target = UInt32(a[2])!; let dur = Double(a[3])!
-    let t0 = Date(); var n = 0, off2 = 0, worst = 0.0, ahead = 0
+    let t0 = Date(); var n = 0, off2 = 0, worst = 0.0, ahead = 0, hidden = 0
     var prevW: CGRect? = nil, prevB: CGRect? = nil
     while Date().timeIntervalSince(t0) < dur {
         let l = list()
-        if let w = l.first(where: { ($0[kCGWindowNumber as String] as? UInt32) == target }).map(b), let br = border(l).map(b) {
+        let visible = ((border(l)?[kCGWindowAlpha as String] as? Double) ?? 0) >= 0.1
+        if !visible { hidden += 1 }
+        if visible, let w = l.first(where: { ($0[kCGWindowNumber as String] as? UInt32) == target }).map(b), let br = border(l).map(b) {
             let inner = br.insetBy(dx: 2, dy: 2); n += 1
             let off = max(abs(inner.minX - w.minX), abs(inner.minY - w.minY), abs(inner.maxX - w.maxX), abs(inner.maxY - w.maxY))
             if off > 2 { off2 += 1 }
@@ -30,5 +32,5 @@ if a[1] == "snap" {
         }
         usleep(3000)
     }
-    print("samples \(n)  off>2px \(off2)  worst \(Int(worst))px  border-moved-before-window \(ahead)")
+    print("visible samples \(n) (hidden \(hidden))  off>2px \(off2)  worst \(Int(worst))px  border-moved-before-window \(ahead)")
 }

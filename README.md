@@ -59,7 +59,9 @@ floating `app_rules`, `default_workspace_count`,
 - **Stacks** (rift's): windows share a tile as a cascade, each offset by
   `stack_offset` so every edge stays visible; the focused one is in front.
   Navigation and focus-follows-mouse treat a stack as one tile.
-- **Border:** Omarchy's cyan → green outline around the focused window.
+- **Border:** Omarchy's cyan → green outline around the focused window. While
+  that window animates it fades out (20 ms) and fades back in around where it
+  lands (180 ms): a border drawn by another process can't keep pace with it.
 - **Master-stack layout** per workspace (`cycle_layout`): one master on the
   left, the rest stacked on the right; resize changes the master width.
 - **Scratchpad:** `move_to_scratchpad` hides a window there; `toggle_scratchpad`
