@@ -365,6 +365,25 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         if schedule { queue.async { [self] in drain() } }
     }
 
+    /// Bring `wid` in front (by focusing it: macOS has no other way to put a
+    /// window above another app's), then call `done` on main.
+    func bringForward(_ wid: WindowID, done: @escaping @MainActor @Sendable () -> Void) {
+        urgent { [self] in
+            if let el = elements[wid] { AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue) }
+            SkyLight.makeKeyWindow(pid: pid, wid: wid)
+            if let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
+            DispatchQueue.main.async { done() }
+        }
+    }
+
+    /// Give `wid` the keyboard again without bringing any of this app's
+    /// windows forward.
+    /// (No AXMain here: making a window main makes AppKit raise it. It's
+    /// still the app's main window from being focused just before.)
+    func refocusWithoutRaising(_ wid: WindowID) {
+        urgent { [self] in SkyLight.makeKeyWindow(pid: pid, wid: wid, raising: false) }
+    }
+
     func raise(_ wid: WindowID) {
         urgent { [self] in
             if let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }

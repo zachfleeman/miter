@@ -63,14 +63,17 @@ try:
     check("border around the focused floating window", wait(lambda: hugs(border(), frames()[c])), f"{border()} {frames()[c]}")
 
     daemon.ctl("focus", a); time.sleep(0.3); daemon.ctl("ffm", "on"); time.sleep(0.2)
-    r = frames()[c]; daemon.wmtool("move", r[0] + r[2] // 2, r[1] + r[3] // 2)
-    check("focus follows mouse onto the floating window", wait(lambda: focused() == c), f"{focused()}")
-    # a tile spot not under the floating window
-    fr = frames()
     def topmost(x, y):          # front-to-back order from the WindowServer
         for l in daemon.wmtool("list").splitlines():
             w, _, _, wx, wy, ww, wh = l.split()
             if int(wx) <= x < int(wx) + int(ww) and int(wy) <= y < int(wy) + int(wh): return int(w)
+    r = frames()[c]
+    cs = next(((r[0] + fx * r[2] // 8, r[1] + fy * r[3] // 8) for fx in range(1, 8) for fy in range(1, 8)
+               if topmost(r[0] + fx * r[2] // 8, r[1] + fy * r[3] // 8) == c), (r[0] + r[2] // 2, r[1] + r[3] // 2))
+    daemon.wmtool("move", *cs)       # a spot where C is on top (not under, say, the user's Xcode window)
+    check("focus follows mouse onto the floating window", wait(lambda: focused() == c), f"{focused()}")
+    # a tile spot not under the floating window
+    fr = frames()
     spot = next(((x, y) for t in tiles for (x, y) in
                  [(fr[t][0] + fx * fr[t][2] // 8, fr[t][1] + fy * fr[t][3] // 8) for fx in range(1, 8) for fy in range(1, 8)]
                  if topmost(x, y) == t), None)

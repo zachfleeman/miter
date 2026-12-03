@@ -569,8 +569,9 @@ final class WindowManager {
     }
 
     private func refreshFocus(pid: pid_t) {
+        guard !hoppingFloating else { return }     // our own brief activations while raising floating windows
         workers[pid]?.readFocused { [weak self] wid in
-            guard let self, let wid, let m = self.windows[wid] else { return }
+            guard let self, !self.hoppingFloating, let wid, let m = self.windows[wid] else { return }
             self.focused = wid
             self.updateBorder()
             if !m.floating { self.raiseFloating(on: m.display) }   // a click or Cmd+Tab put a tile in front
@@ -1688,16 +1689,53 @@ final class WindowManager {
         }
     }
 
-    /// Bring the floating windows showing on `display` in front of the tiles.
-    /// Not ones of the focused window's own app: raising those makes them the
-    /// app's main window, taking the keyboard focus (and macOS keeps an app's
-    /// key window in front of its other windows anyway).
+    /// Keep floating windows in front of the focused tile, as Hyprland does.
+    /// macOS only brings another app's window forward by focusing it, so: any
+    /// floating window (of another app) that ended up behind the tile is
+    /// focused for a moment, then the tile's app gets the keyboard back without
+    /// raising its windows. Floating windows of the tile's own app can't stay
+    /// in front of it (macOS keeps an app's key window above its others).
     private func raiseFloating(on display: CGDirectDisplayID) {
-        let focusedApp = focused.flatMap { windows[$0]?.pid }
-        for (wid, m) in windows where m.floating && m.display == display && isShowing(m)
-            && wid != focused && m.pid != focusedApp {
-            workers[m.pid]?.raise(wid)
+        // The WindowServer applies the tile's own raise a moment after the
+        // focus call returns; look at the order once it has.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.raiseFloatingNow(on: display) }
+    }
+
+    private func raiseFloatingNow(on display: CGDirectDisplayID) {
+        guard !hoppingFloating, let f = focused, let fm = windows[f], !fm.floating else { return }
+        let order = WindowManager.onScreenOrder()
+        guard let tile = order.firstIndex(of: f) else { return }
+        let behind = windows.filter { wid, m in
+            m.floating && m.display == display && isShowing(m) && m.pid != fm.pid
+                && (order.firstIndex(of: wid).map { $0 > tile } ?? false)
+        }.map { ($0.key, $0.value.pid) }
+        guard !behind.isEmpty else { return }
+        hoppingFloating = true
+        func next(_ rest: ArraySlice<(WindowID, pid_t)>) {
+            guard let (wid, pid) = rest.first else {
+                // Once the floating windows' raise has landed, give the tile's app
+                // the keyboard back without bringing its windows forward.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    self?.workers[fm.pid]?.refocusWithoutRaising(f)
+                }
+                // Let the activations from the hop settle before following focus again.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.hoppingFloating = false }
+                return
+            }
+            workers[pid]?.bringForward(wid) { [weak self] in
+                guard self != nil else { return }
+                next(rest.dropFirst())
+            }
         }
+        log("  floating \(behind.map { String($0.0) }.joined(separator: ", ")) back in front of \(f)")
+        next(behind[...])
+    }
+    private var hoppingFloating = false
+
+    /// Normal-layer windows on screen, front to back.
+    nonisolated static func onScreenOrder() -> [WindowID] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.compactMap { ($0[kCGWindowLayer as String] as? Int) == 0 ? $0[kCGWindowNumber as String] as? WindowID : nil }
     }
 
     private func name(_ wid: WindowID) -> String { windows[wid].flatMap { workers[$0.pid]?.name } ?? "" }

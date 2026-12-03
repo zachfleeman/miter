@@ -145,6 +145,17 @@ case "axlist":   // axlist <pid>: the app's AX windows, as macwm's discovery see
               "main", attr(w, "AXMain"), "title", attr(w, "AXTitle"))
     }
 
+case "raise":   // raise <pid> <wid>: AX raise one window, report the result
+    let app = AXUIElementCreateApplication(pid_t(args[1])!)
+    let target = CGWindowID(args[2])!
+    var v: CFTypeRef?
+    AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
+    for w in (v as? [AXUIElement]) ?? [] {
+        var wid: CGWindowID = 0
+        _ = _AXUIElementGetWindow(w, &wid)
+        if wid == target { print("raise err", AXUIElementPerformAction(w, kAXRaiseAction as CFString).rawValue) }
+    }
+
 case "focused":
     let pid = pid_t(args[1])!
     let app = AXUIElementCreateApplication(pid)

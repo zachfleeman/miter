@@ -58,7 +58,10 @@ enum SkyLight {
     /// Make `wid` the key window of process `pid`. Doesn't reliably raise the
     /// window, which tiled (non-overlapping) windows don't need.
     @discardableResult
-    static func makeKeyWindow(pid: pid_t, wid: CGWindowID) -> Bool {
+    /// Make `wid` the key window. `raising: false` activates its app without
+    /// bringing any window forward (kCPSNoWindows), which keeps a floating
+    /// window raised just before still in front of it.
+    static func makeKeyWindow(pid: pid_t, wid: CGWindowID, raising: Bool = true) -> Bool {
         guard let setFrontProcess, let postEventRecord else { return false }
         var psn = ProcessSerialNumber()
         guard GetProcessForPID(pid, &psn) == 0 else { return false }
@@ -71,7 +74,7 @@ enum SkyLight {
         for i in 0x20..<0x30 { e1[i] = 0xff }
         var e2 = e1
         e2[0x08] = 0x02
-        guard setFrontProcess(&psn, wid, 0x200) == 0 else { return false }
+        guard setFrontProcess(&psn, wid, raising ? 0x200 : 0x400) == 0 else { return false }
         _ = postEventRecord(&psn, &e1)
         _ = postEventRecord(&psn, &e2)
         return true
