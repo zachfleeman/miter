@@ -32,6 +32,20 @@ enum SkyLight {
     /// What the WindowServer is showing for `wid` (same coordinates as AX).
     /// Never touches the app. SLS reads work across processes; SLS writes to
     /// other apps' windows are silently ignored, which is why moves go via AX.
+    typealias CurrentSpaceFn = @convention(c) (Int32, CFString) -> UInt64
+    private static let currentSpace = sym("SLSManagedDisplayGetCurrentSpace", CurrentSpaceFn.self)
+
+    /// The Space each display is showing (a desktop, or a fullscreen app's).
+    static func currentSpaces(_ displays: [CGDirectDisplayID]) -> Set<UInt64> {
+        guard let currentSpace else { return [] }
+        return Set(displays.compactMap { id -> UInt64? in
+            guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+                  let str = CFUUIDCreateString(nil, uuid) else { return nil }
+            let space = currentSpace(cid, str)
+            return space == 0 ? nil : space
+        })
+    }
+
     static func bounds(_ wid: CGWindowID) -> CGRect? {
         guard let getWindowBounds else { return nil }
         var r = CGRect.zero

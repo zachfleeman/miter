@@ -131,6 +131,54 @@ public final class Dwindle {
         self.root = remove(w, from: root)
     }
 
+    // MARK: Spots
+
+    /// Where a tiled window sits, relative to its neighbours, so it can be put
+    /// back exactly there later (after native fullscreen, or a restart).
+    public struct Spot: Equatable, Sendable, Codable {
+        public var orientation: Orientation
+        public var ratio: Double
+        public var first: Bool                 // left/top of its split
+        public var sibling: Set<WindowID>      // the windows sharing the split
+    }
+
+    /// The spot of `w` if it's a tile of its own in a split (nil when it's the
+    /// only window, stacked, or not here).
+    public func spot(of w: WindowID) -> Spot? {
+        guard let root else { return nil }
+        func find(_ n: Node) -> Spot? {
+            guard case .split(let o, let r, let a, let b) = n else { return nil }
+            if case .leaf(w) = a { return Spot(orientation: o, ratio: r, first: true, sibling: Set(parentKey(b))) }
+            if case .leaf(w) = b { return Spot(orientation: o, ratio: r, first: false, sibling: Set(parentKey(a))) }
+            return find(a) ?? find(b)
+        }
+        return find(root)
+    }
+
+    /// Put `w` back at `spot`: split the subtree holding exactly the spot's
+    /// sibling windows the way it was. False (nothing changed) if no subtree
+    /// matches any more.
+    @discardableResult
+    public func insert(_ w: WindowID, at spot: Spot) -> Bool {
+        guard let root, !spot.sibling.isEmpty, !contains(w) else { return false }
+        var done = false
+        func place(_ n: Node) -> Node {
+            if done { return n }
+            if Set(parentKey(n)) == spot.sibling {
+                done = true
+                return spot.first ? .split(spot.orientation, ratio: spot.ratio, first: .leaf(w), second: n)
+                                  : .split(spot.orientation, ratio: spot.ratio, first: n, second: .leaf(w))
+            }
+            if case .split(let o, let r, let a, let b) = n {
+                return .split(o, ratio: r, first: place(a), second: place(b))
+            }
+            return n
+        }
+        let new = place(root)
+        if done { self.root = new }
+        return done
+    }
+
     private func remove(_ w: WindowID, from node: Node) -> Node? {
         switch node {
         case .leaf(let x):

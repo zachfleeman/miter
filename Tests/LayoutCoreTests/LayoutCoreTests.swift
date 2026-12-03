@@ -401,3 +401,35 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     mins = [:]
     #expect(d.frames(in: screen)[1]!.width == 500)                   // the old 50/50 comes back
 }
+
+// MARK: Spots
+
+@Test func windowGoesBackToItsSpot() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1); d.insert(3, splitting: 2)   // 1 | (2 / 3)
+    let before = d.frames(in: screen)
+    let spot = d.spot(of: 2)!
+    d.remove(2)
+    #expect(d.insert(2, at: spot))
+    #expect(d.frames(in: screen) == before)
+}
+
+@Test func spotOfAWindowBesideASubtree() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1); d.insert(3, splitting: 2)   // 1 | (2 / 3)
+    let before = d.frames(in: screen)
+    let spot = d.spot(of: 1)!                     // sibling is the (2 / 3) subtree
+    #expect(spot.sibling == [2, 3] && spot.first)
+    d.remove(1)
+    #expect(d.insert(1, at: spot))
+    #expect(d.frames(in: screen) == before)
+}
+
+@Test func spotThatNoLongerMatchesChangesNothing() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1); d.insert(3, splitting: 2)
+    let spot = d.spot(of: 2)!                     // sibling: [3]
+    d.remove(2); d.remove(3)
+    #expect(!d.insert(2, at: spot))
+    #expect(d.windowIDs == [1])
+}

@@ -149,7 +149,7 @@ final class WindowManager {
     static let scratchpad = -1              // Managed.workspace of scratchpad windows
     /// Sizes windows refused to shrink below (learned from AppWorker.onMinSize).
     private var minSizes: [WindowID: MinSize] = [:]
-    private var fullscreenHome: [WindowID: (display: CGDirectDisplayID, workspace: Int)] = [:]
+    private var fullscreenHome: [WindowID: (display: CGDirectDisplayID, workspace: Int, spot: Dwindle.Spot?)] = [:]
     private var scratchVisible = false   // tiled windows the user is dragging (button down)
     private var lastBlocker = ""
     private var lastBlockerLogged: UInt64 = 0
@@ -204,6 +204,7 @@ final class WindowManager {
         }
         covers.prepare(displays: displays) { [unowned self] d in self.leftCorner(d) }
         log("displays: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
+        homeSpaces = SkyLight.currentSpaces(displays.map(\.id))
 
         // Observers are delivered on the main queue.
         let nc = NSWorkspace.shared.notificationCenter
@@ -293,6 +294,12 @@ final class WindowManager {
             // AX is glitching (it can return junk for every app for a while, or
             // the permission was revoked), not windows closing. Keep them and
             // look again, backing off.
+            if !unlisted.isEmpty, self.away {
+                // On another Space (fullscreen app): the desktop's windows are
+                // just out of sight. Keep them as they are; coming back rescans.
+                self.sync(worker: worker, found: found, keep: Set(unlisted).intersection(WindowManager.existingWindowIDs()))
+                return
+            }
             let glitched = unlisted.isEmpty ? [] : Set(unlisted).intersection(WindowManager.onScreenWindowIDs())
             self.sync(worker: worker, found: hidden ? [] : found, keep: Set(glitched))
             if !glitched.isEmpty {
@@ -321,6 +328,20 @@ final class WindowManager {
     /// Current retry delay (s) for apps whose AX list is missing on-screen windows.
     private var axRetry: [pid_t: Double] = [:]
 
+    /// The desktop Spaces macwm manages (each display's, when it started or
+    /// was added). Another Space showing (a fullscreen app) means "away":
+    /// apps then leave the desktop's windows out of their AX lists.
+    private var homeSpaces = Set<UInt64>()
+    private var away: Bool { !SkyLight.currentSpaces(displays.map(\.id)).isSubset(of: homeSpaces) }
+
+    /// Normal-layer windows that exist at all (on any Space, minimised too).
+    nonisolated static func existingWindowIDs() -> Set<WindowID> {
+        let list = CGWindowListCopyWindowInfo([], kCGNullWindowID) as? [[String: Any]] ?? []
+        return Set(list.compactMap { w in
+            (w[kCGWindowLayer as String] as? Int) == 0 ? (w[kCGWindowNumber as String] as? WindowID) : nil
+        })
+    }
+
     /// Normal-layer windows the WindowServer has on screen (works when AX doesn't).
     nonisolated static func onScreenWindowIDs() -> Set<WindowID> {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -348,10 +369,12 @@ final class WindowManager {
                 home = d
                 workspace = place.workspace
             }
+            var spot: Dwindle.Spot?
             if let back = fullscreenHome.removeValue(forKey: w.wid), let d = displays.first(where: { $0.id == back.display }),
                let set = spaces[d.id], (0..<set.count).contains(back.workspace) {
                 home = d
                 workspace = back.workspace
+                spot = back.spot
             }
             if let place = restored.place(of: w.wid, pid: pid), place.workspace == WindowManager.scratchpad {
                 // It was in the scratchpad: still there, still hidden.
@@ -363,7 +386,9 @@ final class WindowManager {
             windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
             openedAt[w.wid] = w.frame
             if let set = spaces[home.id], workspace != set.active {
-                if !floating { set.trees[workspace].insert(w.wid, splitting: set.lastFocused[workspace]) }
+                if !floating, !(spot.map { set.trees[workspace].insert(w.wid, at: $0) } ?? false) {
+                    set.trees[workspace].insert(w.wid, splitting: set.lastFocused[workspace])
+                }
                 hide(w.wid)
                 log("+ window \(w.wid) \(worker.name) “\(w.title)” back on hidden workspace \(workspace + 1)")
                 continue
@@ -380,8 +405,11 @@ final class WindowManager {
                 log("  window \(w.wid) took its reserved slot")
                 touched.insert(slot.display)
             } else if !floating {
-                // `home`: where it was saved, if it was (else where it is now).
-                trees[home.id]?.insert(w.wid, splitting: focused, in: home.visible, gap: config.innerGap)
+                // `home`: where it was saved, if it was (else where it is now);
+                // `spot`: the exact tile it left (fullscreen), if that still fits.
+                if !(spot.map { trees[home.id]?.insert(w.wid, at: $0) ?? false } ?? false) {
+                    trees[home.id]?.insert(w.wid, splitting: focused, in: home.visible, gap: config.innerGap)
+                }
                 touched.insert(home.id)
             } else if isOffscreen(w.frame) {
                 // Left off-screen (e.g. parked when a previous run crashed): bring it back.
@@ -686,6 +714,7 @@ final class WindowManager {
             log("display \(id) went away: its windows moved to display \(primary) for now")
         }
         for d in new where spaces[d.id] == nil {
+            homeSpaces.formUnion(SkyLight.currentSpaces([d.id]))
             guard let back = departed.removeValue(forKey: d.id) else { spaces[d.id] = newWorkspaceSet(); continue }
             // It came back: its windows return, unless they've been moved since.
             let set = back.set
@@ -888,7 +917,7 @@ final class WindowManager {
             if let f = focused, let m = windows[f], m.pid == front {
                 // Leaving native fullscreen brings it back as a new window; this
                 // puts it back on its workspace.
-                fullscreenHome[f] = (m.display, m.workspace)
+                fullscreenHome[f] = (m.display, m.workspace, trees[m.display]?.spot(of: f))
                 workers[m.pid]?.toggleFullscreen(f)
                 what = "fullscreen \(f)"
             } else if let w = workers[front] {

@@ -37,7 +37,7 @@ public enum Direction: Sendable {
     case left, right, up, down
 }
 
-public enum Orientation: Sendable {
+public enum Orientation: Sendable, Codable {
     case horizontal // children side by side (a vertical split line)
     case vertical   // children stacked (a horizontal split line)
 }
