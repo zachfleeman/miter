@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import LayoutCore
 
@@ -432,4 +433,27 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     d.remove(2); d.remove(3)
     #expect(!d.insert(2, at: spot))
     #expect(d.windowIDs == [1])
+}
+
+// MARK: Saving trees
+
+@Test func treeSurvivesEncodingWithStacksAndRatios() throws {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1); d.insert(3, splitting: 2); d.insert(4, splitting: 3)
+    #expect(d.resize(2, by: 120, axis: .horizontal, in: screen))
+    #expect(d.toggleStack(3, in: screen))
+    let before = d.frames(in: screen)
+    let data = try JSONEncoder().encode(d.saved)
+    let e = Dwindle()
+    e.restore(try JSONDecoder().decode(Dwindle.Node?.self, from: data))
+    #expect(e.frames(in: screen) == before)
+    #expect(e.stack(of: 3) == d.stack(of: 3))
+}
+
+@Test func pruneDropsWindowsThatDidntComeBack() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1); d.insert(3, splitting: 2)
+    d.prune(keeping: [1, 3])
+    #expect(Set(d.windowIDs) == [1, 3])
+    #expect(d.frames(in: screen).count == 2)
 }

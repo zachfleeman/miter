@@ -122,6 +122,9 @@ func startCommandPoller() {
                             let f = w.frame
                             emit("REPORT idx=\(i) wid=\(w.windowNumber) frame=\(Int(f.origin.x)),\(Int(f.origin.y)) \(Int(f.width))x\(Int(f.height))")
                         }
+                    case "close":
+                        guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
+                        windows[i].close(); emit("CLOSED idx=\(i) t=\(nowNS())")
                     case "axhide":
                         app.hideFromAX = true; emit("AXHIDDEN t=\(nowNS())")
                     case "axshow":

@@ -12,7 +12,9 @@ import os, re, statistics, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBES = f"{ROOT}/probes"
-MACWM = f"{ROOT}/.build/release/macwm"
+sys.path.insert(0, f"{ROOT}/probes")
+import daemon
+MACWM = daemon.BIN
 TMP = tempfile.mkdtemp(prefix="macwm-bench-")
 
 H, L, ONE, TWO, RET = 4, 37, 18, 19, 36
@@ -24,7 +26,7 @@ WMS = {
 }
 
 def run(*a, **kw): return subprocess.run(list(map(str, a)), capture_output=True, text=True, **kw).stdout
-def wm(*a): return run(f"{PROBES}/wmtool", *a)
+def wm(*a): return daemon.wmtool(*a)   # key posts and AX reads go through macwm.app (see daemon.py)
 def ps_comm(): return run("ps", "-axo", "pid=,comm=")
 
 def pid_of(fragment):
@@ -41,11 +43,11 @@ def stop_all():
 
 def start(name):
     if name == "macwm":
-        subprocess.Popen(f"nohup '{MACWM}' --verbose > '{TMP}/macwm.log' 2>&1 &", shell=True)
+        daemon.start(f"{TMP}/macwm.log")
         time.sleep(2.5)
         run(MACWM, "ctl", "animate", "off")
         run(MACWM, "ctl", "ffm", "off")
-        return pid_of(".build/release/macwm")
+        return pid_of("macwm.app/Contents/MacOS/macwm")
     if name == "rift":
         run("rift", "service", "start"); time.sleep(3)
         return pid_of("/rift")
@@ -133,14 +135,18 @@ def fmt(v):
     return f"{statistics.median(v):6.1f} ms (p90 {sorted(v)[int(len(v) * 0.9) - 1 if len(v) > 1 else 0]:6.1f}, n={len(v)})"
 
 def main():
-    names = sys.argv[1:] or ["macwm", "rift", "aerospace"]
+    # Key presses are posted through macwm.app (see daemon.py), so only macwm
+    # can be measured from here now; rift/AeroSpace runs need a key poster
+    # with its own Accessibility grant.
+    names = sys.argv[1:] or ["macwm"]
+    if any(n != "macwm" for n in names):
+        sys.exit("only macwm can be benchmarked from here (keys are posted through macwm.app)")
     results = {}
     try:
         for n in names: results[n] = bench(n)
     finally:
         stop_all()
-        subprocess.Popen(f"nohup '{MACWM}' > '{TMP}/macwm-after.log' 2>&1 &", shell=True)
-        time.sleep(2)
+        daemon.restore_user_daemon()
     print("\n" + "-" * 100)
     for label, key in [("focus change (Option+H/L)", "focus"), ("workspace switch, all windows settled", "workspace"),
                        ("new terminal window: first visible", "new_visible"), ("new terminal window: settled", "new_settled")]:

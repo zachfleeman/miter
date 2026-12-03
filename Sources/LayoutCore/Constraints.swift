@@ -2,7 +2,7 @@
 // won't go under 980 px wide); the layout gives such a window at least that
 // much and takes the space from its neighbours.
 
-public struct MinSize: Equatable, Sendable {
+public struct MinSize: Equatable, Sendable, Codable {
     public var width: Double
     public var height: Double
     public init(width: Double = 0, height: Double = 0) { self.width = width; self.height = height }

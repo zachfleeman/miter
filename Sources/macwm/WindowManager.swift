@@ -202,6 +202,7 @@ final class WindowManager {
             if let a = restored.active[String(d.id)] { set.activate(a) }
             spaces[d.id] = set
         }
+        restoreLayouts()
         covers.prepare(displays: displays) { [unowned self] d in self.leftCorner(d) }
         log("displays: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
         homeSpaces = SkyLight.currentSpaces(displays.map(\.id))
@@ -370,6 +371,12 @@ final class WindowManager {
                 workspace = place.workspace
             }
             var spot: Dwindle.Spot?
+            let inTree = placeInTrees(w.wid)
+            if let inTree {
+                home = inTree.display
+                workspace = inTree.workspace
+                if floating { spaces[home.id]?.remove(w.wid) }    // a rule made it float since
+            }
             if let back = fullscreenHome.removeValue(forKey: w.wid), let d = displays.first(where: { $0.id == back.display }),
                let set = spaces[d.id], (0..<set.count).contains(back.workspace) {
                 home = d
@@ -386,7 +393,7 @@ final class WindowManager {
             windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
             openedAt[w.wid] = w.frame
             if let set = spaces[home.id], workspace != set.active {
-                if !floating, !(spot.map { set.trees[workspace].insert(w.wid, at: $0) } ?? false) {
+                if !floating, inTree == nil, !(spot.map { set.trees[workspace].insert(w.wid, at: $0) } ?? false) {
                     set.trees[workspace].insert(w.wid, splitting: set.lastFocused[workspace])
                 }
                 hide(w.wid)
@@ -404,6 +411,8 @@ final class WindowManager {
                 windows[w.wid]?.display = slot.display
                 log("  window \(w.wid) took its reserved slot")
                 touched.insert(slot.display)
+            } else if !floating, inTree != nil {
+                touched.insert(home.id)                                // its tile was restored
             } else if !floating {
                 // `home`: where it was saved, if it was (else where it is now);
                 // `spot`: the exact tile it left (fullscreen), if that still fits.
@@ -1339,6 +1348,43 @@ final class WindowManager {
         }
     }
 
+    /// Put back the previous run's split shapes, stacks and layout modes before
+    /// any app reports its windows; each window then finds its tile waiting.
+    /// Windows that don't come back (closed meanwhile) are pruned shortly after.
+    private func restoreLayouts() {
+        var expected = Set<WindowID>()
+        for (key, saved) in restored.layouts ?? [:] {
+            guard let id = CGDirectDisplayID(key), let set = spaces[id] else { continue }
+            for (i, w) in saved.enumerated() where i < set.count {
+                set.trees[i].restore(w.tree)
+                set.modes[i] = w.mode
+                set.masterRatio[i] = w.masterRatio
+                expected.formUnion(set.trees[i].windowIDs)
+            }
+        }
+        for (key, m) in restored.minSizes ?? [:] { if let wid = WindowID(key) { minSizes[wid] = m } }
+        guard !expected.isEmpty else { return }
+        log("restored the layout of \(expected.count) window(s)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self else { return }
+            let missing = expected.filter { self.windows[$0] == nil }
+            guard !missing.isEmpty else { return }
+            for set in self.spaces.values { for tree in set.trees { for w in missing where tree.contains(w) { tree.remove(w) } } }
+            for w in missing { self.minSizes[w] = nil }
+            self.log("dropped \(missing.count) window(s) from the restored layout (closed meanwhile)")
+            self.layoutAll()
+            self.stateChanged()
+        }
+    }
+
+    /// The display and workspace whose tree already holds `wid` (restored layout).
+    private func placeInTrees(_ wid: WindowID) -> (display: Display, workspace: Int)? {
+        for d in displays {
+            if let set = spaces[d.id], let i = set.workspace(of: wid) { return (d, i) }
+        }
+        return nil
+    }
+
     private func currentState() -> SavedState {
         var s = SavedState()
         // Keep entries for windows whose apps haven't answered yet this run.
@@ -1349,6 +1395,14 @@ final class WindowManager {
             s.windows[String(wid)] = .init(display: m.display, workspace: m.workspace, pid: m.pid)
         }
         for (d, set) in spaces { s.active[String(d)] = set.active }
+        var layouts: [String: [SavedState.SavedWorkspace]] = [:]
+        for (d, set) in spaces {
+            layouts[String(d)] = (0..<set.count).map {
+                .init(tree: set.trees[$0].saved, mode: set.modes[$0], masterRatio: set.masterRatio[$0])
+            }
+        }
+        s.layouts = layouts
+        s.minSizes = Dictionary(uniqueKeysWithValues: minSizes.map { (String($0.key), $0.value) })
         return s
     }
 

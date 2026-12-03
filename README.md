@@ -11,18 +11,18 @@ As an app (menu bar only), started at login:
     build/macwm.app/Contents/MacOS/macwm service install
     build/macwm.app/Contents/MacOS/macwm service start
 
+Or just start it: `open -n build/macwm.app --args --log ~/Library/Logs/macwm.log [--verbose]`.
+
 The app needs its own Accessibility permission (System Settings → Privacy &
-Security → Accessibility → add build/macwm.app). It's signed ad hoc unless
-`MACWM_SIGN_IDENTITY` is set, and macOS drops an ad hoc app's permission on
-every rebuild. Stop any other tiling WM's login item first
-(`rift service uninstall`). `service stop` / `uninstall` reverse it.
+Security → Accessibility → macwm); it asks on first start and waits. It's
+signed with the local "macwm local signing" identity when that's in the
+keychain, so the permission survives rebuilds (ad hoc otherwise, and macOS
+drops the permission on every rebuild). Stop any other tiling WM's login item
+first (`rift service uninstall`). `service stop` / `uninstall` reverse it.
 
-From a terminal instead (uses the terminal's permission):
-
-    swift build -c release && .build/release/macwm [--verbose]
-
-Emergency quit: Cmd+Alt+Ctrl+Shift+Escape. Workspaces and which window is on
-which survive restarts (`~/Library/Application Support/macwm/state.json`).
+Emergency quit: Cmd+Alt+Ctrl+Shift+Escape. Workspaces, split shapes, stacks,
+layout modes and learned minimum sizes survive restarts
+(`~/Library/Application Support/macwm/state.json`, same boot only).
 
 ## Config
 `~/.config/macwm/config.toml`, in rift's format; a rift config can be copied
@@ -64,7 +64,15 @@ floating `app_rules`, `default_workspace_count`,
   left, the rest stacked on the right; resize changes the master width.
 - **Scratchpad:** `move_to_scratchpad` hides a window there; `toggle_scratchpad`
   shows it centred over the current workspace and hides it again.
-- **Focus follows mouse**, ignoring menus, popovers and notification overlays.
+- **Focus follows mouse**, ignoring menus, popovers and notification overlays;
+  floating windows are reachable by mouse and by directional focus.
+- **Minimum sizes:** a window that won't shrink below some size (Music) gets at
+  least that, from its neighbours; every tile keeps at least 150×100.
+- **Fullscreen** (native) toggles both ways; the window returns to its tile.
+- **Displays:** focus and windows move between them; a display that drops out
+  for a moment gets its windows back when it returns.
+- **Accessibility glitches** (an app's window list going blank while its
+  windows are still on screen) don't drop windows; macwm retries until it's back.
 
 ## Control from the shell
     macwm ctl focus left | swap right | togglesplit | float | close [<wid>]
@@ -73,10 +81,12 @@ floating `app_rules`, `default_workspace_count`,
     macwm ctl newwindow <app> | retile | reload | dump | quit
 
 ## Tests
-    swift test                    # layout core
-    python3 probes/regress.py     # the running daemon, end to end (uses test windows)
+    swift test                         # layout core
+    caffeinate -di python3 probes/regress.py   # the app, end to end (test windows only)
+
+Also in `probes/`: `bordercheck`, `displaycheck` (two displays), `floatcheck`,
+`fullscreencheck`, `restartcheck`, `axglitchcheck`, `bench` (macwm only). They
+build and run build/macwm.app; input is posted through it (`probes/daemon.py`).
 
 ## Not yet
-Floating-window navigation.
-Untested until a second display is connected: `focus_display`, dragging to
-another display, parking on the bottom-left corner.
+Unplugging a display mid-session (the return path) hasn't been tested.

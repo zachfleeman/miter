@@ -1,7 +1,7 @@
 // Master-stack layout (Omarchy's other layout, cycled with Super+L): the first
 // window takes the left `ratio` of the area, the rest share the right column.
 
-public enum LayoutMode: Sendable { case dwindle, master }
+public enum LayoutMode: Sendable, Codable { case dwindle, master }
 
 public enum MasterStack {
     public static func frames(_ ids: [WindowID], in area: Rect, gap: Double = 0, outer: Double? = nil,

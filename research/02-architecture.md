@@ -58,10 +58,23 @@ and the easing curve. No system calls.
   30 ms per resize get one resize with the stationary edge held. New windows
   and workspace switches aren't animated.
 
+- **Spaces:** each display's desktop Space is recorded; while another Space is
+  showing (a fullscreen app), windows apps leave out of their AX lists are kept
+  if they still exist. A window leaving native fullscreen goes back to its
+  Dwindle.Spot (split, ratio, side, sibling windows).
+- **AX glitches:** managed windows an app stops listing while the WindowServer
+  still shows them are kept, with rescans backing off 1–16 s; on recovery the
+  app's AX observer is recreated.
+- **Restarts:** trees (splits, ratios, stacks), layout modes, master ratios
+  and learned minimums are saved; restored before apps report windows, and
+  windows that don't come back within 4 s are pruned.
+
 ## Testing
 - `swift test` — layout core.
-- `python3 probes/regress.py` — the running daemon end to end, with test
-  windows closed by id and an independent observer.
+- `probes/*.py` — the app end to end (regress, border, displays, floating,
+  fullscreen, restart, AX glitch), with test windows closed by id and an
+  independent observer. macwm runs as build/macwm.app with its own
+  Accessibility grant; event posting goes through it (`probes/daemon.py`).
 - `probes/lagtest.py` — does animation add lag (animation on vs off).
 - Research probes: `slsprobe` (SkyLight), `axbench` (AX costs), `focusbench`
   (focus methods).

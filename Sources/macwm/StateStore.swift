@@ -10,6 +10,16 @@ struct SavedState: Codable, Sendable {
     var boot: Int = SavedState.currentBoot
     var windows: [String: Place] = [:]
     var active: [String: Int] = [:]          // display id → active workspace
+    /// Each display's workspaces: split shapes, stacks, layout mode.
+    var layouts: [String: [SavedWorkspace]]? = nil
+    /// Learned minimum sizes (see WindowManager.learnMinSize).
+    var minSizes: [String: MinSize]? = nil
+
+    struct SavedWorkspace: Codable, Sendable {
+        var tree: Dwindle.Node?
+        var mode: LayoutMode
+        var masterRatio: Double
+    }
 
     static let currentBoot: Int = {
         var tv = timeval()

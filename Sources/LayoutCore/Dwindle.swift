@@ -3,7 +3,7 @@
 // tree, `frames(in:)` computes geometry on demand.
 
 public final class Dwindle {
-    indirect enum Node {
+    public indirect enum Node: Codable, Sendable {
         case leaf(WindowID)
         /// Several windows sharing one tile as a cascade (rift's stacks):
         /// each is offset along `axis` so every member's edge stays visible.
@@ -19,6 +19,18 @@ public final class Dwindle {
     private var stackOffset: Double = 30
 
     public init() {}
+
+    /// The whole tree, for saving across restarts.
+    public var saved: Node? { root }
+
+    /// Restore a saved tree (replacing this one).
+    public func restore(_ node: Node?) { root = node }
+
+    /// Drop every window not in `keep` (e.g. ones that closed while macwm
+    /// wasn't running), letting their neighbours take the room.
+    public func prune(keeping keep: Set<WindowID>) {
+        for w in windowIDs where !keep.contains(w) { remove(w) }
+    }
 
     /// The least room `node` needs: a split adds its children along its axis
     /// (plus the gap) and takes the larger across it.
