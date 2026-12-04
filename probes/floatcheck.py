@@ -69,11 +69,23 @@ try:
         for l in daemon.wmtool("list").splitlines():
             w, _, _, wx, wy, ww, wh = l.split()
             if int(wx) <= x < int(wx) + int(ww) and int(wy) <= y < int(wy) + int(wh): return int(w)
-    r = frames()[c]
-    cs = next(((r[0] + fx * r[2] // 8, r[1] + fy * r[3] // 8) for fx in range(1, 8) for fy in range(1, 8)
-               if topmost(r[0] + fx * r[2] // 8, r[1] + fy * r[3] // 8) == c), (r[0] + r[2] // 2, r[1] + r[3] // 2))
-    daemon.wmtool("move", *cs)       # a spot where C is on top (not under, say, the user's Xcode window)
-    check("focus follows mouse onto the floating window", wait(lambda: focused() == c), f"{focused()}")
+    def spot_on_c():
+        r = frames()[c]
+        return next(((r[0] + fx * r[2] // 8, r[1] + fy * r[3] // 8) for fx in range(1, 8) for fy in range(1, 8)
+                     if topmost(r[0] + fx * r[2] // 8, r[1] + fy * r[3] // 8) == c), None)
+    cs = spot_on_c()
+    for _ in range(5):               # its app can put its key window back over C: ask again until C is on top
+        if cs: break
+        open(cmd, "a").write("front 2\n"); time.sleep(0.4)
+        cs = spot_on_c()
+    if cs is None:
+        check("setup: floating C on top somewhere", False, f"order {[l.split()[0] for l in daemon.wmtool('list').splitlines()][:4]}")
+    else:
+        # Get there with focus-follows-mouse off: gliding across a tile of C's own
+        # app would focus that tile, which macOS then keeps in front of C.
+        daemon.ctl("ffm", "off"); daemon.wmtool("move", *cs); daemon.ctl("ffm", "on"); time.sleep(0.2)
+        daemon.wmtool("move", cs[0] + 6, cs[1] + 6)
+        check("focus follows mouse onto the floating window", wait(lambda: focused() == c), f"{focused()}")
     # a tile spot not under the floating window
     fr = frames()
     spot = next(((x, y) for t in tiles for (x, y) in

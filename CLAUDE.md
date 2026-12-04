@@ -72,6 +72,11 @@ symbol and a 0 return don't mean the call worked.
   on another workspace: workspace-following is suppressed for 1 s.
 - A floating window opened by a background app lands behind the focused
   app: Miter focuses it (as Hyprland focuses new windows).
+- Focusing a window puts it in front of its own app's other windows. So
+  with focus-follows-mouse, gliding across a tile onto a floating window of
+  the *same* app focuses the tile, which then covers the floating window.
+  Focus-follows-mouse uses the WindowServer's topmost window under the
+  pointer (cached frames only decide when to look).
 - Notification Center/Siri put a click-through overlay over the whole
   display while a banner shows; the software cursor is a top-layer window.
   Focus-follows-mouse ignores both.
