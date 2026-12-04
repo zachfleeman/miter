@@ -1685,10 +1685,11 @@ final class WindowManager {
                 ?? self.shown[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
                 ?? SkyLight.bounds(f)
             self.borderDrawnAt = frame
+            let holes = frame.map { self.borderHoles(for: f, around: $0) } ?? []
             if self.borderFadedFor == f, let frame {
-                border.fadeIn(around: frame)          // its animation just landed
+                border.fadeIn(around: frame, holes: holes)          // its animation just landed
             } else {
-                border.show(around: frame)
+                border.show(around: frame, holes: holes)
             }
             self.borderFadedFor = nil
         }
@@ -1779,6 +1780,7 @@ final class WindowManager {
                     guard let self else { return }
                     guard self.focused == f else { return abandon() }
                     self.workers[fm.pid]?.refocusWithoutRaising(f)
+                    self.refreshBorderHoles()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                         guard let self, self.focused == f else { return }
                         _ = self.ensureFrontmost(f, fm)
@@ -1814,6 +1816,39 @@ final class WindowManager {
         log("  \(name(f)) didn't come to the front without raising; focusing it normally")
         workers[m.pid]?.focus(f, raise: false)
         return false
+    }
+
+    /// Frames of the floating windows that cover the focused window's border:
+    /// showing on its display, overlapping it, and in front of it.
+    private func borderHoles(for f: WindowID, around frame: CGRect) -> [CGRect] {
+        guard let m = windows[f] else { return [] }
+        let reach = frame.insetBy(dx: -20, dy: -20)
+        let floating = windows.compactMap { wid, w -> (WindowID, CGRect)? in
+            guard wid != f, w.floating, w.display == m.display, isShowing(w), let b = SkyLight.bounds(wid),
+                  b.intersects(reach) else { return nil }
+            return (wid, b)
+        }
+        guard !floating.isEmpty else { return [] }
+        let order = WindowManager.onScreenOrder()
+        guard let mine = order.firstIndex(of: f) else { return [] }
+        return floating.filter { order.firstIndex(of: $0.0).map { $0 < mine } ?? false }.map(\.1)
+    }
+
+    /// A floating window moved, resized or changed places: recut the border,
+    /// now and once more 50 ms after the last change (the app reports a move
+    /// before the WindowServer has the new frame).
+    private func refreshBorderHoles() {
+        recutBorder()
+        holesSettle?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.recutBorder() }
+        holesSettle = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+    private var holesSettle: DispatchWorkItem?
+
+    private func recutBorder() {
+        guard let border, let f = focused, borderFadedFor == nil, let drawn = borderDrawnAt else { return }
+        border.setHoles(borderHoles(for: f, around: drawn))
     }
 
     /// Another app's floating window showing on `display`? Then a tile is
@@ -1876,6 +1911,7 @@ final class WindowManager {
 
     private func dump() {
         print("focused: \(focused.map(String.init) ?? "none")")
+        if let border { print(border.debugSummary) }
         for d in displays {
             let set = spaces[d.id]
             print("display \(d.id) \(fmt(d.visible))  workspace \((set?.active ?? 0) + 1)\(zoomed[d.id].map { "  zoomed: \($0)" } ?? "")")
@@ -1915,6 +1951,10 @@ final class WindowManager {
         switch notification {
         case kAXWindowMovedNotification, kAXWindowResizedNotification:
             floatingCache = nil
+            var moved: CGWindowID = 0
+            if _AXUIElementGetWindow(element, &moved) == .success, windows[moved]?.floating == true, moved != focused {
+                refreshBorderHoles()
+            }
             // Our own writes fire these too; only a held left button means the
             // user is dragging. Act on mouse-up (see mouseUp).
             guard NSEvent.pressedMouseButtons & 1 != 0 else { return }
