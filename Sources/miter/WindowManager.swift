@@ -146,6 +146,9 @@ final class WindowManager {
     private var lastFrames: [WindowID: Rect] = [:]
     private var focused: WindowID? {
         didSet {
+            // Whatever moved focus, the border follows (updateBorder coalesces
+            // onto the next main-queue turn, so callers that also call it are fine).
+            if focused != oldValue { updateBorder() }
             // Hyprland's focused monitor: commands without a focused window
             // (an empty workspace) act on the display focus was last on.
             guard let f = focused, let m = windows[f], m.workspace != WindowManager.scratchpad else { return }

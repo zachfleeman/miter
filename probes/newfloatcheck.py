@@ -51,6 +51,23 @@ try:
     o = order()
     check("...comes up in front of A's tile", dg in o and o.index(dg) < o.index(t), f"order {o[:4]}")
     check("...and is focused", front(bpid)[0] == bpid and focused() == dg, f"front {front(bpid)}")
+    def border_around():
+        daemon.ctl("dump"); time.sleep(0.3)
+        m = re.findall(r"^border: around (-?\d+),(-?\d+) (\d+)x(\d+)", log(), re.M)
+        return tuple(int(v) for v in m[-1]) if m else None
+    check("...with the border around it", border_around() == frames()[dg], f"border {border_around()}, dialog {frames()[dg]}")
+    # The app in front opens one itself (it has focus already; Miter learns of
+    # it on the rescan): the border must move to it too.
+    daemon.ctl("close", dg); wait(lambda: re.search(rf"- window {dg}\b", log()) is not None, 3)
+    daemon.ctl("focus", w); time.sleep(0.8)
+    check("setup: B's own tile focused", front(bpid)[0] == bpid and focused() == w, f"front {front(bpid)}")
+    n0 = len(re.findall(r"DIALOG wid=", open(blog).read()))
+    open(bcmd, "a").write("dialog\n")
+    wait(lambda: len(re.findall(r"DIALOG wid=", open(blog).read())) > n0, 4)
+    dg2 = int(re.findall(r"DIALOG wid=(\d+)", open(blog).read())[-1]); ids.append(dg2)
+    wait(lambda: re.search(rf"\+ window {dg2} ", log()) is not None, 4); time.sleep(0.8)
+    check("the front app's new dialog is focused, with the border around it",
+          focused() == dg2 and border_around() == frames()[dg2], f"focused {focused()}, border {border_around()}, dialog {frames().get(dg2)}")
 finally:
     for x in ids: daemon.ctl("close", x)
     time.sleep(0.8)
