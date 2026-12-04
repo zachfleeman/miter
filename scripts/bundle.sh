@@ -11,7 +11,7 @@ VERSION=${MITER_VERSION:-$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/d
 VERSION=${VERSION:-0.1.0}
 if [ "${MITER_UNIVERSAL:-0}" = 1 ]; then
     swift build -c release --arch arm64 --arch x86_64
-    BIN=.build/apple/Products/Release/miter
+    BIN=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/miter
 else
     swift build -c release
     BIN=.build/release/miter
