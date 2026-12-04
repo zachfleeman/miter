@@ -85,6 +85,25 @@ symbol and a 0 return don't mean the call worked.
 - CGEvent timestamps are `CLOCK_UPTIME_RAW` ns. Key events reach the tap
   in ~0.1–0.3 ms.
 
+## Performance: where the time goes (measured 2026-12-04)
+
+- Focus (~15 ms): Miter ~1 ms; AXMain + make-key; the rest is the app
+  switching its key window. Skipping make-key when the app is already in
+  front changed nothing (tried, reverted).
+- Workspace switch (~25 ms): Miter sends every move by +0.1–5 ms (one queue
+  per app); the WindowServer shows them at +14–30 ms (the apps' side).
+- New window (Ghostty): ~70 ms until the app shows it, Miter places it
+  ~10 ms later, then Ghostty animates to the frame itself (~100 ms) and snaps
+  to cells (~300 ms total). Not Miter's.
+- Main thread is busy ~15 ms after a switch (parking covers were ~4 ms of
+  it, now skipped when nothing changed; the rest wasn't pinned down, likely
+  the apps' moved/activated notifications). It doesn't delay the moves.
+  Moving the key tap off main wouldn't help: commands run on main.
+- Parked windows never land where asked (macOS keeps 32 px of title bar on
+  screen), so parking skips the landing re-check.
+- Measure with `probes/bench.py` (workspaces 8/9) and the 'applied …
+  (AX from +a to +b ms, logged +c)' log lines.
+
 ## Config
 
 - File: `~/.config/miter/config.toml` (rift's format; a rift config works

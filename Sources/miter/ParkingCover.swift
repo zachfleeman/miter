@@ -11,6 +11,10 @@ final class ParkingCovers {
 
     private var covers: [CGDirectDisplayID: NSWindow] = [:]
     private var painted: [CGDirectDisplayID: String] = [:]   // url + corner per display
+    /// What the last update saw; an unchanged one is skipped (workspace switches mostly).
+    private var lastLayout: String?
+    private var lastParked: Set<CGDirectDisplayID> = []
+    private var wallpaperCheckedAt: UInt64 = 0
 
     /// Build each display's cover ahead of time and render its strip in the background.
     func prepare(displays: [Display], leftCorner: @escaping (Display) -> Bool) {
@@ -28,8 +32,22 @@ final class ParkingCovers {
 
     /// Fade covers in on displays in `parked`, out elsewhere (alpha only, no ordering).
     func update(displays: [Display], parked: Set<CGDirectDisplayID>, leftCorner: @escaping (Display) -> Bool) {
-        prepare(displays: displays, leftCorner: leftCorner)
-        for d in displays { covers[d.id]?.alphaValue = parked.contains(d.id) ? 1 : 0 }
+        // The wallpaper lookups are slow (a system service): only when the displays change,
+        // or every 30 s for a changed wallpaper.
+        let layout = displays.map { "\($0.id) \($0.frame)" }.joined(separator: ";")
+        let now = nowNS()
+        if layout != lastLayout || now - wallpaperCheckedAt > 30_000_000_000 {
+            prepare(displays: displays, leftCorner: leftCorner)
+            lastLayout = layout
+            wallpaperCheckedAt = now
+            lastParked = []
+            for d in displays { covers[d.id]?.alphaValue = parked.contains(d.id) ? 1 : 0 }
+        } else {
+            for d in displays where parked.contains(d.id) != lastParked.contains(d.id) {
+                covers[d.id]?.alphaValue = parked.contains(d.id) ? 1 : 0
+            }
+        }
+        lastParked = parked
         for (id, w) in covers where !displays.contains(where: { $0.id == id }) {
             w.orderOut(nil)
             covers[id] = nil

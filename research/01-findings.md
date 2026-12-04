@@ -120,6 +120,10 @@ review fixes; Miter only, workspaces 8/9, border on), two runs:
 | New terminal, first visible / settled | 64–65 / 291–296 ms |
 | Idle CPU / wakeups (20 s) / memory | 0.0 % / 1 / 15 MB |
 
+Later the same day (no presswatch blind spot; parking without re-sends;
+cover updates skipped when unchanged): focus 14.6–15.1 / 17–19 ms, workspace
+switch 24.6–25.1 / 27–31 ms. Where the time goes: CLAUDE.md › Performance.
+
 A config watcher that polled twice a second showed up here as 0.2 % idle
 CPU and 6 wakeups; it's event-driven now.
 
