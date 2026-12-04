@@ -117,8 +117,10 @@ CtlSocket.listen { text in
 
 @MainActor func startManaging() {
 manager = WindowManager(config: config, verbose: args.contains("--verbose"))
-let bar = StatusBar()
+let bar = statusBar ?? StatusBar()
 statusBar = bar
+bar.setTiling(true)
+manager.onTilingChanged = { bar.setTiling($0) }
 manager.onWorkspacesChanged = { bar.show(active: $0, occupied: $1) }
 let keys = Hotkeys(bindings: config.bindings)
 hotkeys = keys
@@ -187,6 +189,7 @@ if execHost {
 } else if AXIsProcessTrusted() {
     startManaging()
 } else {
+    statusBar = StatusBar()                      // the glyph, saying why nothing's tiling
     // Poll for permission without blocking main (exiting would make launchd restart us in a loop).
     print("Miter needs Accessibility permission (System Settings → Privacy & Security → "
         + "Accessibility). Waiting for it…")

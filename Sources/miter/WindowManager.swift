@@ -210,6 +210,8 @@ final class WindowManager {
     private var slots: [String: [Slot]] = [:]
     private var nextPlaceholder: WindowID = 0xFFFF_0000
     var onConfigReload: ((Config) -> Void)?
+    /// Tiling stopped (Accessibility permission off) or resumed.
+    var onTilingChanged: ((Bool) -> Void)?
     var onOpenSettings: (() -> Void)?
     var onCloseSettings: (() -> Void)?
     var onRule: (([String]) -> Void)?
@@ -423,6 +425,7 @@ final class WindowManager {
             let keep = glitched.union(stuck.subtracting(vanished))
             self.sync(worker: worker, found: hidden ? [] : found, keep: keep)
             if !glitched.isEmpty {
+                if !AXIsProcessTrusted() { self.onTilingChanged?(false) }
                 self.retry(pid, "\(worker.name): AX didn't list \(glitched.count) window(s) that are still on screen; keeping them"
                     + (AXIsProcessTrusted() ? "" : " (Accessibility permission is off)"))
             } else if !stuck.isEmpty {
@@ -430,6 +433,7 @@ final class WindowManager {
             } else if self.axRetry.removeValue(forKey: pid) != nil {
                 // AX recovered: an observer made while it was broken may never fire.
                 self.log("  \(worker.name): AX is back; listening again")
+                if AXIsProcessTrusted() { self.onTilingChanged?(true) }
                 if let obs = worker.observer {
                     CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
                 }
@@ -2107,6 +2111,7 @@ final class WindowManager {
             print("inactive borders: " + inactiveBorders.keys.sorted().map { "\($0) \(inactiveBorders[$0]!.debugSummary.replacingOccurrences(of: "border: ", with: ""))" }.joined(separator: " | "))
         }
         print(Hotkeys.deliverySummary)
+        if let statusBar { print("menu bar: \(statusBar.summary)") }
         for d in displays {
             let set = spaces[d.id]
             print("display \(d.id) \(fmt(d.visible))  workspace \((set?.active ?? 0) + 1)\(zoomed[d.id].map { "  zoomed: \($0)" } ?? "")")

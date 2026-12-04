@@ -6,27 +6,45 @@ final class StatusBar: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var last: (active: Int, occupied: [Int])?
 
+    /// Starts showing the glyph (not tiling yet); `setTiling(true)` switches to the numbers.
     override init() {
         super.init()
+        setTiling(false)
+    }
+
+    /// Tiling: the workspace numbers and the full menu. Not tiling (waiting for or
+    /// lost Accessibility permission): the glyph, and a menu that says why.
+    func setTiling(_ on: Bool) {
         let menu = NSMenu()
-        menu.addItem(withTitle: "Settings…", action: #selector(settings), keyEquivalent: ",").target = self
-        menu.addItem(withTitle: "Open Config File", action: #selector(openConfig), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Reload Config", action: #selector(reload), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Retile", action: #selector(retile), keyEquivalent: "").target = self
+        if on {
+            menu.addItem(withTitle: "Settings…", action: #selector(settings), keyEquivalent: ",").target = self
+            menu.addItem(withTitle: "Open Config File", action: #selector(openConfig), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Reload Config", action: #selector(reload), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Retile", action: #selector(retile), keyEquivalent: "").target = self
+            item.button?.image = nil
+            last = nil
+            item.button?.toolTip = nil
+        } else {
+            let why = menu.addItem(withTitle: "Not tiling: Miter needs Accessibility permission", action: nil, keyEquivalent: "")
+            why.isEnabled = false
+            menu.addItem(withTitle: "Open Accessibility Settings…", action: #selector(openAccessibility), keyEquivalent: "").target = self
+            item.button?.image = StatusBar.glyph
+            item.button?.attributedTitle = NSAttributedString()
+            item.button?.toolTip = "Miter isn't tiling: it needs Accessibility permission"
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Miter", action: #selector(quit), keyEquivalent: "").target = self
         item.menu = menu
-        item.button?.image = StatusBar.glyph
-        item.button?.imagePosition = .imageLeading
-        show(active: 0, occupied: [])
+        if on { show(active: 0, occupied: []) }
     }
 
     /// `active` and `occupied` are 0-based workspace indices.
     func show(active: Int, occupied: [Int]) {
+        guard item.button?.image == nil else { return }       // not tiling: the glyph stays
         if let last, last.active == active, last.occupied == occupied { return }
         last = (active, occupied)
         let shown = Set(occupied).union([active]).sorted()
-        let title = NSMutableAttributedString(string: " ")     // gap after the glyph
+        let title = NSMutableAttributedString()
         for (n, i) in shown.enumerated() {
             if n > 0 { title.append(NSAttributedString(string: " ")) }
             let isActive = i == active
@@ -59,5 +77,13 @@ final class StatusBar: NSObject {
     @objc private func settings() { manager.run(.openSettings) }
     @objc private func openConfig() { SettingsWindow.openInEditor(manager.config.file) }
     @objc private func retile() { manager.run(.retile) }
-    @objc private func quit() { manager.run(.quit) }
+    /// For `dump`: what the menu bar shows.
+    var summary: String {
+        item.button?.image != nil ? "glyph (not tiling)" : "\"\(item.button?.attributedTitle.string ?? "")\""
+    }
+
+    @objc private func quit() { if manager == nil { exit(0) } else { manager.run(.quit) } }
+    @objc private func openAccessibility() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
 }
