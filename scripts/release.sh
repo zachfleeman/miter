@@ -13,7 +13,7 @@
 #
 # Then: commit Casks/miter.rb, tag v<version>, push, and create the GitHub release with
 # dist/Miter-<version>.zip. The repo is its own tap:
-#   brew tap zachfleeman/miter https://github.com/zachfleeman/miter && brew install --cask miter
+#   brew tap zachfleeman/miter https://github.com/zachfleeman/miter && brew trust zachfleeman/miter && brew install --cask miter
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=${1:?usage: scripts/release.sh <version, e.g. 0.1.0>}

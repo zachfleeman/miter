@@ -7,7 +7,7 @@ cask "miter" do
   desc "Tiling window manager with Hyprland/Omarchy-style keys"
   homepage "https://github.com/zachfleeman/miter"
 
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
 
   app "Miter.app"
   binary "#{appdir}/Miter.app/Contents/MacOS/miter"

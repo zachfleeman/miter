@@ -7,6 +7,7 @@ allows and what things cost: `research/01-findings.md`.
 ## Install
 
     brew tap zachfleeman/miter https://github.com/zachfleeman/miter
+    brew trust zachfleeman/miter        # Homebrew asks before loading a third-party tap
     brew install --cask miter
 
 Then grant Accessibility (System Settings › Privacy & Security › Accessibility ›
