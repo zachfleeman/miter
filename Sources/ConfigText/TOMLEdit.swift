@@ -10,6 +10,16 @@ public enum TOMLEdit {
         case number(Double)
         case string(String)
         case strings([String])
+        /// An inline table, `{ key = value, ... }`, in this key order.
+        case table([Field])
+        /// An array; `multiline` puts one item per line (as app_rules are written).
+        case list([Value], multiline: Bool)
+
+        public struct Field: Equatable {
+            public let key: String
+            public let value: Value
+            public init(_ key: String, _ value: Value) { self.key = key; self.value = value }
+        }
 
         /// TOML for it: whole numbers without a decimal point (as the user's
         /// file writes them), strings quoted and escaped.
@@ -23,6 +33,26 @@ public enum TOMLEdit {
                 return s
             case .string(let s): return quote(s)
             case .strings(let a): return "[" + a.map(quote).joined(separator: ", ") + "]"
+            case .table(let fields):
+                return fields.isEmpty ? "{}" : "{ " + fields.map { TOMLEdit.key($0.key) + " = " + $0.value.toml }.joined(separator: ", ") + " }"
+            case .list(let items, let multiline):
+                if items.isEmpty { return "[]" }
+                return multiline ? "[\n" + items.map { "  " + $0.toml + ",\n" }.joined() + "]"
+                                 : "[" + items.map(\.toml).joined(separator: ", ") + "]"
+            }
+        }
+
+        /// A parsed value, to write back (an inline table's keys in `keyOrder`
+        /// first, then the rest alphabetically, so rewrites are stable).
+        public init(_ v: TOMLValue, keyOrder: [String] = []) {
+            switch v {
+            case .string(let s): self = .string(s)
+            case .number(let n): self = .number(n)
+            case .bool(let b): self = .bool(b)
+            case .array(let a): self = .list(a.map { Value($0, keyOrder: keyOrder) }, multiline: false)
+            case .table(let t):
+                let keys = keyOrder.filter { t[$0] != nil } + t.keys.filter { !keyOrder.contains($0) }.sorted()
+                self = .table(keys.map { Field($0, Value(t[$0]!, keyOrder: keyOrder)) })
             }
         }
 
@@ -45,8 +75,7 @@ public enum TOMLEdit {
     /// the end of its section, and a missing section at the end of the file.
     public static func set(_ text: String, section: String, key: String, to value: Value) -> String {
         var lines = text.components(separatedBy: "\n")
-        let bare = !key.isEmpty && key.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
-        let entry = (bare ? key : Value.string(key).toml) + " = " + value.toml
+        let entry = Self.key(key) + " = " + value.toml
         guard let header = lines.firstIndex(where: { headerName($0) == section }) else {
             // No such section: add it at the end.
             while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
@@ -72,6 +101,30 @@ public enum TOMLEdit {
         while at > header + 1, lines[at - 1].trimmingCharacters(in: .whitespaces).isEmpty { at -= 1 }
         lines.insert(entry, at: at)
         return lines.joined(separator: "\n")
+    }
+
+    /// A key as TOML writes it: bare if it can be, else quoted.
+    public static func key(_ k: String) -> String {
+        let bare = !k.isEmpty && k.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        return bare ? k : Value.string(k).toml
+    }
+
+    /// `text` without `key` in `[section]` (all the lines its value takes, and
+    /// a trailing comment with it). Unchanged if it isn't there.
+    public static func remove(_ text: String, section: String, key: String) -> String {
+        var lines = text.components(separatedBy: "\n")
+        guard let header = lines.firstIndex(where: { headerName($0) == section }) else { return text }
+        let end = lines[(header + 1)...].firstIndex(where: { headerName($0) != nil }) ?? lines.count
+        var i = header + 1
+        while i < end {
+            let span = valueSpan(lines, from: i)
+            if keyName(lines[i]) == key {
+                lines.removeSubrange(i..<(i + span))
+                return lines.joined(separator: "\n")
+            }
+            i += span
+        }
+        return text
     }
 
     /// "[a.b]" → "a.b"; nil for anything else (including "[[array.of.tables]]").

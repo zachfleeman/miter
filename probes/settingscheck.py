@@ -78,6 +78,18 @@ try:
     check("...border radius 6", "border 5.0/6.0" in cfg, cfg)
     check("...still exactly one border window", len(border_windows()) == 1, f"{owned()}")
 
+    daemon.ctl("set", "settings", "animation_curve", "ease_in_out"); time.sleep(0.6)
+    daemon.ctl("set", "settings.layout", "master_ratio", "0.6"); time.sleep(0.6)
+    daemon.ctl("set", "settings.border", "angle", "90"); time.sleep(0.6)
+    text = open(CONF).read()
+    text = text.replace("[settings.border]\n", '[settings.border]\nactive_colors = ["#ff0000", "#0000ff80"]\n', 1)
+    open(CONF, "w").write(text); time.sleep(1.5)
+    cfg, _ = dump()
+    check("curve, master width, gradient angle and colors apply",
+          "curve ease_in_out" in cfg and "master 0.6" in cfg and "at 90.0°" in cfg and "colors #ff0000,#0000ff80" in cfg, cfg)
+    check("...still exactly one border window", len(border_windows()) == 1, f"{owned()}")
+    daemon.ctl("set", "virtual_workspaces", "prevent_wrapping", "true"); time.sleep(0.6)
+    check("prevent_wrapping is read as its inverse", "prevent_wrapping = true" in open(CONF).read())
     daemon.ctl("set", "settings.border", "enabled", "false"); time.sleep(0.8)
     check("border off: no border window", len(border_windows()) == 0, f"{owned()}")
     daemon.ctl("set", "settings.border", "enabled", "true"); time.sleep(0.8)

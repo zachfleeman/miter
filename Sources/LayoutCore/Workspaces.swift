@@ -14,12 +14,12 @@ public final class WorkspaceSet {
     /// Master width in master-stack mode, per workspace.
     public var masterRatio: [Double]
 
-    public init(count: Int = 10) {
+    public init(count: Int = 10, masterRatio ratio: Double = 0.55) {
         self.count = max(1, count)
         trees = (0..<self.count).map { _ in Dwindle() }
         lastFocused = Array(repeating: nil, count: self.count)
         modes = Array(repeating: .dwindle, count: self.count)
-        masterRatio = Array(repeating: 0.55, count: self.count)
+        masterRatio = Array(repeating: ratio, count: self.count)
     }
 
     public var activeTree: Dwindle { trees[active] }

@@ -1,4 +1,5 @@
 import AppKit
+import ConfigText
 
 /// Omarchy's active-window border: a gradient outline drawn by a window of our
 /// own just outside the focused window, in the gap, so it covers no tile.
@@ -13,7 +14,7 @@ final class Border {
     private let width: Double
     private let radius: Double
 
-    init(width: Double, radius: Double) {
+    init(width: Double, radius: Double, colors: [HexColor], angle: Double) {
         self.width = width
         self.radius = radius
         window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
@@ -31,15 +32,24 @@ final class Border {
         let v = NSView()
         v.wantsLayer = true
         window.contentView = v
-        // Omarchy: rgba(33ccffee) → rgba(00ff99ee) at 45°.
-        gradient.colors = [NSColor(srgbRed: 0x33 / 255.0, green: 0xcc / 255.0, blue: 1, alpha: 0.93).cgColor,
-                           NSColor(srgbRed: 0, green: 1, blue: 0x99 / 255.0, alpha: 0.93).cgColor]
-        gradient.startPoint = CGPoint(x: 0, y: 0)
-        gradient.endPoint = CGPoint(x: 1, y: 1)
+        // Omarchy's default: rgba(33ccffee) → rgba(00ff99ee) at 45°.
+        let cg = colors.map { NSColor(srgbRed: $0.r, green: $0.g, blue: $0.b, alpha: $0.a).cgColor }
+        gradient.colors = cg.count == 1 ? [cg[0], cg[0]] : cg
+        let (start, end) = Border.gradientPoints(angle: angle)
+        gradient.startPoint = start
+        gradient.endPoint = end
         mask.fillColor = NSColor.black.cgColor        // a filled ring, minus holes
         mask.strokeColor = nil
         gradient.mask = mask
         v.layer?.addSublayer(gradient)
+    }
+
+    /// Unit-square gradient ends for `angle` degrees (0 = left to right, 90 =
+    /// bottom to top), through the centre.
+    nonisolated static func gradientPoints(angle: Double) -> (CGPoint, CGPoint) {
+        let r = angle * .pi / 180
+        let dx = cos(r) / 2, dy = sin(r) / 2
+        return (CGPoint(x: 0.5 - dx, y: 0.5 - dy), CGPoint(x: 0.5 + dx, y: 0.5 + dy))
     }
 
     /// Take the border window away for good (the border settings changed).

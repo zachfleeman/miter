@@ -12,6 +12,15 @@ public struct CubicBezier: Sendable {
     /// Omarchy's window curve: `easeOutQuint`, (0.23, 1), (0.32, 1).
     public static let easeOutQuint = CubicBezier(0.23, 1, 0.32, 1)
 
+    /// The curves the settings offer, by config name (`animation_curve`).
+    public static let presets: [(name: String, title: String, curve: CubicBezier)] = [
+        ("ease_out_quint", "Omarchy (ease-out quint)", easeOutQuint),
+        ("ease_out_cubic", "Ease out", CubicBezier(0.33, 1, 0.68, 1)),
+        ("ease_in_out", "Ease in and out", CubicBezier(0.65, 0, 0.35, 1)),
+        ("ease_out_back", "Overshoot", CubicBezier(0.34, 1.56, 0.64, 1)),
+        ("linear", "Linear", CubicBezier(0, 0, 1, 1)),
+    ]
+
     private func coord(_ t: Double, _ p1: Double, _ p2: Double) -> Double {
         let u = 1 - t
         return 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t

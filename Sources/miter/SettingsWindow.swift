@@ -1,5 +1,6 @@
 import AppKit
 import ConfigText
+import LayoutCore
 import SwiftUI
 
 /// Miter › Settings…: a window over the config file. Every control writes its
@@ -9,23 +10,34 @@ import SwiftUI
 final class SettingsWindow: NSObject, NSWindowDelegate {
     static let shared = SettingsWindow()
     private var window: NSWindow?
-    private let model = SettingsModel()
+    let model = SettingsModel()
 
-    func show(config: Config) {
+    func show(config: Config, pane: SettingsPane? = nil) {
         model.refresh(config)
+        if let pane { model.pane = pane }
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 520),
-                             styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                             backing: .buffered, defer: false)
             w.title = "Miter Settings"
+            w.toolbar = NSToolbar(identifier: "MiterSettings")
+            w.toolbarStyle = .unified
             w.isReleasedWhenClosed = false
+            w.contentMinSize = NSSize(width: 720, height: 480)
             w.contentViewController = NSHostingController(rootView: SettingsView(model: model))
+            w.setContentSize(NSSize(width: 820, height: 600))
             w.delegate = self
             w.center()
+            w.setFrameAutosaveName("MiterSettings")
             window = w
         }
+        window?.title = model.pane.title
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
+
+    /// The window's title follows the pane (as in System Settings).
+    func paneChanged(_ pane: SettingsPane) { window?.title = pane.title }
 
     /// After every reload (from here, `ctl set`, or an edit to the file).
     func refresh(_ config: Config) {
@@ -36,6 +48,19 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     var isOpen: Bool { window?.isVisible == true }
 
     func close() { window?.performClose(nil) }
+
+    /// Debug (`ctl settings snapshot <pane> <file.png>`): render this window's
+    /// own content to an image, to check the layout. Only Miter's window is
+    /// drawn; nothing is read from the screen.
+    func snapshot(pane: SettingsPane, to path: String, config: Config) {
+        show(config: config, pane: pane)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let view = self?.window?.contentView?.superview ?? self?.window?.contentView,
+                  let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        }
+    }
 
     /// The app that opens .toml files, else TextEdit.
     static func openInEditor(_ path: String) {
@@ -55,11 +80,53 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 }
 
+enum SettingsPane: String, CaseIterable, Identifiable {
+    case general, appearance, layout, workspaces, keys, rules, file
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .appearance: "Appearance"
+        case .layout: "Layout & Animation"
+        case .workspaces: "Workspaces"
+        case .keys: "Keyboard Shortcuts"
+        case .rules: "App Rules"
+        case .file: "Config File"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .general: "gearshape.fill"
+        case .appearance: "paintbrush.fill"
+        case .layout: "square.split.2x1.fill"
+        case .workspaces: "square.grid.3x2.fill"
+        case .keys: "command"
+        case .rules: "list.bullet.rectangle.fill"
+        case .file: "doc.text.fill"
+        }
+    }
+    var tint: Color {
+        switch self {
+        case .general: .gray
+        case .appearance: .pink
+        case .layout: .orange
+        case .workspaces: .blue
+        case .keys: .indigo
+        case .rules: .green
+        case .file: .brown
+        }
+    }
+}
+
 @MainActor
 final class SettingsModel: ObservableObject {
     @Published private(set) var config = Config()
     @Published private(set) var startAtLogin = Service.installed
     @Published var error: String?
+    @Published var pane: SettingsPane = .general { didSet { SettingsWindow.shared.paneChanged(pane) } }
+    /// Colors being picked but not written yet.
+    @Published var draftColors: [HexColor]?
+    private var pending: DispatchWorkItem?
 
     func refresh(_ c: Config) {
         config = c
@@ -69,6 +136,7 @@ final class SettingsModel: ObservableObject {
     /// Write to the file, then apply it (the watcher would too, within half a
     /// second; this is immediate).
     func set(_ changes: [(section: String, key: String, value: TOMLEdit.Value)]) {
+        pending?.cancel(); pending = nil
         if ConfigFile.set(changes, in: config.file) {
             error = nil
             manager.run(.reload)
@@ -78,6 +146,22 @@ final class SettingsModel: ObservableObject {
     }
     func set(_ section: String, _ key: String, _ value: TOMLEdit.Value) { set([(section, key, value)]) }
 
+    /// For controls that change continuously (color wells): write once things
+    /// have been still for a moment.
+    func setSoon(_ changes: [(section: String, key: String, value: TOMLEdit.Value)], after: Double = 0.35) {
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.set(changes); self?.draftColors = nil }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + after, execute: work)
+    }
+
+    var colors: [HexColor] { draftColors ?? config.borderColors }
+
+    func setColors(_ colors: [HexColor], soon: Bool) {
+        let change = [("settings.border", "active_colors", TOMLEdit.Value.strings(colors.map(\.hex)))]
+        if soon { draftColors = colors; setSoon(change) } else { draftColors = nil; set(change) }
+    }
+
     func setStartAtLogin(_ on: Bool) {
         if !Service.setStartAtLogin(on) { error = on ? "Couldn't add the login item" : "Couldn't remove the login item" }
         startAtLogin = Service.installed
@@ -85,68 +169,147 @@ final class SettingsModel: ObservableObject {
 
     /// Bindings that write their key when set.
     func bool(_ section: String, _ key: String, _ get: KeyPath<Config, Bool>, inverted: Bool = false) -> Binding<Bool> {
-        Binding(get: { [unowned self] in self.config[keyPath: get] != inverted },
+        Binding(get: { [unowned self] in self.config[keyPath: get] },
                 set: { [unowned self] in self.set(section, key, .bool($0 != inverted)) })
     }
+
+    /// Per-workspace starting layouts, written as rift's workspace_rules
+    /// (0-based workspace numbers; fields other than layout are kept).
+    func setLayout(_ mode: LayoutMode, workspace i: Int) {
+        var rules = config.rawWorkspaceRules.compactMap(\.table)
+        let index = rules.firstIndex { ($0["workspace"]?.number).map(Int.init) == i }
+        let name = mode == .master ? "master_stack" : "bsp"
+        if let index { rules[index]["layout"] = .string(name) }
+        else { rules.append(["workspace": .number(Double(i)), "layout": .string(name)]) }
+        // A rule that only says "dwindle" is the default: drop it.
+        rules.removeAll { $0.keys.sorted() == ["layout", "workspace"] && $0["layout"]?.string == "bsp" }
+        set("virtual_workspaces", "workspace_rules",
+            .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: ["workspace", "layout"]) }, multiline: !rules.isEmpty))
+    }
 }
+
+// MARK: - Window
 
 private struct SettingsView: View {
     @ObservedObject var model: SettingsModel
 
     var body: some View {
-        VStack(spacing: 0) {
-            TabView {
-                general.tabItem { Text("General") }
-                appearance.tabItem { Text("Appearance") }
-                workspaces.tabItem { Text("Workspaces") }
-                file.tabItem { Text("Config File") }
+        NavigationSplitView {
+            List(SettingsPane.allCases, selection: Binding(get: { model.pane }, set: { if let p = $0 { model.pane = p } })) { pane in
+                Label {
+                    Text(pane.title)
+                } icon: {
+                    Image(systemName: pane.symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 22, height: 22)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(pane.tint.gradient))
+                }
+                .tag(pane)
+                .padding(.vertical, 2)
             }
-            .padding(16)
-            if let e = model.error {
-                Text(e).foregroundStyle(.red).font(.callout).padding(.bottom, 10)
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
+        } detail: {
+            VStack(spacing: 0) {
+                pane
+                if let e = model.error {
+                    Label(e, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red).font(.callout).padding(10)
+                }
             }
         }
-        .frame(width: 560, height: 520)
     }
 
-    private var c: Config { model.config }
+    @ViewBuilder private var pane: some View {
+        switch model.pane {
+        case .general: GeneralPane(model: model)
+        case .appearance: AppearancePane(model: model)
+        case .layout: LayoutPane(model: model)
+        case .workspaces: WorkspacesPane(model: model)
+        case .keys: KeysPane(model: model)
+        case .rules: RulesPane(model: model)
+        case .file: FilePane(model: model)
+        }
+    }
+}
 
-    // MARK: General
+// MARK: - Panes
 
-    private var general: some View {
+private struct GeneralPane: View {
+    @ObservedObject var model: SettingsModel
+    var body: some View {
         Form {
             Section {
-                Toggle("Start Miter at login", isOn: Binding(get: { model.startAtLogin }, set: { model.setStartAtLogin($0) }))
+                Toggle(isOn: Binding(get: { model.startAtLogin }, set: { model.setStartAtLogin($0) })) {
+                    Text("Start Miter at login")
+                    Text("Runs as a login item, and restarts it if it ever crashes.")
+                }
             }
             Section("Focus") {
-                Toggle("Focus follows mouse", isOn: model.bool("settings", "focus_follows_mouse", \.focusFollowsMouse))
-                Toggle("Keep floating windows in front of the focused tile", isOn: model.bool("settings", "keep_floating_on_top", \.keepFloatingOnTop))
-                Text("Off: floating windows behave as on macOS; Super+Shift+Space brings them forward.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section("Animation") {
-                Toggle("Animate windows", isOn: model.bool("settings", "animate", \.animate))
-                NumberRow(label: "Duration", value: c.animationDuration, range: 0.05...1.0, step: 0.01, unit: "s", decimals: 2) {
-                    model.set("settings", "animation_duration", .number($0))
+                Toggle(isOn: model.bool("settings", "focus_follows_mouse", \.focusFollowsMouse)) {
+                    Text("Focus follows mouse")
+                    Text("The window under the pointer gets the keyboard.")
                 }
-                .disabled(!c.animate)
+                Toggle(isOn: model.bool("settings", "keep_floating_on_top", \.keepFloatingOnTop)) {
+                    Text("Keep floating windows in front")
+                    Text("When a tile is focused, floating windows come back in front of it. Off, they behave as on macOS and Super+Shift+Space brings them forward.")
+                }
             }
         }
         .formStyle(.grouped)
     }
+}
 
-    // MARK: Appearance
+private struct AppearancePane: View {
+    @ObservedObject var model: SettingsModel
+    private var c: Config { model.config }
 
-    private var appearance: some View {
+    var body: some View {
         Form {
+            Section {
+                DesktopPreview(config: c, colors: model.colors)
+                    .frame(height: 210)
+                    .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
+            }
             Section("Border") {
-                Toggle("Show a border around the focused window", isOn: model.bool("settings.border", "enabled", \.border))
-                NumberRow(label: "Width", value: c.borderWidth, range: 1...10, step: 1, unit: "px") {
-                    model.set("settings.border", "width", .number($0))
-                }
-                .disabled(!c.border)
-                NumberRow(label: "Corner radius", value: c.borderRadius, range: 0...24, step: 1, unit: "px") {
-                    model.set("settings.border", "radius", .number($0))
+                Toggle("Border around the focused window", isOn: model.bool("settings.border", "enabled", \.border))
+                Group {
+                    NumberRow(label: "Width", value: c.borderWidth, range: 1...10, step: 1, unit: "px") {
+                        model.set("settings.border", "width", .number($0))
+                    }
+                    NumberRow(label: "Corner radius", value: c.borderRadius, range: 0...24, step: 1, unit: "px") {
+                        model.set("settings.border", "radius", .number($0))
+                    }
+                    LabeledContent("Colors") {
+                        HStack(spacing: 8) {
+                            ForEach(Array(model.colors.enumerated()), id: \.offset) { i, color in
+                                ColorPicker("", selection: Binding(
+                                    get: { color.swiftUI },
+                                    set: { var cs = model.colors; cs[i] = HexColor($0); model.setColors(cs, soon: true) }),
+                                    supportsOpacity: true).labelsHidden()
+                            }
+                            Button { model.setColors(model.colors + [model.colors.last!], soon: false) } label: { Image(systemName: "plus") }
+                                .disabled(model.colors.count >= 4).buttonStyle(.borderless).help("Add a color stop")
+                            Button { model.setColors(Array(model.colors.dropLast()), soon: false) } label: { Image(systemName: "minus") }
+                                .disabled(model.colors.count <= 1).buttonStyle(.borderless).help("Remove the last color stop")
+                        }
+                    }
+                    NumberRow(label: "Gradient angle", value: c.borderAngle, range: 0...360, step: 15, unit: "°") {
+                        model.set("settings.border", "angle", .number($0))
+                    }
+                    LabeledContent("Presets") {
+                        HStack(spacing: 10) {
+                            ForEach(BorderPreset.all, id: \.name) { p in
+                                Button { model.setColors(p.colors, soon: false) } label: {
+                                    Capsule().fill(LinearGradient(colors: p.colors.map(\.swiftUI), startPoint: .leading, endPoint: .trailing))
+                                        .frame(width: 36, height: 16)
+                                        .overlay(Capsule().strokeBorder(.primary.opacity(model.colors == p.colors ? 0.8 : 0.15), lineWidth: 1.5))
+                                }
+                                .buttonStyle(.plain).help(p.name)
+                            }
+                        }
+                    }
                 }
                 .disabled(!c.border)
             }
@@ -159,7 +322,54 @@ private struct SettingsView: View {
                     model.set(["top", "left", "bottom", "right"].map { ("settings.layout.gaps.outer", $0, .number(v)) })
                 }
             }
-            Section("Stacks") {
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct LayoutPane: View {
+    @ObservedObject var model: SettingsModel
+    @State private var playing = false
+    private var c: Config { model.config }
+
+    var body: some View {
+        Form {
+            Section("Animation") {
+                Toggle("Animate windows", isOn: model.bool("settings", "animate", \.animate))
+                Group {
+                    NumberRow(label: "Duration", value: c.animationDuration, range: 0.05...1.0, step: 0.01, unit: "s", decimals: 2) {
+                        model.set("settings", "animation_duration", .number($0))
+                    }
+                    Picker("Curve", selection: Binding(get: { c.animationCurveName },
+                                                       set: { model.set("settings", "animation_curve", .string($0)) })) {
+                        ForEach(CubicBezier.presets, id: \.name) { Text($0.title).tag($0.name) }
+                        if c.animationCurveName == "custom" { Text("Custom (from the file)").tag("custom") }
+                    }
+                    HStack(alignment: .center, spacing: 16) {
+                        CurveGraph(curve: c.animationCurve).frame(width: 120, height: 90)
+                        VStack(alignment: .leading, spacing: 10) {
+                            GeometryReader { g in
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(LinearGradient(colors: model.colors.map(\.swiftUI), startPoint: .topLeading, endPoint: .bottomTrailing))
+                                    .frame(width: 34, height: 24)
+                                    .offset(x: playing ? g.size.width - 34 : 0)
+                            }
+                            .frame(height: 24)
+                            Button("Play") {
+                                let b = c.animationCurve
+                                playing = false
+                                withAnimation(.timingCurve(b.x1, b.y1, b.x2, b.y2, duration: c.animationDuration)) { playing = true }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .disabled(!c.animate)
+            }
+            Section("Master and stack") {
+                NumberRow(label: "Master width", value: c.masterRatio * 100, range: 20...80, step: 1, unit: "%") {
+                    model.set("settings.layout", "master_ratio", .number(($0 / 100 * 1000).rounded() / 1000))
+                }
                 NumberRow(label: "Stack offset", value: c.stackOffset, range: 0...80, step: 1, unit: "px") {
                     model.set("settings.layout.stack", "stack_offset", .number($0))
                 }
@@ -167,33 +377,129 @@ private struct SettingsView: View {
         }
         .formStyle(.grouped)
     }
+}
 
-    // MARK: Workspaces
+private struct WorkspacesPane: View {
+    @ObservedObject var model: SettingsModel
+    private var c: Config { model.config }
 
-    private var workspaces: some View {
+    var body: some View {
         Form {
             Section {
-                Stepper("Workspaces: \(c.workspaceCount)", value: Binding(
-                    get: { c.workspaceCount },
-                    set: { model.set("virtual_workspaces", "default_workspace_count", .number(Double($0))) }), in: 1...10)
-                Text("Takes effect when Miter restarts.").font(.caption).foregroundStyle(.secondary)
-                Toggle("Switching to the showing workspace goes back to the previous one",
-                       isOn: model.bool("virtual_workspaces", "workspace_auto_back_and_forth", \.backAndForth))
-                Toggle("Next/previous workspace wraps around",
-                       isOn: model.bool("virtual_workspaces", "prevent_wrapping", \.wrapWorkspaces, inverted: true))
+                Stepper(value: Binding(get: { c.workspaceCount },
+                                       set: { model.set("virtual_workspaces", "default_workspace_count", .number(Double($0))) }), in: 1...10) {
+                    Text("Workspaces: \(c.workspaceCount)")
+                    Text("Takes effect when Miter restarts.")
+                }
+                Toggle(isOn: model.bool("virtual_workspaces", "workspace_auto_back_and_forth", \.backAndForth)) {
+                    Text("Back and forth")
+                    Text("Switching to the workspace that's showing goes back to the previous one.")
+                }
+                Toggle("Next and previous wrap around", isOn: model.bool("virtual_workspaces", "prevent_wrapping", \.wrapWorkspaces, inverted: true))
             }
-            Section("Names") {
-                NamesField(names: c.workspaceNames) { model.set("virtual_workspaces", "workspace_names", .strings($0)) }
-                Text("Comma-separated, in order (rules can name workspaces by these). Press Return to save.")
+            Section {
+                ForEach(0..<c.workspaceCount, id: \.self) { i in
+                    HStack(spacing: 12) {
+                        Text("\(i + 1)")
+                            .font(.system(.callout, design: .rounded).weight(.semibold)).monospacedDigit()
+                            .frame(width: 26, height: 22)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.quaternary))
+                        NameField(index: i, names: c.workspaceNames) { names in
+                            model.set("virtual_workspaces", "workspace_names", .strings(names))
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity)
+                        Picker("", selection: Binding(get: { c.workspaceLayouts[i] ?? .dwindle },
+                                                      set: { model.setLayout($0, workspace: i) })) {
+                            Image(systemName: "square.split.bottomrightquarter").help("Dwindle").tag(LayoutMode.dwindle)
+                            Image(systemName: "sidebar.left").help("Master and stack").tag(LayoutMode.master)
+                        }
+                        .pickerStyle(.segmented).labelsHidden().frame(width: 90)
+                    }
+                }
+            } header: {
+                Text("Names and starting layouts")
+            } footer: {
+                Text("Names: app rules can refer to a workspace by its name (press Return to save). Layout: dwindle or master and stack; cycle_layout switches it while you work.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
     }
+}
 
-    // MARK: Config file
+private struct KeysPane: View {
+    @ObservedObject var model: SettingsModel
+    @State private var search = ""
 
-    private var file: some View {
+    var body: some View {
+        let rows = model.config.rawKeys.filter {
+            search.isEmpty || $0.combo.localizedCaseInsensitiveContains(search) || describeAction($0.value).localizedCaseInsensitiveContains(search)
+        }
+        Form {
+            ForEach(KeyGroup.allCases, id: \.self) { group in
+                let inGroup = rows.filter { KeyGroup(action: $0.value) == group }
+                if !inGroup.isEmpty {
+                    Section(group.title) {
+                        ForEach(Array(inGroup.enumerated()), id: \.offset) { _, row in
+                            LabeledContent {
+                                Text(describeAction(row.value)).foregroundStyle(.secondary)
+                            } label: {
+                                ShortcutLabel(combo: row.combo)
+                            }
+                        }
+                    }
+                }
+            }
+            Section {
+            } footer: {
+                Text("\(model.config.rawKeys.count) shortcuts. They're edited in the config file for now.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .searchable(text: $search, placement: .toolbar, prompt: "Search shortcuts")
+    }
+}
+
+private struct RulesPane: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(Array(model.config.rawAppRules.enumerated()), id: \.offset) { _, rule in
+                    let t = rule.table ?? [:]
+                    LabeledContent {
+                        Text(ruleEffect(t)).foregroundStyle(.secondary)
+                    } label: {
+                        Text(t["app_name"]?.string ?? t["app_id"]?.string ?? t["ax_subrole"]?.string ?? t["ax_role"]?.string ?? "?")
+                        if let title = t["title_regex"]?.string { Text("title matches \(title)") }
+                    }
+                }
+            } header: {
+                Text("\(model.config.rawAppRules.count) rules")
+            } footer: {
+                Text("Rules are edited in the config file for now.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func ruleEffect(_ t: [String: TOMLValue]) -> String {
+        var parts: [String] = []
+        if t["floating"]?.bool == true { parts.append("floating") }
+        if let ws = t["workspace"] { parts.append("workspace \(ws.number.map { String(Int($0) + 1) } ?? ws.string ?? "?")") }
+        if t["focus"]?.bool == true { parts.append("and switch there") }
+        return parts.isEmpty ? "—" : parts.joined(separator: ", ")
+    }
+}
+
+private struct FilePane: View {
+    @ObservedObject var model: SettingsModel
+    private var c: Config { model.config }
+
+    var body: some View {
         Form {
             Section {
                 LabeledContent("File") {
@@ -205,13 +511,14 @@ private struct SettingsView: View {
                     Spacer()
                     Button("Reload") { manager.run(.reload) }
                 }
-                Toggle("Apply changes to the file as soon as it's saved", isOn: model.bool("settings", "hot_reload", \.hotReload))
+                Toggle(isOn: model.bool("settings", "hot_reload", \.hotReload)) {
+                    Text("Apply changes as soon as the file is saved")
+                    Text("Everything here is written to this file, one line per change, keeping your comments. It's rift's format.")
+                }
             }
             Section("Contents") {
-                LabeledContent("Key bindings", value: "\(c.bindings.count)")
+                LabeledContent("Keyboard shortcuts", value: "\(c.bindings.count)")
                 LabeledContent("App rules", value: "\(c.appRules.count)")
-                Text("Key bindings and app rules are edited in the file (rift's format).")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             if !c.unsupported.isEmpty {
                 Section("Not supported (left unbound)") {
@@ -220,6 +527,189 @@ private struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+// MARK: - Pieces
+
+/// A miniature desktop: three tiles with the gaps, the focused one with the
+/// border, drawn from the settings (gaps and border at twice their share of
+/// the screen, so they read at this size).
+private struct DesktopPreview: View {
+    let config: Config
+    let colors: [HexColor]
+
+    var body: some View {
+        GeometryReader { g in
+            let size = g.size
+            let screen = NSScreen.main?.frame.size ?? CGSize(width: 1728, height: 1117)
+            let k = min(size.width / screen.width, size.height / screen.height) * 2
+            let outer = config.outerGap * k, inner = config.innerGap * k
+            let area = CGRect(origin: .zero, size: size).insetBy(dx: outer, dy: outer)
+            let left = CGRect(x: area.minX, y: area.minY, width: (area.width - inner) * 0.55, height: area.height)
+            let rightX = left.maxX + inner, rightW = area.maxX - rightX
+            let top = CGRect(x: rightX, y: area.minY, width: rightW, height: (area.height - inner) / 2)
+            let bottom = CGRect(x: rightX, y: top.maxY + inner, width: rightW, height: area.maxY - top.maxY - inner)
+            let corner = 10 * k
+            ZStack(alignment: .topLeading) {
+                LinearGradient(colors: [Color(white: 0.13), Color(red: 0.12, green: 0.14, blue: 0.22)], startPoint: .top, endPoint: .bottom)
+                ForEach(Array([left, top, bottom].enumerated()), id: \.offset) { i, r in
+                    tile(i == 0 ? "Focused" : "", corner: corner)
+                        .frame(width: r.width, height: r.height)
+                        .offset(x: r.minX, y: r.minY)
+                }
+                if config.border {
+                    let w = max(1, config.borderWidth * k)
+                    let (s, e) = Border.gradientPoints(angle: config.borderAngle)
+                    RoundedRectangle(cornerRadius: config.borderRadius * k + w, style: .continuous)
+                        .strokeBorder(LinearGradient(colors: colors.map(\.swiftUI),
+                                                     startPoint: UnitPoint(x: s.x, y: 1 - s.y), endPoint: UnitPoint(x: e.x, y: 1 - e.y)),
+                                      lineWidth: w)
+                        .frame(width: left.width + 2 * w, height: left.height + 2 * w)
+                        .offset(x: left.minX - w, y: left.minY - w)
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.primary.opacity(0.1)))
+    }
+
+    private func tile(_ label: String, corner: Double) -> some View {
+        RoundedRectangle(cornerRadius: corner, style: .continuous)
+            .fill(Color(white: 0.22))
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 4) {
+                    ForEach([Color.red, .yellow, .green], id: \.self) { Circle().fill($0.opacity(0.8)).frame(width: 6, height: 6) }
+                }
+                .padding(7)
+            }
+            .overlay { Text(label).font(.caption2).foregroundStyle(.white.opacity(0.5)) }
+    }
+}
+
+/// The easing curve, time across and progress up.
+private struct CurveGraph: View {
+    let curve: CubicBezier
+    var body: some View {
+        Canvas { ctx, size in
+            let lo = min(0, curve.y1, curve.y2), hi = max(1, curve.y1, curve.y2)
+            func pt(_ x: Double, _ y: Double) -> CGPoint {
+                CGPoint(x: 6 + x * (size.width - 12), y: size.height - 6 - (y - lo) / (hi - lo) * (size.height - 12))
+            }
+            var grid = Path()
+            grid.move(to: pt(0, 0)); grid.addLine(to: pt(1, 0))
+            grid.move(to: pt(0, 1)); grid.addLine(to: pt(1, 1))
+            ctx.stroke(grid, with: .color(.secondary.opacity(0.3)), lineWidth: 1)
+            var p = Path()
+            p.move(to: pt(0, 0))
+            for i in 1...60 { let x = Double(i) / 60; p.addLine(to: pt(x, curve(x))) }
+            ctx.stroke(p, with: .color(.accentColor), lineWidth: 2)
+        }
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.quaternary.opacity(0.5)))
+    }
+}
+
+/// "Meta + Shift + H" as keycaps: ⌘ ⇧ H.
+private struct ShortcutLabel: View {
+    let combo: String
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(Array(combo.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }.enumerated()), id: \.offset) { _, part in
+                Text(Self.symbol(part))
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(.quaternary))
+            }
+        }
+    }
+    static func symbol(_ part: String) -> String {
+        switch part.lowercased() {
+        case "meta", "cmd", "command", "super": "⌘"
+        case "alt", "option", "opt": "⌥"
+        case "ctrl", "control": "⌃"
+        case "shift": "⇧"
+        case "left": "←"
+        case "right": "→"
+        case "up": "↑"
+        case "down": "↓"
+        case "space": "Space"
+        case "return", "enter": "↩"
+        case "escape": "⎋"
+        case "tab": "⇥"
+        case "bracketleft": "["
+        case "bracketright": "]"
+        default: part.count == 1 ? part.uppercased() : part
+        }
+    }
+}
+
+/// What a [keys] value does, in words.
+private func describeAction(_ v: TOMLValue) -> String {
+    func words(_ s: String) -> String { let w = s.replacingOccurrences(of: "_", with: " "); return w.prefix(1).uppercased() + w.dropFirst() }
+    switch v {
+    case .string(let s): return words(s)
+    case .table(let t):
+        return t.keys.sorted().map { k in
+            let a: String
+            switch t[k]! {
+            case .string(let s): a = s
+            case .number(let n): a = k.contains("workspace") ? String(Int(n) + 1) : String(Int(n))
+            case .bool(let b): a = b ? "" : "(off)"
+            default: a = ""
+            }
+            return a.isEmpty ? words(k) : "\(words(k)) \(a)"
+        }.joined(separator: ", ")
+    default: return "?"
+    }
+}
+
+/// Shortcuts sorted by what they do.
+private enum KeyGroup: CaseIterable {
+    case focus, move, workspaces, layout, apps, other
+    var title: String {
+        switch self {
+        case .focus: "Focus"
+        case .move: "Move and resize"
+        case .workspaces: "Workspaces"
+        case .layout: "Layout"
+        case .apps: "Apps and commands"
+        case .other: "Other"
+        }
+    }
+    init(action v: TOMLValue) {
+        let name = v.string ?? v.table?.keys.sorted().first ?? ""
+        switch name {
+        case "move_focus", "next_window", "prev_window", "focus_display", "toggle_focus_floating": self = .focus
+        case "move_node", "resize_window_by", "resize_window_grow", "resize_window_shrink", "join_window", "unjoin_windows",
+             "move_window_to_workspace", "move_to_scratchpad": self = .move
+        case "switch_to_workspace", "next_workspace", "prev_workspace", "switch_to_last_workspace", "toggle_scratchpad": self = .workspaces
+        case "toggle_orientation", "toggle_window_floating", "toggle_fullscreen_within_gaps", "toggle_fullscreen",
+             "toggle_stack", "cycle_layout", "close_window", "swallow": self = .layout
+        case "exec", "new_window", "reload_config": self = .apps
+        default: self = .other
+        }
+    }
+}
+
+private struct BorderPreset {
+    let name: String
+    let colors: [HexColor]
+    init(_ name: String, _ hex: [String]) { self.name = name; colors = hex.compactMap(HexColor.init) }
+    static let all: [BorderPreset] = [
+        .init("Omarchy", ["#33ccffee", "#00ff99ee"]),
+        .init("Tokyo Night", ["#7aa2f7ee", "#bb9af7ee"]),
+        .init("Catppuccin", ["#cba6f7ee", "#89b4faee"]),
+        .init("Gruvbox", ["#fabd2fee", "#fe8019ee"]),
+        .init("Rosé Pine", ["#ebbcbaee", "#c4a7e7ee"]),
+        .init("White", ["#ffffffcc"]),
+    ]
+}
+
+extension HexColor {
+    var swiftUI: Color { Color(.sRGB, red: r, green: g, blue: b, opacity: a) }
+    init(_ color: Color) {
+        let ns = NSColor(color).usingColorSpace(.sRGB) ?? .white
+        self.init(r: ns.redComponent, g: ns.greenComponent, b: ns.blueComponent, a: ns.alphaComponent)
     }
 }
 
@@ -238,13 +728,14 @@ private struct NumberRow: View {
     var body: some View {
         let shown = draft ?? value
         LabeledContent(label) {
-            HStack {
+            HStack(spacing: 10) {
                 Slider(value: Binding(get: { shown }, set: { draft = ($0 / step).rounded() * step }),
-                       in: range, step: step) { editing in
+                       in: range) { editing in
                     if !editing, let d = draft { draft = nil; if d != value { commit(d) } }
                 }
-                .frame(width: 200)
-                Text(String(format: "%.\(decimals)f \(unit)", shown)).monospacedDigit().frame(width: 64, alignment: .trailing)
+                .frame(minWidth: 160, maxWidth: 240)
+                Text(String(format: "%.\(decimals)f", shown) + (unit == "%" || unit == "°" ? unit : " " + unit))
+                    .monospacedDigit().foregroundStyle(.secondary).frame(width: 58, alignment: .trailing)
                 Stepper("", value: Binding(get: { value }, set: { commit(min(max($0, range.lowerBound), range.upperBound)) }),
                         in: range, step: step).labelsHidden()
             }
@@ -252,18 +743,24 @@ private struct NumberRow: View {
     }
 }
 
-private struct NamesField: View {
+private struct NameField: View {
+    let index: Int
     let names: [String]
     let commit: ([String]) -> Void
     @State private var text = ""
 
+    private var current: String { index < names.count ? names[index] : "" }
+
     var body: some View {
-        TextField("Workspace names", text: $text)
-            .onAppear { text = names.joined(separator: ", ") }
-            .onChange(of: names) { text = $0.joined(separator: ", ") }
+        TextField("", text: $text, prompt: Text("Workspace \(index + 1)"))
+            .onAppear { text = current }
+            .onChange(of: current) { text = $0 }
             .onSubmit {
-                let new = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                if new != names { commit(new) }
+                guard text != current else { return }
+                var all = names
+                while all.count <= index { all.append("\(all.count + 1)") }
+                all[index] = text.isEmpty ? "\(index + 1)" : text
+                commit(all)
             }
     }
 }

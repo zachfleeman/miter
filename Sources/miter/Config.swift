@@ -48,6 +48,21 @@ struct Config {
     var border = false              // Omarchy's active-window border
     var borderWidth = 2.0
     var borderRadius = 12.0
+    /// The border's gradient (Hyprland's col.active_border), and its angle in
+    /// degrees (0 = left to right, 90 = bottom to top).
+    var borderColors = [HexColor(r: 0x33 / 255.0, g: 0xcc / 255.0, b: 1, a: 0xee / 255.0),
+                        HexColor(r: 0, g: 1, b: 0x99 / 255.0, a: 0xee / 255.0)]
+    var borderAngle = 45.0
+    /// The window animation's curve: a preset name or [x1, y1, x2, y2].
+    var animationCurveName = "ease_out_quint"
+    var animationCurve = CubicBezier.easeOutQuint
+    /// New master-stack workspaces start with the master this wide.
+    var masterRatio = 0.55
+    /// The file's [keys] and rules as written (the settings editors rewrite
+    /// them from these, keeping fields Miter doesn't use).
+    var rawKeys: [(combo: String, value: TOMLValue)] = []
+    var rawAppRules: [TOMLValue] = []
+    var rawWorkspaceRules: [TOMLValue] = []
     var animate = true
     var animationDuration = 0.303   // Omarchy: windows speed 3.03 (tenths of a second)
     var bindings: [KeyBinding] = []
@@ -112,6 +127,21 @@ struct Config {
                 c.borderWidth = value.number ?? c.borderWidth
             case ("settings.border", "radius"):
                 c.borderRadius = value.number ?? c.borderRadius
+            case ("settings.border", "active_colors"):
+                let colors = (value.array ?? [value]).compactMap { $0.string.flatMap(HexColor.init) }
+                if !colors.isEmpty { c.borderColors = colors } else { c.unsupported.append("border active_colors: \(describe(value))") }
+            case ("settings.border", "angle"):
+                c.borderAngle = value.number ?? c.borderAngle
+            case ("settings", "animation_curve"):
+                if let name = value.string, let p = CubicBezier.presets.first(where: { $0.name == name }) {
+                    c.animationCurveName = name; c.animationCurve = p.curve
+                } else if let a = value.array?.compactMap(\.number), a.count == 4 {
+                    c.animationCurveName = "custom"; c.animationCurve = CubicBezier(a[0], a[1], a[2], a[3])
+                } else {
+                    c.unsupported.append("animation_curve = \(describe(value))")
+                }
+            case ("settings.layout", "master_ratio"):
+                c.masterRatio = min(0.9, max(0.1, value.number ?? c.masterRatio))
             case ("settings.layout.stack", "stack_offset"):
                 c.stackOffset = value.number ?? c.stackOffset
             case ("settings", "animate"):
@@ -129,6 +159,7 @@ struct Config {
             case ("virtual_workspaces", "workspace_rules"):
                 rawWorkspaceRules = value.array ?? []
             case ("keys", _):
+                c.rawKeys.append((key, value))
                 guard let (keyCode, mods) = parseCombo(key) else {
                     c.unsupported.append("\(key) (unknown key)"); continue
                 }
@@ -153,6 +184,8 @@ struct Config {
             }
             return nil                                   // given but unknown
         }
+        c.rawAppRules = rawAppRules
+        c.rawWorkspaceRules = rawWorkspaceRules
         for rule in rawAppRules {
             guard let t = rule.table else { continue }
             var r = AppRule()

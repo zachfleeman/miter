@@ -116,6 +116,9 @@ hotkeys = keys
 manager.onConfigReload = { keys.update($0.bindings); SettingsWindow.shared.refresh($0) }
 manager.onOpenSettings = { SettingsWindow.shared.show(config: manager.config) }
 manager.onCloseSettings = { SettingsWindow.shared.close() }
+manager.onSnapshotSettings = { pane, path in
+    if let p = SettingsPane(rawValue: pane) { SettingsWindow.shared.snapshot(pane: p, to: path, config: manager.config) }
+}
 manager.start()
 
 guard keys.start() else {

@@ -103,3 +103,45 @@ private func value(_ text: String, _ section: String, _ key: String) throws -> T
     #expect(TOMLEdit.Value(parsing: "12") == .number(12))
     #expect(TOMLEdit.Value(parsing: "bsp") == .string("bsp"))
 }
+
+@Test func removesAKeyAndItsLines() throws {
+    var out = TOMLEdit.remove(sample, section: "keys", key: "Meta + W")
+    #expect(try value(out, "keys", "Meta + W") == nil)
+    #expect(try value(out, "keys", "Meta + Shift + Space") == .string("toggle_focus_floating"))
+    out = TOMLEdit.remove(out, section: "settings", key: "run_on_start")
+    #expect(try value(out, "settings", "run_on_start") == nil)
+    #expect(try value(out, "settings", "hot_reload") == .bool(true))
+    #expect(TOMLEdit.remove(sample, section: "nope", key: "x") == sample)
+}
+
+@Test func inlineTablesAndMultilineArrays() throws {
+    let rules: TOMLEdit.Value = .list([
+        .table([.init("app_id", .string("com.apple.finder")), .init("floating", .bool(true))]),
+        .table([.init("app_name", .string("Bear")), .init("workspace", .number(2))]),
+    ], multiline: true)
+    let out = TOMLEdit.set(sample, section: "virtual_workspaces", key: "app_rules", to: rules)
+    #expect(out.contains("app_rules = [\n  { app_id = \"com.apple.finder\", floating = true },\n  { app_name = \"Bear\", workspace = 2 },\n]"))
+    let parsed = try value(out, "virtual_workspaces", "app_rules")
+    #expect(parsed?.array?.count == 2)
+    #expect(parsed?.array?[1].table?["workspace"] == .number(2))
+    // Rewriting it (now multi-line) replaces it whole.
+    let again = TOMLEdit.set(out, section: "virtual_workspaces", key: "app_rules", to: .list([], multiline: true))
+    #expect(try value(again, "virtual_workspaces", "app_rules") == .array([]))
+    #expect(!again.contains("Bear"))
+    let key = TOMLEdit.set(sample, section: "keys", key: "Alt + H", to: .table([.init("move_focus", .string("left"))]))
+    #expect(try value(key, "keys", "Alt + H")?.table?["move_focus"] == .string("left"))
+}
+
+@Test func valueRoundTripsWithKeyOrder() throws {
+    var p = TOMLParser("x = { floating = true, app_id = \"a\", ax_role = \"AXDialog\" }")
+    let v = try p.parse()[0].value
+    #expect(TOMLEdit.Value(v, keyOrder: ["app_id"]).toml == "{ app_id = \"a\", ax_role = \"AXDialog\", floating = true }")
+}
+
+@Test func hexColors() {
+    #expect(HexColor("#33ccffee") == HexColor(r: 0x33 / 255.0, g: 0xcc / 255.0, b: 1, a: 0xee / 255.0))
+    #expect(HexColor("rgba(00ff99ee)")?.hex == "#00ff99ee")
+    #expect(HexColor("#ffffff")?.a == 1)
+    #expect(HexColor("#ffffff")?.hex == "#ffffff")
+    #expect(HexColor("nope") == nil)
+}

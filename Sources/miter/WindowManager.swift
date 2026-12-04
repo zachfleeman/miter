@@ -38,6 +38,7 @@ enum Command {
     case dump
     case openSettings
     case closeSettings
+    case snapshotSettings(pane: String, path: String)
     case setConfig(section: String, key: String, value: String)   // through the file, as the settings window does
     case simulateScreen(Bool)    // tests: pretend the screen slept / woke
     case quit
@@ -105,7 +106,9 @@ enum Command {
         case "retile": self = .retile
         case "reload": self = .reload
         case "dump": self = .dump
-        case "settings": self = p.count > 1 && p[1] == "close" ? .closeSettings : .openSettings
+        case "settings":
+            if p.count > 3, p[1] == "snapshot" { self = .snapshotSettings(pane: p[2], path: p[3]) }
+            else { self = p.count > 1 && p[1] == "close" ? .closeSettings : .openSettings }
         case "set":         // set <section> <key> <value...>, e.g. set settings.border width 4
             guard p.count > 3 else { return nil }
             self = .setConfig(section: p[1], key: p[2], value: p[3...].joined(separator: " "))
@@ -179,7 +182,10 @@ final class WindowManager {
     static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
     private let covers = ParkingCovers()
     private var dragging = Set<WindowID>()
-    private lazy var border: Border? = config.border ? Border(width: config.borderWidth, radius: config.borderRadius) : nil
+    private lazy var border: Border? = makeBorder()
+    private func makeBorder() -> Border? {
+        config.border ? Border(width: config.borderWidth, radius: config.borderRadius, colors: config.borderColors, angle: config.borderAngle) : nil
+    }
     static let scratchpad = -1              // Managed.workspace of scratchpad windows
     /// Sizes windows refused to shrink below (learned from AppWorker.onMinSize).
     private var minSizes: [WindowID: MinSize] = [:]
@@ -196,7 +202,7 @@ final class WindowManager {
     private var shown: [WindowID: Rect] = [:]
     private var openedAt: [WindowID: Rect] = [:]   // where a new window first appeared
     private var ticker: DispatchSourceTimer?
-    private let curve = CubicBezier.easeOutQuint
+    private var curve: CubicBezier { config.animationCurve }
 
     /// Apps slower than this per resize get one resize instead of a stutter.
     static let slowResizeMs = 30.0
@@ -209,6 +215,7 @@ final class WindowManager {
     var onConfigReload: ((Config) -> Void)?
     var onOpenSettings: (() -> Void)?
     var onCloseSettings: (() -> Void)?
+    var onSnapshotSettings: ((String, String) -> Void)?
     /// The config file as last loaded (modification time and size): the
     /// watcher reloads when it changes, whoever changed it.
     private var configStamp: Config.Stamp?
@@ -820,7 +827,7 @@ final class WindowManager {
     }
 
     private func newWorkspaceSet() -> WorkspaceSet {
-        let set = WorkspaceSet(count: config.workspaceCount)
+        let set = WorkspaceSet(count: config.workspaceCount, masterRatio: config.masterRatio)
         for tree in set.trees { tree.minSize = minSizeLookup }
         applyWorkspaceLayouts(set)
         return set
@@ -1429,11 +1436,16 @@ final class WindowManager {
             config = Config.load(path: config.file, fallbackMod: .maskCommand)
             configStamp = Config.stamp(config.file)
             resolvedApps = [:]
-            if (old.border, old.borderWidth, old.borderRadius) != (config.border, config.borderWidth, config.borderRadius) {
+            if (old.border, old.borderWidth, old.borderRadius, old.borderAngle) != (config.border, config.borderWidth, config.borderRadius, config.borderAngle)
+                || old.borderColors != config.borderColors {
                 border?.close()                          // one border window, never two
-                border = config.border ? Border(width: config.borderWidth, radius: config.borderRadius) : nil
+                border = makeBorder()
                 borderFadedFor = nil
                 updateBorder()
+            }
+            if old.masterRatio != config.masterRatio {
+                // The default master width changed: workspaces still at the old one follow.
+                for set in spaces.values { for i in 0..<set.count where abs(set.masterRatio[i] - old.masterRatio) < 0.001 { set.masterRatio[i] = config.masterRatio } }
             }
             onConfigReload?(config)
             for set in spaces.values { applyWorkspaceLayouts(set) }
@@ -1443,6 +1455,10 @@ final class WindowManager {
         case .openSettings:
             onOpenSettings?()
             what = "settings window"
+
+        case .snapshotSettings(let pane, let path):
+            onSnapshotSettings?(pane, path)
+            what = "settings snapshot \(pane) → \(path)"
 
         case .closeSettings:
             onCloseSettings?()
@@ -2140,7 +2156,9 @@ final class WindowManager {
         let c = config
         print("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), keep floating on top \(c.keepFloatingOnTop), "
             + "animate \(c.animate) \(c.animationDuration) s, border \(c.border ? "\(c.borderWidth)/\(c.borderRadius)" : "off"), "
-            + "gaps \(c.innerGap)/\(c.outerGap), stack offset \(c.stackOffset), workspaces \(c.workspaceCount), hot reload \(c.hotReload)")
+            + "gaps \(c.innerGap)/\(c.outerGap), stack offset \(c.stackOffset), workspaces \(c.workspaceCount), hot reload \(c.hotReload), "
+            + "colors \(c.borderColors.map(\.hex).joined(separator: ",")) at \(c.borderAngle)°, curve \(c.animationCurveName), master \(c.masterRatio), "
+            + "layouts \(c.workspaceLayouts.keys.sorted().map { "\($0 + 1):\(c.workspaceLayouts[$0]!)" }.joined(separator: ","))")
         if let border { print(border.debugSummary) }
         print(Hotkeys.deliverySummary)
         for d in displays {
