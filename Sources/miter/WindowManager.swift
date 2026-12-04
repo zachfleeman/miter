@@ -552,6 +552,14 @@ final class WindowManager {
             if rule?.focus == true {
                 let wid = w.wid
                 DispatchQueue.main.async { [weak self] in self?.focus(wid) }
+            } else if floating, nowNS() - startedAt > 1_000_000_000, let m = windows[w.wid], isShowing(m),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+                // A floating window (Xcode's Welcome window, a dialog) opened by an
+                // app in the background lands behind the focused app's windows.
+                // As in Hyprland, a new floating window comes up in front, focused.
+                let wid = w.wid
+                log("  window \(wid) opened in the background: focusing it")
+                DispatchQueue.main.async { [weak self] in self?.focus(wid) }
             }
             if floating, let bid = worker.bundleID, let slot = takeSlot(bid) {
                 // It opened as a floating window: give the reserved space back now.

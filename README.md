@@ -97,6 +97,8 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
   Off (the default), focus is simpler and plainer: tiles are focused the
   ordinary way and may cover floating windows, and `toggle_focus_floating`
   (e.g. Super+Shift+Space) brings them forward.
+- **New floating windows come up in front, focused**, even when their app
+  opens them in the background (macOS would leave them behind the focused app).
 - **Dialogs and file pickers** (Open/Save panels, alerts) are managed as
   floating windows: focusable, never tiled (kept in front only with
   `keep_floating_on_top`).
@@ -131,7 +133,7 @@ Accessibility permission); `exec` bindings in the config are unaffected.
 Also in `probes/`: `bordercheck`, `closecheck`, `dialogcheck`, `displaycheck`
 (two displays), `dropcheck` (guided display unplug), `floatcheck`,
 `fullscreencheck`, `holecheck`, `launchcheck`, `restartcheck`, `rulecheck`,
-`samefocuscheck`, `floatkeycheck`, `holeoffcheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
+`samefocuscheck`, `floatkeycheck`, `holeoffcheck`, `newfloatcheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
 build/Miter.app on empty workspaces (9; regress uses 8–10), so the user's
 windows are never moved, and put the login item back when done. Input is
 posted through the app (`probes/daemon.py`; Claude Code's own process isn't
