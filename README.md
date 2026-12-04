@@ -12,6 +12,8 @@ As an app (menu bar only), started at login:
     build/Miter.app/Contents/MacOS/miter service start
 
 Or just start it: `open -n build/Miter.app --args --log ~/Library/Logs/miter.log [--verbose]`.
+The login item logs window and display events, with the time of day, to
+`~/Library/Logs/miter.log` (kept under ~20 MB; the previous one is `miter.old.log`).
 
 The app needs its own Accessibility permission (System Settings → Privacy &
 Security → Accessibility → Miter); it asks on first start and waits. It's
@@ -122,7 +124,7 @@ Accessibility permission); `exec` bindings in the config are unaffected.
 Also in `probes/`: `bordercheck`, `closecheck`, `dialogcheck`, `displaycheck`
 (two displays), `dropcheck` (guided display unplug), `floatcheck`,
 `fullscreencheck`, `holecheck`, `launchcheck`, `restartcheck`, `rulecheck`,
-`samefocuscheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
+`samefocuscheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
 build/Miter.app on empty workspaces (9; regress uses 8–10), so the user's
 windows are never moved, and put the login item back when done. Input is
 posted through the app (`probes/daemon.py`; Claude Code's own process isn't

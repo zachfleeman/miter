@@ -14,6 +14,15 @@ if let i = CommandLine.arguments.firstIndex(of: "--log"), i + 1 < CommandLine.ar
     let path = NSString(string: CommandLine.arguments[i + 1]).expandingTildeInPath
     freopen(path, "a", stdout); freopen(path, "a", stderr)
 }
+// Started by launchd, logging to Service.logPath: keep the log under ~20 MB
+// (the previous one is kept as miter.old.log).
+if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "dev.miter",
+   let size = (try? FileManager.default.attributesOfItem(atPath: Service.logPath))?[.size] as? Int, size > 20_000_000 {
+    let old = Service.logPath.replacingOccurrences(of: ".log", with: ".old.log")
+    try? FileManager.default.removeItem(atPath: old)
+    try? FileManager.default.copyItem(atPath: Service.logPath, toPath: old)
+    ftruncate(STDOUT_FILENO, 0)
+}
 setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered, so a log file shows lines as they happen
 var signalSources: [DispatchSourceSignal] = []
 let commandNotification = Notification.Name("dev.miter.command")

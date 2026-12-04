@@ -91,20 +91,21 @@ try:
     check("...and that window is still tiled on the display", inside(fr[victim], d), f"{fr.get(victim)}")
 
     # A learned minimum size survives a restart (no second overflow to relearn it).
+    MINW = min(2000, int(d[2] * 0.75))                  # wider than a half tile, narrower than the display
     cmd2 = f"{TMP}/m.cmd"; open(cmd2, "w").close()
-    subprocess.Popen([f"{HERE}/helper", "1", cmd2, "--min", "2000x300", "--at", f"{d[0] + 200},{d[1] + 200}"],
+    subprocess.Popen([f"{HERE}/helper", "1", cmd2, "--min", f"{MINW}x300", "--at", f"{d[0] + 200},{d[1] + 200}"],
                      stdout=open(f"{TMP}/m.log", "w"), stderr=subprocess.STDOUT)
     wait(lambda: "READY" in open(f"{TMP}/m.log").read(), 5)
     (m,) = [int(x) for x in re.findall(r"WIN idx=\d+ wid=(\d+)", open(f"{TMP}/m.log").read())]
     ids.append(m)
-    learned = wait(lambda: re.search(rf"{m} helper won't go below 2000", open(LOG).read()) is not None, 5)
-    check("minimum learned (2000 px)", learned)
+    learned = wait(lambda: re.search(rf"{m} helper won't go below {MINW}", open(LOG).read()) is not None, 5)
+    check(f"minimum learned ({MINW} px)", learned)
     time.sleep(0.6)
     mark = len(open(LOG).read())
     daemon.stop(); time.sleep(0.5); assert daemon.start(LOG), "daemon didn't restart"
     time.sleep(1.5)
     relearned = "won't go below" in open(LOG).read()[mark:]
-    check("after a restart the minimum is already known (not relearned)", not relearned and frames()[m][2] >= 2000,
+    check("after a restart the minimum is already known (not relearned)", not relearned and frames()[m][2] >= MINW,
           f"width {frames()[m][2]}, relearned {relearned}")
     open(cmd2, "a").write("stop\n")
 finally:

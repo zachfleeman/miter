@@ -40,7 +40,7 @@ def parse_watch(out):
 
 def cmd_time(pattern, after_line):
     for l in log_lines()[after_line:]:
-        m = re.match(r"\[([\d.]+)\] (.*)", l)
+        m = re.match(r"\[([\d.]+)\] (?:[\d:.]+ )?(.*)", l)
         if m and re.search(pattern, m[2]): return float(m[1])
     return None
 
@@ -100,7 +100,7 @@ def main():
         for _ in range(8): ctl("resize", 40, "width", ghostty); time.sleep(0.04)
     n0 = len(log_lines())
     w = watch(wids, 1600); time.sleep(0.15); burst(); out, _ = w.communicate()
-    presses = [float(m[1]) for l in log_lines()[n0:] if (m := re.match(r"\[([\d.]+)\] resize ", l))]
+    presses = [float(m[1]) for l in log_lines()[n0:] if (m := re.match(r"\[([\d.]+)\] (?:[\d:.]+ )?resize ", l))]
     ev = parse_watch(out)
     for wid, frames in ev.items():
         if len(frames) > 1 and max(abs(a - b) for a, b in zip(frames[0][1], frames[-1][1])) >= 1:

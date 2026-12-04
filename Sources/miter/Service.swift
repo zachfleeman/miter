@@ -48,7 +48,7 @@ enum Service {
         }
         let plist: [String: Any] = [
             "Label": label,
-            "ProgramArguments": [exe],
+            "ProgramArguments": [exe, "--verbose"],      // events go to the log, for diagnosing
             "RunAtLoad": true,
             "KeepAlive": ["SuccessfulExit": false],
             "ProcessType": "Interactive",

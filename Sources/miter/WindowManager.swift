@@ -34,6 +34,7 @@ enum Command {
     case retile
     case reload
     case dump
+    case simulateScreen(Bool)    // tests: pretend the screen slept / woke
     case quit
 
     /// Text form, for `miter ctl …`.
@@ -98,6 +99,8 @@ enum Command {
         case "retile": self = .retile
         case "reload": self = .reload
         case "dump": self = .dump
+        case "simulate-sleep": self = .simulateScreen(true)
+        case "simulate-wake": self = .simulateScreen(false)
         case "quit": self = .quit
         default: return nil
         }
@@ -150,6 +153,12 @@ final class WindowManager {
     }
     private var focusedDisplay: CGDirectDisplayID?
     private var pendingRescan = Set<pid_t>()
+    /// Asleep, locked, or the displays just changed: the WindowServer's
+    /// on-screen list can't be trusted (it can be empty), so a window missing
+    /// from it hasn't closed.
+    private var screenAsleep = false
+    private var settleUntil: UInt64 = 0
+    private var screenUnreliable: Bool { screenAsleep || nowNS() < settleUntil }
     private var mouseRejected: (wid: WindowID, at: UInt64)?
     static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
     private let covers = ParkingCovers()
@@ -196,9 +205,11 @@ final class WindowManager {
         self.verbose = verbose
     }
 
+    private static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f }()
+
     func log(_ s: @autoclosure () -> String) {
         guard verbose else { return }
-        print(String(format: "[%.1f] ", Double(nowNS()) / 1e6) + s())
+        print(String(format: "[%.1f] ", Double(nowNS()) / 1e6) + WindowManager.clock.string(from: Date()) + " " + s())
         fflush(stdout)
     }
 
@@ -246,6 +257,18 @@ final class WindowManager {
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.displaysChanged() }
         }
+        // Sleep and the lock screen: windows leave the on-screen list without
+        // closing. Hold still until the screen is back, then look again.
+        let asleep: [(NotificationCenter, Notification.Name, Bool)] = [
+            (nc, NSWorkspace.willSleepNotification, true), (nc, NSWorkspace.screensDidSleepNotification, true),
+            (nc, NSWorkspace.didWakeNotification, false), (nc, NSWorkspace.screensDidWakeNotification, false),
+            (DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked"), true),
+            (DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsUnlocked"), false)]
+        for (center, name, sleeping) in asleep {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.screenChanged(name.rawValue, asleep: sleeping) }
+            }
+        }
 
         for a in NSWorkspace.shared.runningApplications { addApp(a) }
         // Floating windows (dialogs) may be behind the tiles when Miter starts;
@@ -282,12 +305,29 @@ final class WindowManager {
         rescan(pid)
     }
 
+    private func screenChanged(_ what: String, asleep: Bool) {
+        log("screen: \(what)")
+        if asleep { screenAsleep = true; return }
+        guard screenAsleep else { return }
+        if what.contains("creensDidWake"), CGSessionCopyCurrentDictionary().map({ ($0 as NSDictionary)["CGSSessionScreenIsLocked"] as? Bool ?? false }) == true {
+            return                                      // still at the lock screen
+        }
+        screenAsleep = false
+        settleUntil = nowNS() + 3_000_000_000
+        // Look again once things have settled: windows come back on screen.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) { [weak self] in
+            guard let self, !self.screenUnreliable else { return }
+            self.log("screen back: rescanning all apps")
+            for pid in self.workers.keys { self.scheduleRescan(pid) }
+        }
+    }
+
     private func removeApp(_ pid: pid_t) {
         guard let worker = workers.removeValue(forKey: pid) else { return }
         if let obs = worker.observer {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
         }
-        removeWindows(windows.filter { $0.value.pid == pid }.map(\.key))
+        removeWindows(windows.filter { $0.value.pid == pid }.map(\.key), why: "app quit")
     }
 
     func scheduleRescan(_ pid: pid_t) {
@@ -315,11 +355,11 @@ final class WindowManager {
             let mine = self.windows.filter { $0.value.pid == pid }
             // Should be visible (its workspace is showing) but isn't on screen:
             // closed or hidden by the app, whatever AX says.
-            let vanished = self.away ? [] : Set(mine.filter { !onScreen.contains($0.key) && self.isShowing($0.value) }.map(\.key))
+            let vanished = self.away || self.screenUnreliable ? [] : Set(mine.filter { !onScreen.contains($0.key) && self.isShowing($0.value) }.map(\.key))
             guard let found else {
                 // App didn't answer at all: keep its windows as they are, except
                 // ones that have left the screen, and ask again later.
-                if !vanished.isEmpty { self.removeWindows(Array(vanished)) }
+                if !vanished.isEmpty { self.removeWindows(Array(vanished), why: "left the screen; app not answering") }
                 self.retry(pid, "\(worker.name) not responding; keeping its windows")
                 return
             }
@@ -339,7 +379,7 @@ final class WindowManager {
             // AX is glitching (it can return junk for every app for a while, or
             // the permission was revoked), not windows closing. Keep them, and
             // windows whose attributes timed out, unless they've left the screen.
-            let glitched = Set(unlisted).intersection(onScreen)
+            let glitched = Set(unlisted).intersection(self.screenUnreliable ? WindowManager.existingWindowIDs() : onScreen)
             let keep = glitched.union(stuck.subtracting(vanished))
             self.sync(worker: worker, found: hidden ? [] : found, keep: keep)
             if !glitched.isEmpty {
@@ -414,7 +454,11 @@ final class WindowManager {
     }
 
     /// Normal-layer windows the WindowServer has on screen (works when AX doesn't).
+    /// Tests: what a real sleep does to the on-screen list (it empties).
+    nonisolated(unsafe) static var simulatedDark = false
+
     nonisolated static func onScreenWindowIDs() -> Set<WindowID> {
+        if simulatedDark { return [] }
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         return Set(list.compactMap { w in
             (w[kCGWindowLayer as String] as? Int) == 0 ? (w[kCGWindowNumber as String] as? WindowID) : nil
@@ -532,12 +576,12 @@ final class WindowManager {
         }
         let gone = current.subtracting(found.map(\.wid)).subtracting(keep)
         for wid in gone { if let d = windows[wid]?.display { touched.insert(d) } }
-        removeWindows(Array(gone), relayout: false)
+        removeWindows(Array(gone), relayout: false, why: "not in \(worker.name)'s window list")
         layout(touched)
         if !found.isEmpty || !gone.isEmpty { stateChanged() }
     }
 
-    private func removeWindows(_ wids: [WindowID], relayout: Bool = true) {
+    private func removeWindows(_ wids: [WindowID], relayout: Bool = true, why: String) {
         var touched = Set<CGDirectDisplayID>()
         for wid in wids {
             guard let m = windows.removeValue(forKey: wid) else { continue }
@@ -551,7 +595,7 @@ final class WindowManager {
             touched.insert(m.display)
             if focused == wid { focused = nil }
             leftThisRun.insert(wid)
-            log("- window \(wid)")
+            log("- window \(wid) (\(why))")
         }
         if !wids.isEmpty { updateCovers(); stateChanged() }
         if relayout { layout(touched) }
@@ -563,6 +607,7 @@ final class WindowManager {
     /// that's gone from the screen, or an unmanaged one that has just come on
     /// screen, gets its app rescanned.
     private func checkOnScreen() {
+        guard !screenUnreliable else { return }
         let onScreen = WindowManager.onScreenWindows()
         var apps = Set<pid_t>()
         for (wid, m) in windows where onScreen[wid] == nil && !dragging.contains(wid) {
@@ -579,6 +624,7 @@ final class WindowManager {
 
     /// Normal-layer windows on screen, with their owners.
     nonisolated static func onScreenWindows() -> [WindowID: pid_t] {
+        if simulatedDark { return [:] }
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var out: [WindowID: pid_t] = [:]
         for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
@@ -834,6 +880,13 @@ final class WindowManager {
 
     private func displaysChanged() {
         let new = WindowManager.readDisplays()
+        // Windows shuffle between displays for a moment: don't read a window
+        // missing from the screen as closed, and look again afterwards.
+        settleUntil = nowNS() + 3_000_000_000
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) { [weak self] in
+            guard let self, !self.screenUnreliable else { return }
+            for pid in self.workers.keys { self.scheduleRescan(pid) }
+        }
         let newIDs = Set(new.map(\.id))
         let primary = new.first?.id ?? 0
         for (id, set) in spaces where !newIDs.contains(id) {
@@ -1319,6 +1372,11 @@ final class WindowManager {
             for set in spaces.values { applyWorkspaceLayouts(set) }
             layoutAll()
             what = "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
+
+        case .simulateScreen(let asleep):
+            WindowManager.simulatedDark = asleep
+            screenChanged(asleep ? "simulated sleep" : "simulated wake", asleep: asleep)
+            what = "simulate \(asleep ? "sleep" : "wake")"
 
         case .dump:
             dump()
