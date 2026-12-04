@@ -52,13 +52,18 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// Debug (`ctl settings snapshot <pane> <file.png>`): render this window's
     /// own content to an image, to check the layout. Only Miter's window is
     /// drawn; nothing is read from the screen.
-    func snapshot(pane: SettingsPane, to path: String, config: Config) {
+    func snapshot(pane: SettingsPane, to path: String, config: Config, editRule: Int? = nil) {
         show(config: config, pane: pane)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let view = self?.window?.contentView?.superview ?? self?.window?.contentView,
+        if let editRule {
+            model.editingRule = editRule < config.rawAppRules.count ? RuleDraft(index: editRule, config.rawAppRules[editRule].table ?? [:]) : RuleDraft(index: nil, [:])
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            let target = self?.window?.attachedSheet ?? self?.window
+            guard let view = target?.contentView?.superview ?? target?.contentView,
                   let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
             view.cacheDisplay(in: view.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            if editRule != nil { self?.model.editingRule = nil }
         }
     }
 
@@ -124,6 +129,8 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var startAtLogin = Service.installed
     @Published var error: String?
     @Published var pane: SettingsPane = .general { didSet { SettingsWindow.shared.paneChanged(pane) } }
+    /// The app rule open in the editor sheet.
+    @Published var editingRule: RuleDraft?
     /// Colors being picked but not written yet.
     @Published var draftColors: [HexColor]?
     private var pending: DispatchWorkItem?
@@ -171,6 +178,26 @@ final class SettingsModel: ObservableObject {
     func bool(_ section: String, _ key: String, _ get: KeyPath<Config, Bool>, inverted: Bool = false) -> Binding<Bool> {
         Binding(get: { [unowned self] in self.config[keyPath: get] },
                 set: { [unowned self] in self.set(section, key, .bool($0 != inverted)) })
+    }
+
+    /// App rules: the file's app_rules array, rewritten one rule per line
+    /// (fields Miter doesn't use are kept).
+    private func writeRules(_ rules: [[String: TOMLValue]]) {
+        let order = ["app_id", "app_name", "title_regex", "ax_role", "ax_subrole", "workspace", "floating", "focus"]
+        set("virtual_workspaces", "app_rules", .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: order) }, multiline: true))
+    }
+
+    func saveRule(_ d: RuleDraft) {
+        var rules = config.rawAppRules.compactMap(\.table)
+        if let i = d.index, i < rules.count { rules[i] = d.table } else { rules.append(d.table) }
+        writeRules(rules)
+    }
+
+    func deleteRule(_ i: Int) {
+        var rules = config.rawAppRules.compactMap(\.table)
+        guard i < rules.count else { return }
+        rules.remove(at: i)
+        writeRules(rules)
     }
 
     /// Per-workspace starting layouts, written as rift's workspace_rules
@@ -464,34 +491,242 @@ private struct KeysPane: View {
 
 private struct RulesPane: View {
     @ObservedObject var model: SettingsModel
+    private var editing: RuleDraft? {
+        get { model.editingRule }
+        nonmutating set { model.editingRule = newValue }
+    }
 
     var body: some View {
         Form {
             Section {
-                ForEach(Array(model.config.rawAppRules.enumerated()), id: \.offset) { _, rule in
-                    let t = rule.table ?? [:]
-                    LabeledContent {
-                        Text(ruleEffect(t)).foregroundStyle(.secondary)
-                    } label: {
-                        Text(t["app_name"]?.string ?? t["app_id"]?.string ?? t["ax_subrole"]?.string ?? t["ax_role"]?.string ?? "?")
-                        if let title = t["title_regex"]?.string { Text("title matches \(title)") }
+                ForEach(Array(model.config.rawAppRules.enumerated()), id: \.offset) { i, rule in
+                    let d = RuleDraft(index: i, rule.table ?? [:])
+                    Button { editing = d } label: {
+                        HStack(spacing: 12) {
+                            AppIcon(bundleID: d.appID, size: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(d.displayName).foregroundStyle(.primary)
+                                if !d.title.isEmpty { Text("Title matches \(d.title)").font(.caption).foregroundStyle(.secondary) }
+                                if d.isDialogRule { Text("Dialogs are floated already; kept for rift").font(.caption).foregroundStyle(.secondary) }
+                            }
+                            Spacer()
+                            HStack(spacing: 6) {
+                                if d.floating { Chip(text: "Floating", symbol: "macwindow.on.rectangle") }
+                                if let ws = d.workspace { Chip(text: "Workspace \(ws + 1)" + (d.focus ? ", switch" : ""), symbol: "square.grid.3x2") }
+                            }
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Edit…") { editing = d }
+                        Button("Delete", role: .destructive) { model.deleteRule(i) }
                     }
                 }
             } header: {
-                Text("\(model.config.rawAppRules.count) rules")
+                HStack {
+                    Text("\(model.config.rawAppRules.count) rules")
+                    Spacer()
+                    Button { editing = RuleDraft(index: nil, [:]) } label: { Label("Add Rule", systemImage: "plus") }
+                        .buttonStyle(.borderless)
+                }
             } footer: {
-                Text("Rules are edited in the config file for now.").font(.caption).foregroundStyle(.secondary)
+                Text("A rule matches an app (and optionally a window title) and makes its windows float, or opens them on a workspace. Rules are written to app_rules in the config file.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+        .sheet(item: $model.editingRule) { draft in
+            RuleEditor(draft: draft, workspaceCount: model.config.workspaceCount, names: model.config.workspaceNames,
+                       onSave: { model.saveRule($0); editing = nil },
+                       onDelete: { if let i = $0.index { model.deleteRule(i) }; editing = nil },
+                       onCancel: { editing = nil })
+        }
+    }
+}
+
+/// One app rule being edited. Fields Miter doesn't use (ax_role, …) ride
+/// along in `extra` and are written back unchanged.
+struct RuleDraft: Identifiable {
+    let id = UUID()
+    var index: Int?
+    var appID = ""
+    var appName = ""
+    var title = ""
+    var floating = false
+    var workspace: Int?
+    var focus = false
+    var extra: [String: TOMLValue] = [:]
+
+    init(index: Int?, _ t: [String: TOMLValue]) {
+        self.index = index
+        appID = t["app_id"]?.string ?? ""
+        appName = t["app_name"]?.string ?? ""
+        title = t["title_regex"]?.string ?? ""
+        floating = t["floating"]?.bool ?? false
+        workspace = t["workspace"]?.number.map { Int($0) }
+        focus = t["focus"]?.bool ?? false
+        extra = t.filter { !["app_id", "app_name", "title_regex", "floating", "workspace", "focus"].contains($0.key) }
+        if t["workspace"] != nil, workspace == nil { extra["workspace"] = t["workspace"] }   // a workspace given by name
     }
 
-    private func ruleEffect(_ t: [String: TOMLValue]) -> String {
-        var parts: [String] = []
-        if t["floating"]?.bool == true { parts.append("floating") }
-        if let ws = t["workspace"] { parts.append("workspace \(ws.number.map { String(Int($0) + 1) } ?? ws.string ?? "?")") }
-        if t["focus"]?.bool == true { parts.append("and switch there") }
-        return parts.isEmpty ? "—" : parts.joined(separator: ", ")
+    var isDialogRule: Bool { appID.isEmpty && appName.isEmpty && (extra["ax_role"] != nil || extra["ax_subrole"] != nil) }
+
+    var displayName: String {
+        if !appID.isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appID) {
+            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        if !appName.isEmpty { return appName }
+        if !appID.isEmpty { return appID }
+        if let r = extra["ax_subrole"]?.string { return "Windows with subrole \(r)" }
+        if let r = extra["ax_role"]?.string { return "Windows with role \(r)" }
+        return "New rule"
+    }
+
+    var table: [String: TOMLValue] {
+        var t = extra
+        if !appID.isEmpty { t["app_id"] = .string(appID) }
+        if !appName.isEmpty { t["app_name"] = .string(appName) }
+        if !title.isEmpty { t["title_regex"] = .string(title) }
+        if let workspace { t["workspace"] = .number(Double(workspace)) }
+        if floating { t["floating"] = .bool(true) }
+        if focus, workspace != nil { t["focus"] = .bool(true) }
+        return t
+    }
+
+    var valid: Bool { (!appID.isEmpty || !appName.isEmpty || !title.isEmpty || isDialogRule) && (floating || workspace != nil || extra["workspace"] != nil) }
+}
+
+private struct RuleEditor: View {
+    @State var draft: RuleDraft
+    let workspaceCount: Int
+    let names: [String]
+    let onSave: (RuleDraft) -> Void
+    let onDelete: (RuleDraft) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                AppIcon(bundleID: draft.appID, size: 40)
+                VStack(alignment: .leading) {
+                    Text(draft.index == nil ? "New App Rule" : "Edit App Rule").font(.headline)
+                    Text(draft.displayName).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding([.horizontal, .top], 20)
+            Form {
+                Section("Match") {
+                    LabeledContent("App") {
+                        AppMenu(selection: $draft)
+                    }
+                    TextField("Bundle ID", text: $draft.appID, prompt: Text("com.example.App"))
+                    TextField("Window title", text: $draft.title, prompt: Text("Any title (a regular expression)"))
+                    if !regexValid {
+                        Label("That isn't a valid regular expression", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange).font(.caption)
+                    }
+                }
+                Section("Do") {
+                    Toggle("Float its windows", isOn: $draft.floating)
+                    Picker("Open on workspace", selection: $draft.workspace) {
+                        Text("Wherever I am").tag(Int?.none)
+                        ForEach(0..<workspaceCount, id: \.self) { i in
+                            let n = i < names.count && names[i] != "\(i + 1)" ? " · \(names[i])" : ""
+                            Text("Workspace \(i + 1)\(n)").tag(Int?.some(i))
+                        }
+                    }
+                    Toggle("Switch to that workspace", isOn: $draft.focus).disabled(draft.workspace == nil)
+                }
+            }
+            .formStyle(.grouped)
+            HStack {
+                if draft.index != nil {
+                    Button("Delete Rule", role: .destructive) { onDelete(draft) }
+                }
+                Spacer()
+                Button("Cancel", role: .cancel) { onCancel() }.keyboardShortcut(.cancelAction)
+                Button("Save") { onSave(draft) }.keyboardShortcut(.defaultAction).disabled(!draft.valid || !regexValid)
+            }
+            .padding(20)
+        }
+        .frame(width: 520, height: 520)
+    }
+
+    private var regexValid: Bool { draft.title.isEmpty || (try? NSRegularExpression(pattern: draft.title)) != nil }
+}
+
+/// Pick a running app, or any app on disk.
+private struct AppMenu: View {
+    @Binding var selection: RuleDraft
+    var body: some View {
+        Menu {
+            let apps = NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil && $0.processIdentifier != getpid() }
+                .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+            Section("Running") {
+                ForEach(apps, id: \.processIdentifier) { app in
+                    Button {
+                        selection.appID = app.bundleIdentifier ?? ""
+                        selection.appName = ""
+                    } label: {
+                        if let icon = app.icon { Image(nsImage: Self.small(icon)) }
+                        Text(app.localizedName ?? app.bundleIdentifier ?? "?")
+                    }
+                }
+            }
+            Divider()
+            Button("Choose Application…") { choose() }
+        } label: {
+            Text(selection.appID.isEmpty && selection.appName.isEmpty ? "Choose…" : selection.displayName)
+        }
+        .fixedSize()
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier {
+            selection.appID = id
+            selection.appName = ""
+        }
+    }
+
+    static func small(_ image: NSImage) -> NSImage {
+        let copy = image.copy() as! NSImage
+        copy.size = NSSize(width: 16, height: 16)
+        return copy
+    }
+}
+
+private struct AppIcon: View {
+    let bundleID: String
+    let size: Double
+    var body: some View {
+        Group {
+            if !bundleID.isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable()
+            } else {
+                Image(systemName: "macwindow").resizable().scaledToFit().padding(size * 0.18).foregroundStyle(.secondary)
+                    .background(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous).fill(.quaternary))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+private struct Chip: View {
+    let text: String
+    let symbol: String
+    var body: some View {
+        Label(text, systemImage: symbol)
+            .font(.caption)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Capsule().fill(.quaternary))
     }
 }
 

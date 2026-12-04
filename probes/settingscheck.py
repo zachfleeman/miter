@@ -98,6 +98,26 @@ try:
     check("border back on: one border window, around the focused window",
           len(border_windows()) == 1 and border.startswith("border: around"), border)
 
+    # App rules, through the rules editor's save/delete (ctl rule).
+    def rules():
+        import re as _re
+        m = _re.search(r"(?ms)^app_rules = \[(.*?)^\]", open(CONF).read())
+        return [l.strip() for l in m[1].splitlines() if l.strip()] if m else []
+    before_rules = rules()
+    daemon.ctl("rule", "add", "app_name=helper", "title_regex=^probe-0$", "floating=true"); time.sleep(0.8)
+    after_rules = rules()
+    check("rule added: one more rule, the others (ax_role ones too) unchanged",
+          len(after_rules) == len(before_rules) + 1 and after_rules[:-1] == before_rules
+          and after_rules[-1] == '{ app_name = "helper", title_regex = "^probe-0$", floating = true },', f"{after_rules[-1:]}")
+    cmd2 = f"{TMP}/b.cmd"; open(cmd2, "w").close()
+    subprocess.Popen([f"{HERE}/helper", "1", cmd2], stdout=open(f"{TMP}/b.log", "w"), stderr=subprocess.STDOUT)
+    wait(lambda: "READY" in open(f"{TMP}/b.log").read(), 5)
+    (nb,) = [int(w) for w in re.findall(r"WIN idx=\d+ wid=(\d+)", open(f"{TMP}/b.log").read())]; ids.append(nb)
+    check("...and applies: the new window opens floating", wait(lambda: re.search(rf"\+ window {nb} .*floating \(rule\)", log()) is not None, 4))
+    daemon.ctl("rule", "delete", str(len(after_rules))); time.sleep(0.8)
+    check("rule deleted: back to the rules there were", rules() == before_rules, f"{rules()[-1:]}")
+    open(cmd2, "a").write("stop\n")
+
     mark = len(log())
     daemon.ctl("settings"); time.sleep(1.2)
     layer0 = [w for w in owned() if w[1] == "0" and float(w[2]) > 0]

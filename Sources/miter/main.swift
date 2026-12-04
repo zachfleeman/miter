@@ -1,4 +1,5 @@
 import AppKit
+import ConfigText
 @preconcurrency import ApplicationServices
 
 // miter              run the daemon with ~/.config/miter/config.toml
@@ -116,8 +117,27 @@ hotkeys = keys
 manager.onConfigReload = { keys.update($0.bindings); SettingsWindow.shared.refresh($0) }
 manager.onOpenSettings = { SettingsWindow.shared.show(config: manager.config) }
 manager.onCloseSettings = { SettingsWindow.shared.close() }
+manager.onRule = { args in
+    // ctl rule add key=value ... | ctl rule delete <n>: the rules editor's save and delete.
+    let m = SettingsWindow.shared.model
+    m.refresh(manager.config)
+    if args.first == "delete", args.count > 1, let n = Int(args[1]) { m.deleteRule(n - 1); return }
+    guard args.first == "add" else { return }
+    var t: [String: TOMLValue] = [:]
+    for kv in args.dropFirst() {
+        let p = kv.split(separator: "=", maxSplits: 1).map(String.init)
+        guard p.count == 2 else { continue }
+        switch TOMLEdit.Value(parsing: p[1]) {
+        case .bool(let b): t[p[0]] = .bool(b)
+        case .number(let n): t[p[0]] = .number(n)
+        default: t[p[0]] = .string(p[1])
+        }
+    }
+    m.saveRule(RuleDraft(index: nil, t))
+}
 manager.onSnapshotSettings = { pane, path in
-    if let p = SettingsPane(rawValue: pane) { SettingsWindow.shared.snapshot(pane: p, to: path, config: manager.config) }
+    if pane == "rule-editor" { SettingsWindow.shared.snapshot(pane: .rules, to: path, config: manager.config, editRule: 0) }
+    else if let p = SettingsPane(rawValue: pane) { SettingsWindow.shared.snapshot(pane: p, to: path, config: manager.config) }
 }
 manager.start()
 
