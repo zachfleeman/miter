@@ -43,6 +43,9 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         queue = DispatchQueue(label: "ax.\(name)", qos: .userInteractive)
         axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, AppWorker.messagingTimeout)
+        // Electron apps (VS Code, Slack…) build their AX tree only when asked to; others ignore this.
+        let app = axApp
+        queue.async { AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) }
     }
 
     var appElement: AXUIElement { axApp }

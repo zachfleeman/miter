@@ -80,6 +80,12 @@ final class HelperApp: NSApplication {
     }
 }
 let app = HelperApp.shared as! HelperApp
+// --ax-late <s>: windows on screen at once, but missing from the AX list for this long
+// (an Electron app still building its AX tree). No AX event when they appear.
+if let i = args.firstIndex(of: "--ax-late"), i + 1 < args.count, let late = Double(args[i + 1]) {
+    app.hideFromAX = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + late) { app.hideFromAX = false; print("AXLISTED"); fflush(stdout) }
+}
 // --late-regular <s>: launch as a background (accessory) app, become a regular one later (Shapr3D).
 let lateRegular = args.firstIndex(of: "--late-regular").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil }
 app.setActivationPolicy(quiet || lateRegular != nil ? .accessory : .regular)

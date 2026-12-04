@@ -413,6 +413,15 @@ final class WindowManager {
             }
             let listed = Set(found.map(\.wid))
             let unlisted = hidden ? [] : mine.keys.filter { !listed.contains($0) && skipped[$0] == nil && !stuck.contains($0) }
+            // A window of this app on screen that its AX list doesn't have yet (an Electron app
+            // still building its AX tree): look again, for up to 10 s per window.
+            let now = nowNS()
+            let unseen = WindowManager.onScreenWindows().filter { wid, p in
+                p == pid && !listed.contains(wid) && skipped[wid] == nil && self.windows[wid] == nil
+            }.map(\.key)
+            self.unlistedSince = self.unlistedSince.filter { now - $0.value < 60_000_000_000 }
+            for wid in unseen where self.unlistedSince[wid] == nil { self.unlistedSince[wid] = now }
+            let waiting = unseen.filter { now - (self.unlistedSince[$0] ?? now) < 10_000_000_000 }
             // Native fullscreen by the green button (or the app): remember the tile so
             // the window comes back to it, as the fullscreen command does.
             // It usually leaves the AX list first (and is removed), so use the tile it just left.
@@ -444,6 +453,8 @@ final class WindowManager {
                     + (AXIsProcessTrusted() ? "" : " (Accessibility permission is off)"))
             } else if !stuck.isEmpty {
                 self.retry(pid, "\(worker.name): \(stuck.count) window(s) didn't answer in time; leaving them as they are")
+            } else if !waiting.isEmpty {
+                self.retry(pid, "\(worker.name): \(waiting.count) window(s) on screen aren't in its AX list yet")
             } else if self.axRetry.removeValue(forKey: pid) != nil {
                 // AX recovered: an observer made while it was broken may never fire.
                 self.log("  \(worker.name): AX is back; listening again")
@@ -490,6 +501,8 @@ final class WindowManager {
         }
     }
     private var retryPending = Set<pid_t>()
+    /// When an on-screen window was first missing from its app's AX list.
+    private var unlistedSince: [WindowID: UInt64] = [:]
 
     /// Current retry delay (s) per app.
     private var axRetry: [pid_t: Double] = [:]

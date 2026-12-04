@@ -30,6 +30,18 @@ try:
     hl = open(f"{TMP}/h.log").read()
     check("window skipped while it isn't an ordinary window yet", "not tiling window" in open(LOG).read())
     check("tiled within ~1 s of becoming ordinary (no AX event)", wid is not None and "NORMAL" in hl)
+    # An app whose window is on screen before its AX list has it (VS Code, Electron).
+    c3, l3 = f"{TMP}/axlate.cmd", f"{TMP}/axlate.log"; open(c3, "w").close()
+    subprocess.Popen([f"{HERE}/helper", "1", c3, "--ax-late", "3"], stdout=open(l3, "w"), stderr=subprocess.STDOUT)
+    t0 = time.time(); ok = False
+    while time.time() - t0 < 8:
+        found = re.findall(r"WIN idx=\d+ wid=(\d+)", open(l3).read())
+        if found and re.search(rf"\+ window {found[0]} ", open(LOG).read()): ok = True; break
+        time.sleep(0.1)
+    check("window missing from the AX list for 3 s: tiled once it's listed", ok and time.time() - t0 < 5, f"after {time.time() - t0:.1f} s")
+    for w in re.findall(r"WIN idx=\d+ wid=(\d+)", open(l3).read()): daemon.ctl("close", w)
+    time.sleep(0.5); open(c3, "a").write("stop\n")
+
     # Apps that become regular apps only after launching (Shapr3D): adopted anyway.
     for late, how in [(1, "by the launch re-checks"), (6, "when it activates")]:
         c2, l2 = f"{TMP}/late{late}.cmd", f"{TMP}/late{late}.log"; open(c2, "w").close()
