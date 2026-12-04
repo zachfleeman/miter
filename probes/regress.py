@@ -17,6 +17,10 @@ sys.path.insert(0, PROBES)
 import daemon
 MITER = daemon.BIN
 TMP = tempfile.mkdtemp(prefix="miter-regress-")
+# Workspaces the test uses, empty by convention, so it never stacks, drags or
+# hides the user's windows (it switches back to workspace 1 at the end).
+W1, W2, W3 = 8, 9, 10
+HELPERS = []          # (cmdfile, logfile) of every helper started, for cleanup
 LOG = f"{TMP}/miter.log"
 results = []
 
@@ -60,6 +64,7 @@ def stop_daemon(): daemon.stop()
 
 def helper(count, cmdfile, logfile, extra=()):
     open(cmdfile, "w").close()
+    HELPERS.append((cmdfile, logfile))
     flags = " ".join(extra)
     subprocess.Popen(f"nohup '{PROBES}/helper' {count} '{cmdfile}' {flags} > '{logfile}' 2>&1 &", shell=True)
     wait(lambda: "READY" in open(logfile).read() if os.path.exists(logfile) else False, 5)
@@ -75,6 +80,8 @@ def main():
     stop_daemon()
     assert start_daemon(), "daemon didn't start"
     ctl("ffm", "off")
+    ctl("workspace", W1); time.sleep(0.5)
+    ctl("layout", "dwindle")                    # whatever an earlier run left there
     h1, (a, b) = helper(2, f"{TMP}/h1.cmd", f"{TMP}/h1.log")
     h2, (c,) = helper(1, f"{TMP}/h2.cmd", f"{TMP}/h2.log")
     assert wait(lambda: all(registered(w) for w in (a, b, c)), 5), "test windows not registered"
@@ -119,15 +126,15 @@ def main():
 
     # 3. Workspaces
     ctl("focus", a); time.sleep(0.3)
-    ctl("move", 2, "nofollow")
+    ctl("move", W2, "nofollow")
     check("move A to workspace 2 (no follow) parks it", bool(wait(lambda: parked(frames()[a]), 2)), f"A at {frames().get(a)}")
-    ctl("workspace", 2)
+    ctl("workspace", W2)
     ok = wait(lambda: not parked(frames()[a]) and parked(frames()[b]) and parked(frames()[c]), 2)
     check("switch to workspace 2: A shown, B and C parked", bool(ok), f"A {frames()[a]}, B {frames()[b]}")
-    ctl("workspace", 1)
+    ctl("workspace", W1)
     ok = wait(lambda: parked(frames()[a]) and not parked(frames()[b]) and not parked(frames()[c]), 2)
     check("back to workspace 1: B and C shown, A parked", bool(ok))
-    ctl("workspace", 2); time.sleep(0.4); ctl("focus", a); time.sleep(0.3); ctl("move", 1)
+    ctl("workspace", W2); time.sleep(0.4); ctl("focus", a); time.sleep(0.3); ctl("move", W1)
     check("move A back to workspace 1 (follow)", bool(wait(lambda: not parked(frames()[a]) and not parked(frames()[b]), 2)))
 
     # 4. Drag swap
@@ -176,7 +183,8 @@ def main():
     ctl("focus", c); time.sleep(0.3); ctl("join", direction)
     def joined():
         fr = frames()
-        return next((w for w in fr if w != c and not parked(fr[w]) and overlap(fr[c], fr[w]) > 0.5), None)
+        tiled = tiled_now()
+        return next((w for w in fr if w != c and w in tiled and not parked(fr[w]) and overlap(fr[c], fr[w]) > 0.5), None)
     mate = wait(joined, 2)
     order = [int(l.split()[0]) for l in wm("list").splitlines()]
     check(f"join {direction}: C stacks with its neighbour, in front", bool(mate) and order.index(c) < order.index(mate),
@@ -205,7 +213,7 @@ def main():
             ok = wait(lambda: around(border_frame(), frames()[w]), 2)
             check(f"border surrounds the focused window ({'A' if w == a else 'B'})", bool(ok),
                   f"border {border_frame()} window {frames()[w]}")
-    ctl("layout")
+    ctl("layout", "master")
     def master_ok():
         dx, dy, dw, dh = map(int, wm("displays").split()[:4])
         fr = frames(); ws = [w for w in fr if not parked(fr[w])]
@@ -216,7 +224,7 @@ def main():
     time.sleep(0.6)
     check("master-stack: one master on the left, ~55% wide", bool(wait(master_ok, 2)),
           f"{ {w: frames()[w] for w in frames()} }")
-    ctl("layout"); time.sleep(0.6)
+    ctl("layout", "dwindle"); time.sleep(0.6)
     ctl("focus", c); time.sleep(0.3); ctl("toscratch")
     check("move C to the scratchpad hides it", bool(wait(lambda: parked(frames()[c]), 2)))
     ctl("scratchpad")
@@ -226,7 +234,7 @@ def main():
     time.sleep(0.4)
 
     # 7. Quit restores parked windows
-    ctl("focus", a); time.sleep(0.3); ctl("move", 2, "nofollow")
+    ctl("focus", a); time.sleep(0.3); ctl("move", W2, "nofollow")
     wait(lambda: parked(frames()[a]), 2)
     stop_daemon()
     check("quitting brings parked windows back on screen", not parked(frames()[a]), f"A at {frames()[a]}")
@@ -245,7 +253,7 @@ def main():
     # 9. Minimum size: a window that won't shrink below 900 px wide gets at
     # least that, and no tile overlaps another or leaves the screen.
     # On an empty workspace, so the user's own windows (and their minimums) don't count.
-    ctl("workspace", 9); time.sleep(0.5)
+    ctl("workspace", W3); time.sleep(0.5)
     h3, (m, m2, m3) = helper(3, f"{TMP}/h3.cmd", f"{TMP}/h3.log", extra=["--min", "900x400"])
     wait(lambda: all(registered(w) for w in (m, m2, m3)), 5)
     def min_ok():
@@ -262,7 +270,7 @@ def main():
     for w in (m, m2, m3): ctl("close", w)
     time.sleep(0.6)
     open(f"{TMP}/h3.cmd", "a").write("stop\n")
-    ctl("workspace", 1); time.sleep(0.5)
+    ctl("workspace", W1); time.sleep(0.5)
 
     # Clean up: close test windows by id, stop the helpers.
     for w in (a, b, c): ctl("close", w)
@@ -281,5 +289,20 @@ def main():
     print(f"daemon log: {LOG}")
     sys.exit(1 if failed else 0)
 
+def cleanup():
+    """Whatever happened: close every test window by id, stop the helpers,
+    go back to workspace 1, and leave the user's Miter running."""
+    for cmdfile, logfile in HELPERS:
+        if os.path.exists(logfile):
+            for w in re.findall(r"WIN idx=\d+ wid=(\d+)", open(logfile).read()): ctl("close", w)
+    time.sleep(0.6)
+    for cmdfile, _ in HELPERS: open(cmdfile, "a").write("stop\n")
+    time.sleep(0.6)
+    ctl("workspace", 1); ctl("ffm", "on")
+    daemon.restore_user_daemon()
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        cleanup()

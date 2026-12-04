@@ -24,6 +24,7 @@ enum Command {
     case swallow                  // consume the key, do nothing
     case focusDisplay(Direction)
     case cycleLayout
+    case setLayout(LayoutMode)
     case toggleScratchpad
     case moveToScratchpad
     case toggleStack
@@ -58,7 +59,12 @@ enum Command {
         case "togglesplit": self = .toggleSplit
         case "stack": self = .toggleStack
         case "display": guard let d = dir(1) else { return nil }; self = .focusDisplay(d)
-        case "layout": self = .cycleLayout
+        case "layout":   // layout [dwindle|master]: cycle, or set
+            switch p.count > 1 ? p[1] : "" {
+            case "dwindle": self = .setLayout(.dwindle)
+            case "master": self = .setLayout(.master)
+            default: self = .cycleLayout
+            }
         case "scratchpad": self = .toggleScratchpad
         case "toscratch": self = .moveToScratchpad
         case "join": guard let d = dir(1) else { return nil }; self = .join(d)
@@ -242,6 +248,12 @@ final class WindowManager {
         }
 
         for a in NSWorkspace.shared.runningApplications { addApp(a) }
+        // Floating windows (dialogs) may be behind the tiles when Miter starts;
+        // once the apps have reported their windows, put them in front.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, let f = self.focused, let m = self.windows[f], !m.floating else { return }
+            self.raiseFloating(on: m.display)
+        }
     }
 
     nonisolated private static func pid(_ n: Notification) -> pid_t? {
@@ -1205,10 +1217,12 @@ final class WindowManager {
                 what = "focus display \(target.id) (empty)"
             }
 
-        case .cycleLayout:
+        case .cycleLayout, .setLayout:
             guard let d = commandDisplay(), let set = spaces[d] else { break }
-            set.modes[set.active] = set.modes[set.active] == .dwindle ? .master : .dwindle
+            if case .setLayout(let mode) = command { set.modes[set.active] = mode }
+            else { set.modes[set.active] = set.modes[set.active] == .dwindle ? .master : .dwindle }
             layout([d])
+            stateChanged()
             what = "layout → \(set.modes[set.active] == .master ? "master-stack" : "dwindle")"
 
         case .moveToScratchpad:

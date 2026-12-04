@@ -52,7 +52,7 @@ try:
 
     # An app that "closes" a window by hiding it (Shapr3D): no AX destroyed
     # event, but the neighbour must still take the space.
-    daemon.ctl("workspace", 1); time.sleep(0.5)
+    daemon.ctl("workspace", 9); time.sleep(0.5)
     open(cmd, "a").write("stop\n"); time.sleep(0.8)
     cmd2 = f"{TMP}/h2.cmd"; open(cmd2, "w").close()
     subprocess.Popen([f"{HERE}/helper", "2", cmd2], stdout=open(f"{TMP}/h2.log", "w"), stderr=subprocess.STDOUT)

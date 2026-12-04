@@ -28,9 +28,15 @@ def running():
     return subprocess.run(["pgrep", "-f", re.escape(BIN)], capture_output=True, text=True).stdout.strip()
 
 
-def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True):
+# Test daemons start on this workspace (empty by convention), so test windows
+# never squeeze, swap or stack the user's windows on workspace 1.
+TEST_WORKSPACE = 9
+
+
+def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=TEST_WORKSPACE):
     """Start the app logging to `log`; True once it's managing windows.
-    Test daemons allow `ctl exec` of wmtool (posting input); the user's don't."""
+    Test daemons allow `ctl exec` of wmtool (posting input) and start on
+    TEST_WORKSPACE (workspace=None to stay put); the user's daemon does neither."""
     start_at = os.path.getsize(log) if os.path.exists(log) else 0
     args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else []) + list(extra)
     if allow_wmtool:
@@ -42,6 +48,8 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True):
             with open(log) as f:
                 f.seek(start_at)
                 if "Miter running" in f.read():
+                    if allow_wmtool and workspace:
+                        ctl("workspace", workspace); ctl("layout", "dwindle"); time.sleep(0.4)
                     return True
         time.sleep(0.1)
     return False
@@ -61,6 +69,8 @@ AGENT = os.path.expanduser("~/Library/LaunchAgents/dev.miter.plist")
 def restore_user_daemon():
     """Leave one quiet daemon running, as the user runs it: the login item
     (launchd) if it's installed, else the app started directly."""
+    if running():
+        ctl("workspace", 1); time.sleep(0.3)        # back to the user's workspace
     stop()
     if os.path.exists(AGENT):
         subprocess.run([BIN, "service", "start"], capture_output=True)

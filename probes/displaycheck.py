@@ -65,7 +65,7 @@ d1, d2 = sorted(ds)
 user_before = frames()
 
 daemon.stop()
-assert daemon.start(LOG), "daemon didn't start"
+assert daemon.start(LOG, workspace=None), "daemon didn't start"
 helpers = []
 def helper(n, at, tag):
     cmd, log = f"{TMP}/{tag}.cmd", f"{TMP}/{tag}.log"
