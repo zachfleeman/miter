@@ -14,7 +14,7 @@ As an app (menu bar only), started at login:
 Or just start it: `open -n build/Miter.app --args --log ~/Library/Logs/miter.log [--verbose]`.
 
 The app needs its own Accessibility permission (System Settings → Privacy &
-Security → Accessibility → miter); it asks on first start and waits. It's
+Security → Accessibility → Miter); it asks on first start and waits. It's
 signed with the local "macwm local signing" identity when that's in the
 keychain, so the permission survives rebuilds (ad hoc otherwise, and macOS
 drops the permission on every rebuild). Stop any other tiling WM's login item
@@ -74,14 +74,26 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
   `stack_offset` so every edge stays visible; the focused one is in front.
   Navigation and focus-follows-mouse treat a stack as one tile.
 - **Border:** Omarchy's cyan → green outline around the focused window. While
-  that window animates it fades out (20 ms) and fades back in around where it
-  lands (180 ms): a border drawn by another process can't keep pace with it.
+  that window animates, or is dragged with the mouse, it fades out (20 ms) and
+  fades back in around where the window ends up (180 ms): a border drawn by
+  another process can't keep pace with it. Floating windows in front of the
+  focused window cover it, as in Hyprland (they're cut out of the outline).
 - **Master-stack layout** per workspace (`cycle_layout`): one master on the
   left, the rest stacked on the right; resize changes the master width.
 - **Scratchpad:** `move_to_scratchpad` hides a window there; `toggle_scratchpad`
   shows it centred over the current workspace and hides it again.
 - **Focus follows mouse**, ignoring menus, popovers and notification overlays;
   floating windows are reachable by mouse and by directional focus.
+- **Floating windows stay in front of the tiles**, as in Hyprland: when a tile
+  is focused (by key, mouse, click or Cmd+Tab) and covers another app's
+  floating window, Miter brings the floating window back in front (~35 ms
+  after a click). Floating windows of the *same* app as the focused window
+  can't stay in front of it (macOS keeps an app's key window above its others).
+- **Dialogs and file pickers** (Open/Save panels, alerts) are managed as
+  floating windows: in front of the tiles, focusable, never tiled.
+- **Closing a window** keeps you on your workspace (macOS activating the app's
+  next window elsewhere doesn't pull you there), including apps that "close"
+  by hiding the window and reopen the same one (Bear, Shapr3D).
 - **Minimum sizes:** a window that won't shrink below some size (Music) gets at
   least that, from its neighbours; every tile keeps at least 150×100.
 - **Fullscreen** (native) toggles both ways; the window returns to its tile.
@@ -92,9 +104,12 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
 
 ## Control from the shell
     miter ctl focus left | swap right | togglesplit | float | close [<wid>]
-    miter ctl stack | join left | unjoin | display right | layout | scratchpad | toscratch
+    miter ctl stack | join left | unjoin | display right | layout [dwindle|master] | scratchpad | toscratch
     miter ctl workspace 3 | move 2 [nofollow] | nextws [skip] | prevws | lastws
     miter ctl newwindow <app> | retile | reload | dump | quit
+
+`dump` prints the layout, the border's cut-outs with a self-check, and how
+late keys reach Miter (hardware and synthetic, from the event's timestamp).
 
 `miter ctl exec` is refused unless miter was started with `--allow-exec <path>`
 for that program (otherwise any local program could run things with miter's
@@ -104,9 +119,16 @@ Accessibility permission); `exec` bindings in the config are unaffected.
     swift test                         # layout core
     caffeinate -di python3 probes/regress.py   # the app, end to end (test windows only)
 
-Also in `probes/`: `bordercheck`, `displaycheck` (two displays), `floatcheck`,
-`fullscreencheck`, `restartcheck`, `axglitchcheck`, `bench` (miter only). They
-build and run build/Miter.app; input is posted through it (`probes/daemon.py`).
+Also in `probes/`: `bordercheck`, `closecheck`, `dialogcheck`, `displaycheck`
+(two displays), `dropcheck` (guided display unplug), `floatcheck`,
+`fullscreencheck`, `holecheck`, `launchcheck`, `restartcheck`, `rulecheck`,
+`samefocuscheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
+build/Miter.app on empty workspaces (9; regress uses 8–10), so the user's
+windows are never moved, and put the login item back when done. Input is
+posted through the app (`probes/daemon.py`; Claude Code's own process isn't
+Accessibility-trusted). `MITER_APP=<path>` runs another build, e.g. to bisect.
+Experiments: `focusexp.py`, `hopexp.py` (Miter as `--exec-host`, managing
+nothing). Keep the display awake: `caffeinate -di`.
 
 ## Not yet
 Unplugging a display mid-session (the return path) hasn't been tested.

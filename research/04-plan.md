@@ -43,3 +43,16 @@ Untested: a display dropping out and coming back; starting via launchd.
 Known: only fullscreen entered with miter's key returns to its old tile
 (the green button's window comes back as a new tile); starting miter while a
 fullscreen Space is showing records that Space as home.
+
+## Since (2026-12-03, later)
+Renamed to Miter; login item dev.miter (launchd start verified). Workspace
+rules, restricted `ctl exec`, floating windows kept in front (with no-raise
+focus, Fable's same-app key-change route and a faster hop), border fades
+during drags and is covered by floating windows, dialogs/file pickers managed
+as floating, close/reopen fixes for apps that hide windows (Bear, Shapr3D),
+a focus latency regression bisected and fixed (~13 ms), key delivery
+measured (0.1 ms for posted keys; the old 14 ms note was wrong).
+Still open: display unplug/return untested (probes/dropcheck.py, needs two
+displays); green-button fullscreen returns as a new tile; apps slower than
+5 s to show a normal window; same-app floating windows can't stay in front;
+the benchmark measures only Miter (keys are posted through it).
