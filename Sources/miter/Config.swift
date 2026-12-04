@@ -172,8 +172,8 @@ struct KeyBinding {
 struct Config {
     var innerGap = 10.0
     var outerGap = 10.0
-    var focusFollowsMouse = true
-    var keepFloatingOnTop = true   // bring floating windows back in front of a focused tile
+    var focusFollowsMouse = false
+    var keepFloatingOnTop = false  // bring floating windows back in front of a focused tile
     var workspaceCount = 10
     var backAndForth = false      // switching to the showing workspace goes to the previous one
     var wrapWorkspaces = true

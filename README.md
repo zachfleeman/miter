@@ -44,7 +44,7 @@ floating windows, bringing those forward), `toggle_fullscreen_within_gaps`, `tog
 `new_window` (miter: press File › New Window in an app, e.g.
 `{ new_window = "default_browser" }`), `exec`, `swallow`, `reload_config`.
 
-Settings: `focus_follows_mouse`, `keep_floating_on_top` (miter, default true),
+Settings: `focus_follows_mouse` (default false), `keep_floating_on_top` (miter, default false),
 `animate`, `animation_duration`, inner/outer
 gaps, `stack_offset`, `[settings.border]` (`enabled`, `width`, `radius`),
 `default_workspace_count`, `workspace_names`, `workspace_auto_back_and_forth`,
@@ -86,18 +86,20 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
   left, the rest stacked on the right; resize changes the master width.
 - **Scratchpad:** `move_to_scratchpad` hides a window there; `toggle_scratchpad`
   shows it centred over the current workspace and hides it again.
-- **Focus follows mouse**, ignoring menus, popovers and notification overlays;
+- **Focus follows mouse** (`focus_follows_mouse = true`; off by default), ignoring menus, popovers and notification overlays;
   floating windows are reachable by mouse and by directional focus.
-- **Floating windows stay in front of the tiles**, as in Hyprland: when a tile
+- **Floating windows can stay in front of the tiles** (`keep_floating_on_top =
+  true`; off by default), as in Hyprland: when a tile
   is focused (by key, mouse, click or Cmd+Tab) and covers another app's
   floating window, Miter brings the floating window back in front (~35 ms
   after a click). Floating windows of the *same* app as the focused window
   can't stay in front of it (macOS keeps an app's key window above its others).
-  `keep_floating_on_top = false` turns this off (simpler, plainer focus: tiles
-  are focused the ordinary way and may cover floating windows); then
-  `toggle_focus_floating` (e.g. Super+Shift+Space) brings them forward.
+  Off (the default), focus is simpler and plainer: tiles are focused the
+  ordinary way and may cover floating windows, and `toggle_focus_floating`
+  (e.g. Super+Shift+Space) brings them forward.
 - **Dialogs and file pickers** (Open/Save panels, alerts) are managed as
-  floating windows: in front of the tiles, focusable, never tiled.
+  floating windows: focusable, never tiled (kept in front only with
+  `keep_floating_on_top`).
 - **Closing a window** keeps you on your workspace (macOS activating the app's
   next window elsewhere doesn't pull you there), including apps that "close"
   by hiding the window and reopen the same one (Bear, Shapr3D).
