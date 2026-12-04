@@ -34,7 +34,8 @@ those keys keep working in apps. Reload with `reload_config` or
 Super (`--mod alt` for Option).
 
 Actions: `move_focus`, `move_node`, `close_window`, `toggle_orientation`,
-`toggle_window_floating`, `toggle_fullscreen_within_gaps`, `toggle_fullscreen`,
+`toggle_window_floating`, `toggle_focus_floating` (miter: between the tiles and the
+floating windows, bringing those forward), `toggle_fullscreen_within_gaps`, `toggle_fullscreen`,
 `next_window` / `prev_window`, `resize_window_by` / `_grow` / `_shrink`,
 `switch_to_workspace`, `move_window_to_workspace` (`follow` true/false),
 `next_workspace` / `prev_workspace` (`= true` skips empty ones),
@@ -43,7 +44,8 @@ Actions: `move_focus`, `move_node`, `close_window`, `toggle_orientation`,
 `new_window` (miter: press File › New Window in an app, e.g.
 `{ new_window = "default_browser" }`), `exec`, `swallow`, `reload_config`.
 
-Settings: `focus_follows_mouse`, `animate`, `animation_duration`, inner/outer
+Settings: `focus_follows_mouse`, `keep_floating_on_top` (miter, default true),
+`animate`, `animation_duration`, inner/outer
 gaps, `stack_offset`, `[settings.border]` (`enabled`, `width`, `radius`),
 `default_workspace_count`, `workspace_names`, `workspace_auto_back_and_forth`,
 `prevent_wrapping`.
@@ -91,6 +93,9 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
   floating window, Miter brings the floating window back in front (~35 ms
   after a click). Floating windows of the *same* app as the focused window
   can't stay in front of it (macOS keeps an app's key window above its others).
+  `keep_floating_on_top = false` turns this off (simpler, plainer focus: tiles
+  are focused the ordinary way and may cover floating windows); then
+  `toggle_focus_floating` (e.g. Super+Shift+Space) brings them forward.
 - **Dialogs and file pickers** (Open/Save panels, alerts) are managed as
   floating windows: in front of the tiles, focusable, never tiled.
 - **Closing a window** keeps you on your workspace (macOS activating the app's
@@ -124,7 +129,7 @@ Accessibility permission); `exec` bindings in the config are unaffected.
 Also in `probes/`: `bordercheck`, `closecheck`, `dialogcheck`, `displaycheck`
 (two displays), `dropcheck` (guided display unplug), `floatcheck`,
 `fullscreencheck`, `holecheck`, `launchcheck`, `restartcheck`, `rulecheck`,
-`samefocuscheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
+`samefocuscheck`, `floatkeycheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
 build/Miter.app on empty workspaces (9; regress uses 8–10), so the user's
 windows are never moved, and put the login item back when done. Input is
 posted through the app (`probes/daemon.py`; Claude Code's own process isn't

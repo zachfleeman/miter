@@ -173,6 +173,7 @@ struct Config {
     var innerGap = 10.0
     var outerGap = 10.0
     var focusFollowsMouse = true
+    var keepFloatingOnTop = true   // bring floating windows back in front of a focused tile
     var workspaceCount = 10
     var backAndForth = false      // switching to the showing workspace goes to the previous one
     var wrapWorkspaces = true
@@ -221,6 +222,8 @@ struct Config {
             switch (section, key) {
             case ("settings", "focus_follows_mouse"):
                 c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
+            case ("settings", "keep_floating_on_top"):
+                c.keepFloatingOnTop = value.bool ?? c.keepFloatingOnTop
             case ("virtual_workspaces", "default_workspace_count"):
                 c.workspaceCount = Int(value.number ?? 10)
             case ("virtual_workspaces", "workspace_auto_back_and_forth"):
@@ -319,6 +322,7 @@ struct Config {
             case "close_window": return .close
             case "toggle_orientation": return .toggleSplit
             case "toggle_window_floating": return .toggleFloat
+            case "toggle_focus_floating": return .focusFloating
             case "toggle_fullscreen_within_gaps": return .zoom
             case "toggle_fullscreen": return .fullscreen
             case "next_window": return .cycle(forward: true)

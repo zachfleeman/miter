@@ -7,6 +7,7 @@ enum Command {
     case swap(Direction)
     case toggleSplit
     case toggleFloat
+    case focusFloating            // between the tiles and the floating windows (raising them)
     case zoom                     // fullscreen within gaps (Omarchy Super+Ctrl+F)
     case fullscreen               // native macOS fullscreen
     case close
@@ -71,6 +72,7 @@ enum Command {
         case "join": guard let d = dir(1) else { return nil }; self = .join(d)
         case "unjoin": self = .unjoin
         case "float": self = .toggleFloat
+        case "focusfloat": self = .focusFloating
         case "zoom": self = .zoom
         case "fullscreen": self = .fullscreen
         case "close":
@@ -149,8 +151,11 @@ final class WindowManager {
             guard let f = focused, let m = windows[f], m.workspace != WindowManager.scratchpad else { return }
             focusedDisplay = m.display
             if let set = spaces[m.display], m.workspace == set.active { set.lastFocused[m.workspace] = f }
+            if m.floating { lastFloating = f } else { lastTile = f }
         }
     }
+    private var lastFloating: WindowID?
+    private var lastTile: WindowID?
     private var focusedDisplay: CGDirectDisplayID?
     private var pendingRescan = Set<pid_t>()
     /// Asleep, locked, or the displays just changed: the WindowServer's
@@ -1135,6 +1140,9 @@ final class WindowManager {
             layout([m.display])
             what = "float \(f) → \(windows[f]?.floating == true ? "floating" : "tiled")"
 
+        case .focusFloating:
+            what = focusFloating()
+
         case .zoom:
             guard let f = focused, let m = windows[f], !m.floating else { break }
             zoomed[m.display] = zoomed[m.display] == f ? nil : f
@@ -1816,6 +1824,7 @@ final class WindowManager {
     /// raising its windows. Floating windows of the tile's own app can't stay
     /// in front of it (macOS keeps an app's key window above its others).
     private func raiseFloating(on display: CGDirectDisplayID) {
+        guard config.keepFloatingOnTop else { return }
         // The tile's own raise lands a moment after the focus call returns
         // (a click or Cmd+Tab raises it by itself). Watch the order off the
         // main thread and act the moment a floating window is behind it,
@@ -1831,6 +1840,35 @@ final class WindowManager {
             }
             DispatchQueue.main.async { self?.raiseFloatingNow(on: display) }
         }
+    }
+
+    /// Super+Shift+Space. From a tile: bring every floating window showing on
+    /// this display to the front and focus the one used last. From a floating
+    /// window: back to the tile used last.
+    private func focusFloating() -> String {
+        guard let d = focused.flatMap({ windows[$0]?.display }) ?? focusedDisplay else { return "focus floating: no display" }
+        if let f = focused, windows[f]?.floating == true {
+            let tiles = trees[d]?.windowIDs ?? []
+            guard let back = lastTile.flatMap({ tiles.contains($0) ? $0 : nil }) ?? tiles.first else { return "focus tile: none" }
+            focus(back)
+            return "focus tile \(back)"
+        }
+        var floats = windows.filter { $0.value.floating && $0.value.display == d && isShowing($0.value) }.map(\.key)
+        guard !floats.isEmpty else { return "focus floating: none showing" }
+        // Front to back as they are now, the last-used one at the end (focused last, so on top).
+        let order = WindowManager.onScreenOrder()
+        floats.sort { (order.firstIndex(of: $0) ?? .max) > (order.firstIndex(of: $1) ?? .max) }
+        if let l = lastFloating, let i = floats.firstIndex(of: l) { floats.append(floats.remove(at: i)) }
+        let target = floats.removeLast()
+        func next(_ rest: ArraySlice<WindowID>) {
+            guard let wid = rest.first, let m = windows[wid] else { focus(target); return }
+            workers[m.pid]?.focus(wid, raise: true) { [weak self] in
+                guard self != nil else { return }
+                next(rest.dropFirst())
+            }
+        }
+        next(floats[...])
+        return "focus floating \(target)" + (floats.isEmpty ? "" : " (raised \(floats.count) more)")
     }
 
     /// Is `a` in front of `b` (WindowServer order)? Safe off the main thread.
@@ -1943,7 +1981,7 @@ final class WindowManager {
     /// focused without being raised (tiles don't overlap; raising one would
     /// only put it over that floating window).
     private func otherAppFloating(on display: CGDirectDisplayID, than pid: pid_t) -> Bool {
-        windows.contains { $0.value.floating && $0.value.display == display && $0.value.pid != pid && isShowing($0.value) }
+        config.keepFloatingOnTop && windows.contains { $0.value.floating && $0.value.display == display && $0.value.pid != pid && isShowing($0.value) }
     }
 
     /// Normal-layer windows on screen, front to back.

@@ -33,11 +33,35 @@ def running():
 TEST_WORKSPACE = 9
 
 
-def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=TEST_WORKSPACE):
+USER_CONFIG = os.path.expanduser("~/.config/miter/config.toml")
+# Settings the tests rely on, whatever the user's config says.
+TEST_SETTINGS = {"keep_floating_on_top": "true"}
+
+
+def test_config(log, settings):
+    """The user's config with [settings] entries replaced; written next to the log."""
+    text = open(USER_CONFIG).read() if os.path.exists(USER_CONFIG) else "[settings]\n"
+    if "[settings]" not in text:
+        text = "[settings]\n" + text
+    for k, v in settings.items():
+        line = f"{k} = {v}"
+        text, n = re.subn(rf"(?m)^{re.escape(k)}\s*=.*$", line, text)
+        if not n:
+            text = text.replace("[settings]\n", f"[settings]\n{line}\n", 1)
+    path = os.path.join(os.path.dirname(os.path.abspath(log)), "test-config.toml")
+    open(path, "w").write(text)
+    return path
+
+
+def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=TEST_WORKSPACE, settings=None):
     """Start the app logging to `log`; True once it's managing windows.
     Test daemons allow `ctl exec` of wmtool (posting input) and start on
-    TEST_WORKSPACE (workspace=None to stay put); the user's daemon does neither."""
+    TEST_WORKSPACE (workspace=None to stay put); the user's daemon does neither.
+    They use the user's config with TEST_SETTINGS (and `settings`) applied,
+    unless `extra` names a --config."""
     start_at = os.path.getsize(log) if os.path.exists(log) else 0
+    if "--config" not in extra:
+        extra = list(extra) + ["--config", test_config(log, {**TEST_SETTINGS, **(settings or {})})]
     args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else []) + list(extra)
     if allow_wmtool:
         args += ["--allow-exec", WM]
