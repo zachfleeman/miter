@@ -8,15 +8,48 @@ final class StatusBar: NSObject {
     /// Workspaces 1…N always shown, empty or not.
     var persistent = 0 { didSet { if persistent != oldValue, let l = last { last = nil; show(active: l.active, occupied: l.occupied) } } }
 
+    /// Right-click menu (left-click on a number switches to that workspace).
+    private var menu = NSMenu()
+    private var tiling = false
+    /// Each shown number's x-range within the title, and its workspace (0-based).
+    private var segments: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
+
     /// Starts showing the glyph (not tiling yet); `setTiling(true)` switches to the numbers.
     override init() {
         super.init()
+        item.button?.target = self
+        item.button?.action = #selector(clicked)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         setTiling(false)
+    }
+
+    @objc private func clicked() {
+        guard let button = item.button, let e = NSApp.currentEvent else { return }
+        let wantsMenu = e.type == .rightMouseUp || e.modifierFlags.contains(.control) || !tiling
+        // Where the pointer is, in the button (an event's own location may not be in this window).
+        guard !wantsMenu, let win = button.window,
+              let ws = workspace(at: button.convert(win.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil).x) else { return popMenu() }
+        manager.run(.switchWorkspace(ws))
+    }
+
+    /// The workspace whose number is at `x` in the button (nearest, within the gaps).
+    private func workspace(at x: CGFloat) -> Int? {
+        guard let button = item.button, !segments.isEmpty else { return nil }
+        let left = (button.bounds.width - button.attributedTitle.size().width) / 2
+        let t = x - left
+        return segments.min { abs(($0.x0 + $0.x1) / 2 - t) < abs(($1.x0 + $1.x1) / 2 - t) }?.ws
+    }
+
+    private func popMenu() {
+        item.menu = menu
+        item.button?.performClick(nil)
+        item.menu = nil
     }
 
     /// Tiling: the workspace numbers and the full menu. Not tiling (waiting for or
     /// lost Accessibility permission): the glyph, and a menu that says why.
     func setTiling(_ on: Bool) {
+        tiling = on
         let menu = NSMenu()
         if on {
             menu.addItem(withTitle: "Settings…", action: #selector(settings), keyEquivalent: ",").target = self
@@ -36,7 +69,9 @@ final class StatusBar: NSObject {
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Miter", action: #selector(quit), keyEquivalent: "").target = self
-        item.menu = menu
+        self.menu = menu
+        item.menu = nil
+        segments = []
         if on { show(active: 0, occupied: []) }
     }
 
@@ -48,14 +83,18 @@ final class StatusBar: NSObject {
         let shown = Set(occupied).union([active]).union(0..<persistent).sorted()
         let full = Set(occupied)
         let title = NSMutableAttributedString()
+        var segs: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
         for (n, i) in shown.enumerated() {
             if n > 0 { title.append(NSAttributedString(string: " ")) }
             let isActive = i == active
+            let start = title.size().width
             title.append(NSAttributedString(string: "\(i + 1)", attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: isActive ? .bold : .regular),
                 .foregroundColor: isActive ? NSColor.labelColor : full.contains(i) ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
             ]))
+            segs.append((start, title.size().width, i))
         }
+        segments = segs
         item.button?.attributedTitle = title
     }
 
@@ -82,7 +121,15 @@ final class StatusBar: NSObject {
     @objc private func retile() { manager.run(.retile) }
     /// For `dump`: what the menu bar shows.
     var summary: String {
-        item.button?.image != nil ? "glyph (not tiling)" : "\"\(item.button?.attributedTitle.string ?? "")\""
+        guard item.button?.image == nil, let button = item.button, let win = button.window else { return "glyph (not tiling)" }
+        // Each number's centre in screen coordinates (top-left origin), for tests that click it.
+        let left = (button.bounds.width - button.attributedTitle.size().width) / 2
+        let primary = NSScreen.screens.first?.frame.height ?? 0
+        let spots = segments.map { s -> String in
+            let p = win.convertPoint(toScreen: button.convert(NSPoint(x: left + (s.x0 + s.x1) / 2, y: button.bounds.midY), to: nil))
+            return "\(s.ws + 1)@\(Int(p.x)),\(Int(primary - p.y))"
+        }
+        return "\"\(button.attributedTitle.string)\" " + spots.joined(separator: " ")
     }
 
     @objc private func quit() { if manager == nil { exit(0) } else { manager.run(.quit) } }

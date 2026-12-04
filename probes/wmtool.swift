@@ -150,6 +150,13 @@ case "releasemods":   // post 'key up' for every modifier, so none stays held sy
     }
     print(String(CGEventSource.flagsState(.hidSystemState).rawValue, radix: 16))
 
+case "rightclick":   // rightclick <x> <y>
+    let p = CGPoint(x: n[0], y: n[1])
+    post(.mouseMoved, p); usleep(30000)
+    CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: p, mouseButton: .right)!.post(tap: .cghidEventTap)
+    usleep(40000)
+    CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: p, mouseButton: .right)!.post(tap: .cghidEventTap)
+
 case "click":   // click <x> <y>: a real left click there (macOS raises the window under it)
     let p = CGPoint(x: n[0], y: n[1])
     post(.mouseMoved, p); usleep(30000)
