@@ -39,6 +39,7 @@ enum Command {
     case openSettings
     case closeSettings
     case rule([String])
+    case key([String])
     case snapshotSettings(pane: String, path: String)
     case setConfig(section: String, key: String, value: String)   // through the file, as the settings window does
     case simulateScreen(Bool)    // tests: pretend the screen slept / woke
@@ -108,6 +109,7 @@ enum Command {
         case "reload": self = .reload
         case "dump": self = .dump
         case "rule": self = .rule(Array(p.dropFirst()))
+        case "key": self = .key(Array(p.dropFirst()))
         case "settings":
             if p.count > 3, p[1] == "snapshot" { self = .snapshotSettings(pane: p[2], path: p[3]) }
             else { self = p.count > 1 && p[1] == "close" ? .closeSettings : .openSettings }
@@ -218,6 +220,7 @@ final class WindowManager {
     var onOpenSettings: (() -> Void)?
     var onCloseSettings: (() -> Void)?
     var onRule: (([String]) -> Void)?
+    var onKey: (([String]) -> Void)?
     var onSnapshotSettings: ((String, String) -> Void)?
     /// The config file as last loaded (modification time and size): the
     /// watcher reloads when it changes, whoever changed it.
@@ -1462,6 +1465,10 @@ final class WindowManager {
         case .snapshotSettings(let pane, let path):
             onSnapshotSettings?(pane, path)
             what = "settings snapshot \(pane) → \(path)"
+
+        case .key(let args):
+            onKey?(args)
+            what = "key \(args.joined(separator: " "))"
 
         case .rule(let args):
             onRule?(args)

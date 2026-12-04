@@ -311,7 +311,14 @@ struct Config {
         return (key, mods)
     }
 
-    private static let keyCodes: [String: Int] = {
+    /// The config's name for a key code (the first spelling, e.g. "return" over "enter").
+    static func keyName(_ code: Int) -> String? {
+        let preferred = ["return", "escape", "backspace", "delete"]
+        let names = keyCodes.filter { $0.value == code }.map(\.key)
+        return names.first { preferred.contains($0) } ?? names.sorted().first
+    }
+
+    static let keyCodes: [String: Int] = {
         var m: [String: Int] = [
             "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D, "e": kVK_ANSI_E,
             "f": kVK_ANSI_F, "g": kVK_ANSI_G, "h": kVK_ANSI_H, "i": kVK_ANSI_I, "j": kVK_ANSI_J,
@@ -378,8 +385,16 @@ extension Config {
 enum ConfigFile {
     @discardableResult
     static func set(_ changes: [(section: String, key: String, value: TOMLEdit.Value)], in path: String) -> Bool {
+        edit(path) { text in
+            for c in changes { text = TOMLEdit.set(text, section: c.section, key: c.key, to: c.value) }
+        }
+    }
+
+    /// Any change to the file's text, written in place.
+    @discardableResult
+    static func edit(_ path: String, _ change: (inout String) -> Void) -> Bool {
         var text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-        for c in changes { text = TOMLEdit.set(text, section: c.section, key: c.key, to: c.value) }
+        change(&text)
         do {
             try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
             try text.write(toFile: path, atomically: false, encoding: .utf8)

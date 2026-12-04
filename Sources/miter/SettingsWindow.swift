@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import ConfigText
 import LayoutCore
 import SwiftUI
@@ -52,8 +53,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// Debug (`ctl settings snapshot <pane> <file.png>`): render this window's
     /// own content to an image, to check the layout. Only Miter's window is
     /// drawn; nothing is read from the screen.
-    func snapshot(pane: SettingsPane, to path: String, config: Config, editRule: Int? = nil) {
+    func snapshot(pane: SettingsPane, to path: String, config: Config, editRule: Int? = nil, editKey: Int? = nil) {
         show(config: config, pane: pane)
+        if let editKey, editKey < config.rawKeys.count {
+            model.editingKey = KeyDraft(original: config.rawKeys[editKey].combo, value: config.rawKeys[editKey].value)
+        }
         if let editRule {
             model.editingRule = editRule < config.rawAppRules.count ? RuleDraft(index: editRule, config.rawAppRules[editRule].table ?? [:]) : RuleDraft(index: nil, [:])
         }
@@ -64,6 +68,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             view.cacheDisplay(in: view.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
             if editRule != nil { self?.model.editingRule = nil }
+            if editKey != nil { self?.model.editingKey = nil }
         }
     }
 
@@ -178,6 +183,33 @@ final class SettingsModel: ObservableObject {
     func bool(_ section: String, _ key: String, _ get: KeyPath<Config, Bool>, inverted: Bool = false) -> Binding<Bool> {
         Binding(get: { [unowned self] in self.config[keyPath: get] },
                 set: { [unowned self] in self.set(section, key, .bool($0 != inverted)) })
+    }
+
+    /// The shortcut being edited (nil: none; a draft with no original: new).
+    @Published var editingKey: KeyDraft?
+
+    /// Save a shortcut: replaces the one it was (if its keys changed) and any
+    /// other entry for the same keys, keeping everything else in [keys].
+    func saveKey(original: String?, combo: String, value: TOMLEdit.Value) {
+        let others = config.rawKeys.map(\.combo).filter { $0 != original && $0 != combo && KeyCombo.same($0, combo) }
+        let ok = ConfigFile.edit(config.file) { text in
+            if let original, original != combo {
+                // Keep its place in the file: write the new value under the old
+                // keys, then rename that one line.
+                text = TOMLEdit.set(text, section: "keys", key: original, to: value)
+                text = text.replacingOccurrences(of: TOMLEdit.key(original) + " = " + value.toml,
+                                                 with: TOMLEdit.key(combo) + " = " + value.toml)
+                text = TOMLEdit.remove(text, section: "keys", key: original)     // only if the rename didn't happen
+            } else {
+                text = TOMLEdit.set(text, section: "keys", key: combo, to: value)
+            }
+            for o in others { text = TOMLEdit.remove(text, section: "keys", key: o) }
+        }
+        if ok { error = nil; manager.run(.reload) } else { error = "Couldn't write \(config.file)" }
+    }
+
+    func deleteKey(_ combo: String) {
+        if ConfigFile.edit(config.file, { $0 = TOMLEdit.remove($0, section: "keys", key: combo) }) { manager.run(.reload) }
     }
 
     /// App rules: the file's app_rules array, rewritten one rule per line
@@ -462,7 +494,7 @@ private struct KeysPane: View {
 
     var body: some View {
         let rows = model.config.rawKeys.filter {
-            search.isEmpty || $0.combo.localizedCaseInsensitiveContains(search) || describeAction($0.value).localizedCaseInsensitiveContains(search)
+            search.isEmpty || $0.combo.localizedCaseInsensitiveContains(search) || summary($0.value).localizedCaseInsensitiveContains(search)
         }
         Form {
             ForEach(KeyGroup.allCases, id: \.self) { group in
@@ -470,10 +502,19 @@ private struct KeysPane: View {
                 if !inGroup.isEmpty {
                     Section(group.title) {
                         ForEach(Array(inGroup.enumerated()), id: \.offset) { _, row in
-                            LabeledContent {
-                                Text(describeAction(row.value)).foregroundStyle(.secondary)
-                            } label: {
-                                ShortcutLabel(combo: row.combo)
+                            Button { model.editingKey = KeyDraft(original: row.combo, value: row.value) } label: {
+                                HStack {
+                                    ShortcutLabel(combo: row.combo)
+                                    Spacer()
+                                    Text(summary(row.value)).foregroundStyle(.secondary)
+                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Edit…") { model.editingKey = KeyDraft(original: row.combo, value: row.value) }
+                                Button("Delete", role: .destructive) { model.deleteKey(row.combo) }
                             }
                         }
                     }
@@ -481,11 +522,210 @@ private struct KeysPane: View {
             }
             Section {
             } footer: {
-                Text("\(model.config.rawKeys.count) shortcuts. They're edited in the config file for now.").font(.caption).foregroundStyle(.secondary)
+                Text("\(model.config.rawKeys.count) shortcuts, in [keys] of the config file. Click one to change it.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
         .searchable(text: $search, placement: .toolbar, prompt: "Search shortcuts")
+        .toolbar {
+            Button { model.editingKey = KeyDraft(original: nil, value: nil) } label: { Label("Add Shortcut", systemImage: "plus") }
+                .help("Add a shortcut")
+        }
+        .sheet(item: $model.editingKey) { draft in
+            KeyEditor(draft: draft, model: model)
+        }
+    }
+
+    private func summary(_ v: TOMLValue) -> String { KeyActionValue(v)?.summary ?? describeAction(v) }
+}
+
+/// A shortcut being edited. An action Miter doesn't know keeps its value.
+struct KeyDraft: Identifiable {
+    let id = UUID()
+    var original: String?
+    var combo: String
+    var action: KeyActionValue
+    var unknown: TOMLValue?
+
+    init(original: String?, value: TOMLValue?) {
+        self.original = original
+        combo = original ?? ""
+        if let value, let a = KeyActionValue(value) { action = a } else { action = KeyActionValue(); unknown = value }
+    }
+}
+
+private struct KeyEditor: View {
+    @State var draft: KeyDraft
+    @ObservedObject var model: SettingsModel
+
+    private var conflict: (combo: String, value: TOMLValue)? {
+        model.config.rawKeys.first { $0.combo != draft.original && !draft.combo.isEmpty && KeyCombo.same($0.combo, draft.combo) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(draft.original == nil ? "New Shortcut" : "Edit Shortcut").font(.headline)
+                Spacer()
+            }
+            .padding([.horizontal, .top], 20)
+            Form {
+                Section {
+                    LabeledContent("Keys") { ShortcutRecorder(combo: $draft.combo) }
+                    if let c = conflict {
+                        Label("Replaces \(c.combo): \(KeyActionValue(c.value)?.summary ?? describeAction(c.value))", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange).font(.callout)
+                    }
+                }
+                Section("Action") {
+                    if let u = draft.unknown {
+                        Text("This shortcut's action isn't one Miter runs (\(describeAction(u))). Choosing an action here replaces it.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Picker("Do", selection: Binding(get: { draft.action.name }, set: { draft.action.name = $0; draft.unknown = nil })) {
+                        ForEach(KeyGroup.allCases, id: \.self) { g in
+                            let actions = KeyAction.all.filter { KeyGroup(action: .string($0.name)) == g }
+                            if !actions.isEmpty {
+                                Section(g.title) { ForEach(actions) { Text($0.title).tag($0.name) } }
+                            }
+                        }
+                    }
+                    ArgEditor(value: $draft.action, workspaceCount: model.config.workspaceCount)
+                }
+            }
+            .formStyle(.grouped)
+            HStack {
+                if let o = draft.original {
+                    Button("Delete Shortcut", role: .destructive) { model.deleteKey(o); model.editingKey = nil }
+                }
+                Spacer()
+                Button("Cancel", role: .cancel) { model.editingKey = nil }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    model.saveKey(original: draft.original, combo: draft.combo, value: draft.action.toml)
+                    model.editingKey = nil
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(draft.combo.isEmpty || draft.unknown != nil && draft.original != nil && draft.combo == draft.original)
+            }
+            .padding(20)
+        }
+        .frame(width: 540, height: 500)
+    }
+}
+
+/// The argument controls for the chosen action.
+private struct ArgEditor: View {
+    @Binding var value: KeyActionValue
+    let workspaceCount: Int
+
+    var body: some View {
+        switch value.action?.arg ?? .none {
+        case .none:
+            EmptyView()
+        case .direction:
+            Picker("Direction", selection: $value.direction) {
+                Image(systemName: "arrow.left").tag("left")
+                Image(systemName: "arrow.down").tag("down")
+                Image(systemName: "arrow.up").tag("up")
+                Image(systemName: "arrow.right").tag("right")
+            }
+            .pickerStyle(.segmented)
+        case .workspace:
+            workspacePicker
+        case .moveToWorkspace:
+            workspacePicker
+            Toggle("Go there with it", isOn: $value.follow)
+        case .skipEmpty:
+            Toggle("Skip empty workspaces", isOn: $value.skipEmpty)
+        case .axis:
+            Picker("Direction", selection: $value.axis) {
+                Text("Horizontally").tag("horizontal")
+                Text("Vertically").tag("vertical")
+            }
+            .pickerStyle(.segmented)
+        case .amount:
+            Stepper(value: $value.amount, in: -400...400, step: 25) {
+                Text("By \(Int(value.amount)) px")
+            }
+        case .command:
+            TextField("Command", text: $value.command, prompt: Text("open -a \"Visual Studio Code\""))
+                .font(.body.monospaced())
+            Text("Runs as you'd type it in a shell, without the shell: a program and its arguments, quoted where they contain spaces.")
+                .font(.caption).foregroundStyle(.secondary)
+        case .app:
+            TextField("App", text: $value.app, prompt: Text("default_browser, or a bundle ID"))
+            Text("default_browser, or an app's bundle ID (e.g. com.mitchellh.ghostty). Miter presses its File › New Window.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var workspacePicker: some View {
+        Picker("Workspace", selection: $value.workspace) {
+            ForEach(0..<max(workspaceCount, value.workspace + 1), id: \.self) { Text("\($0 + 1)").tag($0) }
+        }
+    }
+}
+
+/// Click, then press the keys. Miter's own shortcuts are paused while it
+/// listens, so a bound combination is recorded rather than run.
+private struct ShortcutRecorder: View {
+    @Binding var combo: String
+    @State private var recording = false
+    @State private var monitor: Any?
+    @State private var hint: String?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button { recording ? stop() : start() } label: {
+                Group {
+                    if recording {
+                        Text(hint ?? "Press keys…").foregroundStyle(.secondary)
+                    } else if combo.isEmpty {
+                        Text("Record Shortcut").foregroundStyle(.secondary)
+                    } else {
+                        ShortcutLabel(combo: combo)
+                    }
+                }
+                .frame(minWidth: 160, minHeight: 22)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(recording ? Color.accentColor : Color.secondary.opacity(0.3), lineWidth: recording ? 2 : 1))
+            }
+            .buttonStyle(.plain)
+            if recording { Text("Esc cancels").font(.caption).foregroundStyle(.secondary) }
+        }
+        .onDisappear { stop() }
+    }
+
+    private func start() {
+        recording = true
+        hint = nil
+        Hotkeys.paused = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { e in
+            let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
+            if e.type == .flagsChanged {
+                hint = mods.isEmpty ? nil : ShortcutLabel.symbols(mods) + "…"
+                return e
+            }
+            if e.keyCode == UInt16(kVK_Escape) && mods.isEmpty { stop(); return nil }
+            let isFunctionKey = (122...135).contains(Int(e.keyCode)) || [96, 97, 98, 99, 100, 101, 103, 109, 111].contains(Int(e.keyCode))
+            if mods.isEmpty && !isFunctionKey { hint = "Add a modifier (⌘ ⌥ ⌃ ⇧)"; return nil }
+            if let text = KeyCombo.text(keyCode: Int(e.keyCode), flags: mods) {
+                combo = text
+                stop()
+            } else {
+                hint = "That key can't be used"
+            }
+            return nil
+        }
+    }
+
+    private func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        recording = false
+        Hotkeys.paused = false
     }
 }
 
@@ -857,6 +1097,9 @@ private struct ShortcutLabel: View {
             }
         }
     }
+    static func symbols(_ f: NSEvent.ModifierFlags) -> String {
+        (f.contains(.command) ? "⌘" : "") + (f.contains(.control) ? "⌃" : "") + (f.contains(.option) ? "⌥" : "") + (f.contains(.shift) ? "⇧" : "")
+    }
     static func symbol(_ part: String) -> String {
         switch part.lowercased() {
         case "meta", "cmd", "command", "super": "⌘"
@@ -871,6 +1114,17 @@ private struct ShortcutLabel: View {
         case "return", "enter": "↩"
         case "escape": "⎋"
         case "tab": "⇥"
+        case "minus": "-"
+        case "equal": "="
+        case "comma": ","
+        case "period": "."
+        case "slash": "/"
+        case "semicolon": ";"
+        case "quote": "'"
+        case "backslash": "\\"
+        case "grave": "`"
+        case "backspace": "⌫"
+        case "delete": "⌦"
         case "bracketleft": "["
         case "bracketright": "]"
         default: part.count == 1 ? part.uppercased() : part

@@ -21,6 +21,10 @@ final class Hotkeys {
 
     func update(_ bindings: [KeyBinding]) { self.bindings = bindings + [Hotkeys.emergencyQuit] }
 
+    /// While a shortcut is being recorded in Settings, keys reach it instead of
+    /// running their bindings (the emergency quit still works).
+    nonisolated(unsafe) static var paused = false
+
     func start() -> Bool {
         let me = Unmanaged.passUnretained(self).toOpaque()
         guard let keyTap = CGEvent.tapCreate(
@@ -78,6 +82,7 @@ final class Hotkeys {
         guard type == .keyDown else { return false }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
         let mods = event.flags.intersection(Hotkeys.relevant)
+        if Hotkeys.paused, !(key == Hotkeys.emergencyQuit.key && mods == Hotkeys.emergencyQuit.mods) { return false }
         guard let b = bindings.first(where: { $0.key == key && $0.mods == mods }) else { return false }
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         if !isRepeat { Hotkeys.recordDelivery(event.timestamp, posted: event.getIntegerValueField(.eventSourceUnixProcessID) != 0) }

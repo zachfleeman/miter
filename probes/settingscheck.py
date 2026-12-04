@@ -118,6 +118,30 @@ try:
     check("rule deleted: back to the rules there were", rules() == before_rules, f"{rules()[-1:]}")
     open(cmd2, "a").write("stop\n")
 
+    # Shortcuts, through the shortcut editor's save/delete (ctl key).
+    def keys_lines(): return [l for l in open(CONF).read().split("\n")]
+    before = keys_lines()
+    daemon.ctl("key", "set", "Meta+Ctrl+K", "move_focus", "left"); time.sleep(0.8)
+    after = keys_lines()
+    added = [l for l in after if l not in before]
+    check("shortcut added: one new line, nothing else changed",
+          added == ['"Meta + Ctrl + K" = { move_focus = "left" }'] and len(after) == len(before) + 1, f"{added}")
+    mark = len(log())
+    daemon.wmtool("press", 40, "cmd,ctrl"); time.sleep(0.5)
+    check("...and pressing it runs it", re.search(r"\] [0-9:.]+ focus left: ", log()[mark:]) is not None, log()[mark:][-300:])
+    daemon.ctl("key", "set", "Meta+Ctrl+K", "switch_to_workspace", "3"); time.sleep(0.8)
+    now = keys_lines()
+    check("changed: the same line, new action", now.index('"Meta + Ctrl + K" = { switch_to_workspace = 2 }') == after.index(added[0])
+          and len(now) == len(after), f"{[l for l in now if 'Ctrl + K' in l]}")
+    w_line = next(i for i, l in enumerate(now) if l.startswith('"Meta + W"'))
+    daemon.ctl("key", "set", "cmd+w", "toggle_stack"); time.sleep(0.8)
+    now2 = keys_lines()
+    check("an existing shortcut given a new action is replaced where it was",
+          now2[w_line] == '"Meta + W" = "toggle_stack"' and len(now2) == len(now), now2[w_line])
+    daemon.ctl("key", "set", "cmd+w", "close_window"); time.sleep(0.6)
+    daemon.ctl("key", "delete", "Meta+Ctrl+K"); time.sleep(0.8)
+    check("deleted: the file's shortcuts are as they were", keys_lines() == before)
+
     mark = len(log())
     daemon.ctl("settings"); time.sleep(1.2)
     layer0 = [w for w in owned() if w[1] == "0" and float(w[2]) > 0]

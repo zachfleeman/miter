@@ -117,6 +117,29 @@ hotkeys = keys
 manager.onConfigReload = { keys.update($0.bindings); SettingsWindow.shared.refresh($0) }
 manager.onOpenSettings = { SettingsWindow.shared.show(config: manager.config) }
 manager.onCloseSettings = { SettingsWindow.shared.close() }
+manager.onKey = { args in
+    // ctl key set <Meta+Shift+K> <action> [arg] | ctl key delete <combo>: the shortcut editor's save and delete.
+    let m = SettingsWindow.shared.model
+    m.refresh(manager.config)
+    guard args.count > 1, let combo = KeyCombo.normalize(args[1]) else { return }
+    let existing = manager.config.rawKeys.first { KeyCombo.same($0.combo, combo) }?.combo
+    if args[0] == "delete" { if let existing { m.deleteKey(existing) }; return }
+    guard args[0] == "set", args.count > 2, let action = KeyAction.named(args[2]) else { return }
+    var v = KeyActionValue()
+    v.name = action.name
+    let arg = args.count > 3 ? args[3...].joined(separator: " ") : ""
+    switch action.arg {
+    case .direction: v.direction = arg
+    case .workspace, .moveToWorkspace: v.workspace = (Int(arg) ?? 1) - 1
+    case .skipEmpty: v.skipEmpty = arg == "true"
+    case .axis: v.axis = arg
+    case .amount: v.amount = Double(arg) ?? 50
+    case .command: v.command = arg
+    case .app: v.app = arg
+    case .none: break
+    }
+    m.saveKey(original: existing, combo: combo, value: v.toml)
+}
 manager.onRule = { args in
     // ctl rule add key=value ... | ctl rule delete <n>: the rules editor's save and delete.
     let m = SettingsWindow.shared.model
@@ -136,7 +159,8 @@ manager.onRule = { args in
     m.saveRule(RuleDraft(index: nil, t))
 }
 manager.onSnapshotSettings = { pane, path in
-    if pane == "rule-editor" { SettingsWindow.shared.snapshot(pane: .rules, to: path, config: manager.config, editRule: 0) }
+    if pane.hasPrefix("key-editor") { SettingsWindow.shared.snapshot(pane: .keys, to: path, config: manager.config, editKey: Int(pane.dropFirst(10)) ?? 0) }
+    else if pane == "rule-editor" { SettingsWindow.shared.snapshot(pane: .rules, to: path, config: manager.config, editRule: 0) }
     else if let p = SettingsPane(rawValue: pane) { SettingsWindow.shared.snapshot(pane: p, to: path, config: manager.config) }
 }
 manager.start()
