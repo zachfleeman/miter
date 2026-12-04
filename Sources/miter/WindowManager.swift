@@ -761,8 +761,14 @@ final class WindowManager {
         for (pid, batch) in perApp {
             let name = workers[pid]?.name ?? "?"
             let count = batch.count
+            let since = commandAt
             workers[pid]?.submit(batch, final: true) { [weak self] ns, _ in
-                DispatchQueue.main.async { self?.log(String(format: "  applied %d frame(s) to %@ in %.1f ms", count, name, Double(ns) / 1e6)) }
+                let end = nowNS()
+                DispatchQueue.main.async {
+                    let ms = { (t: UInt64) in Double(Int64(bitPattern: t &- since)) / 1e6 }
+                    self?.log(String(format: "  applied %d frame(s) to %@ in %.1f ms (AX from +%.1f to +%.1f ms, logged +%.1f, after the command)",
+                                     count, name, Double(ns) / 1e6, ms(end - ns), ms(end), ms(nowNS())))
+                }
             }
         }
         if let f = focused, anims[f] != nil, borderFadedFor != f, let border {
@@ -1221,9 +1227,13 @@ final class WindowManager {
         return what
     }
 
+    /// When the last command started (for timing the work it causes).
+    private(set) var commandAt: UInt64 = 0
+
     func run(_ command: Command) {
         floatingCache = nil
         let t0 = nowNS()
+        commandAt = t0
         var what = ""
         switch command {
         case .focus(let dir):

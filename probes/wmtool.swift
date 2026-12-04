@@ -261,8 +261,10 @@ case "presswatch":
     var last = snap()
     for (id, f) in last { print("0.0", id, f, "initial") }
     let t0 = nowMS()
-    down.post(tap: .cghidEventTap); usleep(15000); up.post(tap: .cghidEventTap)
+    down.post(tap: .cghidEventTap)
+    var upSent = false
     while nowMS() - t0 < limit {
+        if !upSent, nowMS() - t0 >= 15 { up.post(tap: .cghidEventTap); upSent = true }   // watch during the hold too
         let now = snap()
         for (id, f) in now where last[id] != f { print(String(format: "%.1f", nowMS() - t0), id, f) }
         for id in last.keys where now[id] == nil { print(String(format: "%.1f", nowMS() - t0), id, "gone") }
