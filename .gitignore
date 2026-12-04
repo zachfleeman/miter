@@ -10,3 +10,4 @@ probes/wmtool
 probes/bordertool
 build/
 probes/hopsamp
+dist/
