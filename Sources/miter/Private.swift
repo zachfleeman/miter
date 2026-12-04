@@ -55,12 +55,24 @@ enum SkyLight {
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
     static let postEventRecord = sym("SLPSPostEventRecordTo", PostRecordFn.self)
 
-    /// Make `wid` the key window of process `pid`. Doesn't reliably raise the
-    /// window, which tiled (non-overlapping) windows don't need.
+    /// Tell an app its key window changed (event type 0x0d: subtype 2 = `wid`
+    /// resigned key, 1 = `wid` became key), as yabai does to switch between one
+    /// app's windows without making the target main, which raises it.
     @discardableResult
-    /// Make `wid` the key window. `raising: false` activates its app without
-    /// bringing any window forward (kCPSNoWindows), which keeps a floating
-    /// window raised just before still in front of it.
+    static func postKeyChange(pid: pid_t, wid: CGWindowID, becameKey: Bool) -> Bool {
+        guard let postEventRecord else { return false }
+        var psn = ProcessSerialNumber()
+        guard GetProcessForPID(pid, &psn) == 0 else { return false }
+        var e = [UInt8](repeating: 0, count: 0xf8)
+        e[0x04] = 0xf8; e[0x08] = 0x0d; e[0x8a] = becameKey ? 0x01 : 0x02
+        withUnsafeBytes(of: wid.littleEndian) { for (i, b) in $0.enumerated() { e[0x3c + i] = b } }
+        return postEventRecord(&psn, &e) == 0
+    }
+
+    /// Make `wid` the key window of process `pid`. `raising: false` activates
+    /// its app without bringing any window forward (kCPSNoWindows), which keeps
+    /// a floating window raised just before still in front of it.
+    @discardableResult
     static func makeKeyWindow(pid: pid_t, wid: CGWindowID, raising: Bool = true) -> Bool {
         guard let setFrontProcess, let postEventRecord else { return false }
         var psn = ProcessSerialNumber()

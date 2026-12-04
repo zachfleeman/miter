@@ -1695,6 +1695,13 @@ final class WindowManager {
     }
 
     private func focus(_ target: WindowID, afterFrames: Bool = false) {
+        // Switching within one app (that's already in front): announce it as a
+        // key-window change instead of making the target main (which raises it).
+        let previous = focused.flatMap { f -> WindowID? in
+            guard f != target, let fm = windows[f], fm.pid == windows[target]?.pid,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == fm.pid else { return nil }
+            return f
+        }
         focused = target
         updateBorder()
         if let m = windows[target] {
@@ -1706,7 +1713,8 @@ final class WindowManager {
             // a tile is focused (after its app has come forward).
             let display = m.display
             workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil,
-                                  afterFrames: afterFrames, keepOrder: !m.floating && otherAppFloating(on: display, than: m.pid)) { [weak self] in
+                                  afterFrames: afterFrames, keepOrder: !m.floating && otherAppFloating(on: display, than: m.pid),
+                                  from: previous) { [weak self] in
                 if !m.floating { self?.raiseFloating(on: display) }
             }
         }

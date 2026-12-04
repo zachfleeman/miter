@@ -345,9 +345,23 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
     /// `keepOrder`: make it key without bringing any window forward (so a
     /// floating window of another app stays in front of it), unless it has
     /// to become its app's main window first, which raises it anyway.
+    /// `from`: the app's currently focused window, when focus moves between
+    /// two windows of this app; then the switch is announced to the app as a
+    /// key-window change (no AXMain, so nothing is raised). Measured with test
+    /// windows: the keyboard lands in the target every time with a 5–10 ms gap
+    /// between the two events, and a window of another app over it stays in front.
     func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false, keepOrder: Bool = false,
-               done: (@MainActor @Sendable () -> Void)? = nil) {
+               from: WindowID? = nil, done: (@MainActor @Sendable () -> Void)? = nil) {
         let work = { [self] in
+            if let from, from != wid {
+                SkyLight.postKeyChange(pid: pid, wid: from, becameKey: false)
+                usleep(8_000)                  // apps get confused if both arrive at once (yabai)
+                SkyLight.postKeyChange(pid: pid, wid: wid, becameKey: true)
+                SkyLight.makeKeyWindow(pid: pid, wid: wid, raising: !keepOrder)
+                if raise, let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
+                if let done { DispatchQueue.main.async { done() } }
+                return
+            }
             // AXMain first: the make-key call brings the app forward but doesn't
             // switch between two windows of the same app on its own.
             var noRaise = keepOrder && !raise

@@ -19,6 +19,9 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 
+@_silgen_name("GetProcessForPID")
+func wmGetProcessForPID(_ pid: pid_t, _ psn: UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
+
 @_silgen_name("_AXUIElementGetWindow")
 func _AXUIElementGetWindow(_ e: AXUIElement, _ w: UnsafeMutablePointer<CGWindowID>) -> AXError
 
@@ -144,6 +147,47 @@ case "axlist":   // axlist <pid>: the app's AX windows, as miter's discovery see
         print(wid, attr(w, "AXRole"), attr(w, "AXSubrole"), "min", attr(w, "AXMinimized"), "fs", attr(w, "AXFullScreen"),
               "main", attr(w, "AXMain"), "title", attr(w, "AXTitle"))
     }
+
+case "focusexp":   // focusexp <pid> <fromWid> <toWid> <method> <gapMs>: one way of moving the keyboard
+    // within/to an app; methods: current, yabai, yabai400, yabaiNoFront (see research notes).
+    let pid = pid_t(args[1])!, from = CGWindowID(args[2])!, to = CGWindowID(args[3])!
+    let method = args[4], gap = useconds_t((Double(args[5]) ?? 0) * 1000)
+    let sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    typealias SetFrontFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UInt32, UInt32) -> Int32
+    typealias PostFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>) -> Int32
+    let setFront = unsafeBitCast(dlsym(sl, "_SLPSSetFrontProcessWithOptions")!, to: SetFrontFn.self)
+    let postRecord = unsafeBitCast(dlsym(sl, "SLPSPostEventRecordTo")!, to: PostFn.self)
+    var psn = ProcessSerialNumber()
+    _ = wmGetProcessForPID(pid, &psn)
+    func record(_ type: UInt8, _ wid: CGWindowID, sub: UInt8? = nil, makeKey: Bool = false) {
+        var e = [UInt8](repeating: 0, count: 0xf8)
+        e[0x04] = 0xf8; e[0x08] = type
+        if let sub { e[0x8a] = sub }
+        withUnsafeBytes(of: wid.littleEndian) { for (i, b) in $0.enumerated() { e[0x3c + i] = b } }
+        if makeKey { e[0x3a] = 0x10; for i in 0x20..<0x30 { e[i] = 0xff } }
+        _ = postRecord(&psn, &e)
+    }
+    func makeKeyRecords(_ wid: CGWindowID) { record(0x01, wid, makeKey: true); record(0x02, wid, makeKey: true) }
+    func element(_ wid: CGWindowID) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid); var v: CFTypeRef?
+        AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
+        return ((v as? [AXUIElement]) ?? []).first { var w: CGWindowID = 0; _ = _AXUIElementGetWindow($0, &w); return w == wid }
+    }
+    switch method {
+    case "current":
+        if let el = element(to) { AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue) }
+        _ = setFront(&psn, to, 0x200); makeKeyRecords(to)
+    case "yabai", "yabai400", "yabaiNoFront":
+        record(0x0d, from, sub: 0x02)            // the app's key window resigns…
+        usleep(gap)
+        record(0x0d, to, sub: 0x01)              // …and the target becomes key, with no makeMain/raise
+        if method == "yabai" { _ = setFront(&psn, to, 0x200) }
+        if method == "yabai400" { _ = setFront(&psn, to, 0x400) }
+        makeKeyRecords(to)
+    default:
+        print("unknown method \(method)")
+    }
+    print("done \(method)")
 
 case "raise":   // raise <pid> <wid>: AX raise one window, report the result
     let app = AXUIElementCreateApplication(pid_t(args[1])!)

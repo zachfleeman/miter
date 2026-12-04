@@ -44,6 +44,16 @@ if let i = args.firstIndex(of: "--min"), i + 1 < args.count {
     if p.count == 2 { minSize = NSSize(width: p[0], height: p[1]) }
 }
 
+/// Logs each key typed into its window, so tests can tell which window has
+/// the keyboard.
+final class KeyView: NSView {
+    let idx: Int
+    init(idx: Int) { self.idx = idx; super.init(frame: .zero) }
+    required init?(coder: NSCoder) { fatalError() }
+    override var acceptsFirstResponder: Bool { true }
+    override func keyDown(with e: NSEvent) { emit("KEY idx=\(idx) chars=\(e.charactersIgnoringModifiers ?? "") t=\(nowNS())") }
+}
+
 final class SlowContent: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         let changed = newSize != frame.size
@@ -98,6 +108,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.title = "probe-\(i)"
             w.isReleasedWhenClosed = false
             w.backgroundColor = colors[i % colors.count].withAlphaComponent(0.9)
+            if slowResizeMS == 0 {
+                let kv = KeyView(idx: i)
+                w.contentView = kv
+                w.initialFirstResponder = kv
+                w.makeFirstResponder(kv)
+            }
             if slowResizeMS > 0 { w.contentView = SlowContent() }
             if i == 0, let minSize { w.minSize = minSize }
             if quiet {

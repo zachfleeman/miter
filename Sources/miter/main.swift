@@ -79,7 +79,16 @@ DistributedNotificationCenter.default().addObserver(
     guard let text = note.object as? String else { return }
     MainActor.assumeIsolated {
         guard let cmd = Command(text) else { return }
-        if manager == nil { if case .quit = cmd { exit(0) }; return }   // still waiting for permission
+        if manager == nil {                         // waiting for permission, or an exec host
+            if case .quit = cmd { exit(0) }
+            if execHost, case .exec(let argv) = cmd, allowedExec.contains(argv[0]) {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: argv[0])
+                p.arguments = Array(argv.dropFirst())
+                try? p.run()
+            }
+            return
+        }
         if case .exec(let argv) = cmd, !allowedExec.contains(argv[0]) {
             print("refused 'ctl exec \(argv[0])': not allowed (start with --allow-exec <path>)")
             return
@@ -105,7 +114,13 @@ guard keys.start() else {
 print("Miter running — emergency quit: Cmd+Alt+Ctrl+Shift+Escape, or `miter ctl quit`")
 }
 
-if AXIsProcessTrusted() {
+// --exec-host: manage nothing, only run allowed `ctl exec` programs with
+// Miter's Accessibility permission (experiments where window management
+// would interfere).
+let execHost = args.contains("--exec-host")
+if execHost {
+    print("Miter exec host (managing nothing); allowed: \(allowedExec.sorted())")
+} else if AXIsProcessTrusted() {
     startManaging()
 } else {
     // Ask once, then keep checking without blocking the main thread, so quit
