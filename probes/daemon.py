@@ -9,7 +9,7 @@ import os, re, subprocess, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-APP = f"{ROOT}/build/Miter.app"
+APP = os.environ.get("MITER_APP", f"{ROOT}/build/Miter.app")   # MITER_APP: test another build
 BIN = f"{APP}/Contents/MacOS/miter"
 WM = f"{HERE}/wmtool"
 USER_LOG = os.path.expanduser("~/Library/Logs/miter.log")

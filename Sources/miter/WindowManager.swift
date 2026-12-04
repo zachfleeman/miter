@@ -1738,9 +1738,14 @@ final class WindowManager {
             // another app's window on top, so put them back in front each time
             // a tile is focused (after its app has come forward).
             let display = m.display
+            // The key-change route (no raise) costs ~20 ms more than making the
+            // target main (measured: 35 vs 15 ms key-to-focus), and only matters
+            // when another app's floating window could be covered; tiles never
+            // overlap each other, so otherwise raising is harmless.
+            let keepOrder = !m.floating && otherAppFloating(on: display, than: m.pid)
             workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil,
-                                  afterFrames: afterFrames, keepOrder: !m.floating && otherAppFloating(on: display, than: m.pid),
-                                  from: previous) { [weak self] in
+                                  afterFrames: afterFrames, keepOrder: keepOrder,
+                                  from: keepOrder ? previous : nil) { [weak self] in
                 if !m.floating { self?.raiseFloating(on: display) }
             }
         }
