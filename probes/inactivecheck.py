@@ -58,13 +58,14 @@ try:
     tb = fr[b]
     open(fcmd, "a").write(f"move 0 {tb[0] - 120} {H - (tb[1] + 100) - 352}\n"); time.sleep(0.8)   # F over B's left edge
     daemon.ctl("focus", a); time.sleep(1.2)
+    open(fcmd, "a").write("front 0\n"); time.sleep(0.8)      # F's app brings it forward, no event
     fr = frames(); ib = inactive()
     check("every showing window but the focused one has an inactive border", set(ib) == {b, c, f}, f"{sorted(ib)}")
     check("...each around its own frame", all(ib[w][0] == fr[w] for w in ib), f"{ {w: (ib[w][0], fr[w]) for w in ib} }")
     o = [int(l.split()[0]) for l in daemon.wmtool("list").splitlines()]
     f_front = o.index(f) < o.index(b)
-    check("F in front of B is cut out of B's border (only if it is in front)",
-          (fr[f] in ib[b][1]) == f_front, f"F in front: {f_front}, B holes {ib[b][1]}")
+    check("F, brought in front of B with no event, is cut out of B's border",
+          f_front and fr[f] in ib[b][1], f"F in front: {f_front}, B holes {ib[b][1]}")
     check("...the cut outlines are exact", all(v[2] == 0 and v[3] == 0 for v in ib.values()), f"{ {w: v[2:] for w, v in ib.items()} }")
     check("one border window each, plus the focused one", len(border_windows()) == 1 + len(ib), f"{len(border_windows())}")
     daemon.ctl("focus", b); time.sleep(1.2)

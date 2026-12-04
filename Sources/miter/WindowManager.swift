@@ -2143,7 +2143,9 @@ final class WindowManager {
         let near = windows.contains { wid, w in
             wid != f && w.floating && w.display == m.display && isShowing(w) && (SkyLight.bounds(wid)?.intersects(reach) ?? false)
         }
-        guard near else { return }
+        // Inactive borders can be cut by any showing floating window.
+        let inactiveNear = config.inactiveBorder && windows.contains { $0.value.floating && isShowing($0.value) }
+        guard near || inactiveNear else { return }
         holesWatch = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
