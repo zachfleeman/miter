@@ -55,6 +55,22 @@ try:
               f"before {before[w]} after {after.get(w)}")
         check(f"window {ids.index(w)}: the others back as they were", all(after.get(o) == before[o] for o in ids if o != w),
               str({o: (before[o], after.get(o)) for o in ids if o != w and after.get(o) != before[o]}))
+    # The green button (not Miter's command): the window still comes back to its tile.
+    w = ids[1]
+    daemon.ctl("focus", w); time.sleep(0.5)
+    before = frames()
+    mark = len(open(LOG).read())
+    daemon.wmtool("greenbutton", hpid, w)
+    went = wait(lambda: re.search(rf"- window {w}\b", open(LOG).read()[mark:]) is not None, 4)
+    time.sleep(1.2)
+    daemon.wmtool("greenbutton", hpid)                      # out again (the fullscreen window's button)
+    back = wait(lambda: re.search(rf"\+ window {w} ", open(LOG).read()[mark:]) is not None, 6)
+    wait(lambda: all(frames().get(o) == before[o] for o in ids), 3)
+    after = frames()
+    check("green button: fullscreen and back, same tile", went and back and after.get(w) == before[w],
+          f"went {went} back {back}; before {before[w]} after {after.get(w)}")
+    check("green button: the others back as they were", all(after.get(o) == before[o] for o in ids if o != w),
+          str({o: (before[o], after.get(o)) for o in ids if o != w and after.get(o) != before[o]}))
 finally:
     for w in ids: daemon.ctl("close", w)
     time.sleep(0.8); open(cmd, "a").write("stop\n"); time.sleep(0.8)
@@ -64,7 +80,7 @@ finally:
 # Each window leaves management twice: going fullscreen, and when closed at
 # the end. More means it was dropped while another window was fullscreen.
 counts = {w: len(re.findall(rf"- window {w}\b", open(LOG).read())) for w in ids}
-check("windows left on the desktop are never dropped meanwhile", all(c <= 2 for c in counts.values()), str(counts))
+check("windows left on the desktop are never dropped meanwhile", all(c <= (3 if w == ids[1] else 2) for w, c in counts.items()), str(counts))
 
 failed = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))

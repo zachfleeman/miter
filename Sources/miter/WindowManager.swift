@@ -397,6 +397,17 @@ final class WindowManager {
             }
             let listed = Set(found.map(\.wid))
             let unlisted = hidden ? [] : mine.keys.filter { !listed.contains($0) && skipped[$0] == nil && !stuck.contains($0) }
+            // Native fullscreen by the green button (or the app): remember the tile so
+            // the window comes back to it, as the fullscreen command does.
+            // It usually leaves the AX list first (and is removed), so use the tile it just left.
+            for (wid, why) in skipped where why.hasSuffix(" fullscreen") && self.fullscreenHome[wid] == nil {
+                if let m = self.windows[wid] {
+                    self.fullscreenHome[wid] = (m.display, m.workspace, self.spaces[m.display]?.trees[m.workspace].spot(of: wid))
+                } else if let left = self.leftTiles[wid], nowNS() - left.at < 30_000_000_000 {
+                    self.fullscreenHome[wid] = left.home
+                } else { continue }
+                self.log("  window \(wid) went fullscreen; its tile is kept for its return")
+            }
             for (wid, why) in skipped where self.loggedSkips[wid] != why && why != "closed" {
                 self.loggedSkips[wid] = why
                 self.log("  \(worker.name): not tiling window \(wid) (\(why))")
@@ -613,10 +624,18 @@ final class WindowManager {
         if !found.isEmpty || !gone.isEmpty { stateChanged() }
     }
 
+    /// Tiles windows just left (for a window that turns out to have gone fullscreen).
+    private var leftTiles: [WindowID: (home: (display: CGDirectDisplayID, workspace: Int, spot: Dwindle.Spot?), at: UInt64)] = [:]
+
     private func removeWindows(_ wids: [WindowID], relayout: Bool = true, why: String) {
         var touched = Set<CGDirectDisplayID>()
+        let now = nowNS()
+        leftTiles = leftTiles.filter { now - $0.value.at < 30_000_000_000 }
         for wid in wids {
             guard let m = windows.removeValue(forKey: wid) else { continue }
+            if !m.floating {
+                leftTiles[wid] = ((m.display, m.workspace, spaces[m.display]?.trees[m.workspace].spot(of: wid)), now)
+            }
             spaces[m.display]?.remove(wid)
             if zoomed[m.display] == wid { zoomed[m.display] = nil }
             lastFrames[wid] = nil

@@ -96,6 +96,23 @@ case "owned":   // owned <pid>: that app's on-screen windows on every layer: wid
               Int(b.minX), Int(b.minY), Int(b.width), Int(b.height))
     }
 
+case "greenbutton":   // greenbutton <pid> [wid]: press a window's green (fullscreen) button; no wid: the fullscreen one's
+    let app = AXUIElementCreateApplication(pid_t(args[1])!)
+    var v: CFTypeRef?
+    AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
+    for w in (v as? [AXUIElement]) ?? [] {
+        var wid: CGWindowID = 0
+        _ = _AXUIElementGetWindow(w, &wid)
+        var fs: CFTypeRef?
+        AXUIElementCopyAttributeValue(w, "AXFullScreen" as CFString, &fs)
+        let match = args.count > 2 ? wid == CGWindowID(args[2])! : (fs as? Bool) == true
+        guard match else { continue }
+        var button: CFTypeRef?
+        AXUIElementCopyAttributeValue(w, kAXFullScreenButtonAttribute as CFString, &button)
+        if let b = button { print("press", AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString).rawValue) }
+        break
+    }
+
 case "press":
     let key = CGKeyCode(args[1])!
     var flags: CGEventFlags = []
