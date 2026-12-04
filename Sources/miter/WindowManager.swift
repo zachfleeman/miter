@@ -932,6 +932,9 @@ final class WindowManager {
         // Once the drop is handled (a tiled window animates into place first,
         // and the border comes back when it lands), fade the border back in.
         let released = borderDragHold != nil
+        if let held = borderDragHold, windows[held]?.floating == true, let b = SkyLight.bounds(held) {
+            shown[held] = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)   // where it was dropped
+        }
         borderDragHold = nil
         defer { if released { updateBorder() } }
         guard !dragging.isEmpty else { return }
@@ -1678,9 +1681,7 @@ final class WindowManager {
                 if self.borderFadedFor != f { border.fadeOut(); self.borderFadedFor = f }
                 return
             }
-            // A floating window is wherever it is now (it may just have been dragged).
-            let floatingNow = self.windows[f]?.floating == true ? SkyLight.bounds(f) : nil
-            let frame = floatingNow ?? self.lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+            let frame = self.lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
                 ?? self.shown[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
                 ?? SkyLight.bounds(f)
             self.borderDrawnAt = frame
