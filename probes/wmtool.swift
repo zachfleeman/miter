@@ -115,6 +115,17 @@ case "move":
         usleep(8000)
     }
 
+case "releasemods":   // post 'key up' for every modifier, so none stays held system-wide
+    let src = CGEventSource(stateID: .hidSystemState)
+    for key: CGKeyCode in [58, 61, 55, 54, 59, 62, 56, 60, 63] {      // option, cmd, ctrl, shift (left/right), fn
+        if let e = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false) {
+            e.type = .flagsChanged; e.flags = []
+            e.post(tap: .cghidEventTap)
+        }
+        usleep(2000)
+    }
+    print(String(CGEventSource.flagsState(.hidSystemState).rawValue, radix: 16))
+
 case "click":   // click <x> <y>: a real left click there (macOS raises the window under it)
     let p = CGPoint(x: n[0], y: n[1])
     post(.mouseMoved, p); usleep(30000)
@@ -365,4 +376,17 @@ case "frontmost-to":
 
 default:
     print("unknown command \(cmd)"); exit(2)
+}
+
+// Keys posted with modifier flags leave those modifiers held system-wide (the
+// HID state never sees their release), which turns the user's typing into
+// Option/Cmd characters and makes window drags tile. Always release them.
+if ["press", "pressfocus", "presswatch"].contains(cmd) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    for key: CGKeyCode in [58, 61, 55, 54, 59, 62, 56, 60] {
+        if let e = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false) {
+            e.type = .flagsChanged; e.flags = []
+            e.post(tap: .cghidEventTap)
+        }
+    }
 }
