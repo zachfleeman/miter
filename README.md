@@ -7,7 +7,7 @@ allows and what things cost: `research/01-findings.md`.
 ## Run
 As an app (menu bar only), started at login:
 
-    scripts/bundle.sh                          # builds build/Miter.app
+    scripts/bundle.sh                          # builds build/Miter.app (icon: Resources/AppIcon.icns, drawn by scripts/make-icon.swift)
     build/Miter.app/Contents/MacOS/miter service install
     build/Miter.app/Contents/MacOS/miter service start
 

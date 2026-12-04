@@ -16,6 +16,8 @@ final class StatusBar: NSObject {
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Miter", action: #selector(quit), keyEquivalent: "").target = self
         item.menu = menu
+        item.button?.image = StatusBar.glyph
+        item.button?.imagePosition = .imageLeading
         show(active: 0, occupied: [])
     }
 
@@ -24,7 +26,7 @@ final class StatusBar: NSObject {
         if let last, last.active == active, last.occupied == occupied { return }
         last = (active, occupied)
         let shown = Set(occupied).union([active]).sorted()
-        let title = NSMutableAttributedString()
+        let title = NSMutableAttributedString(string: " ")     // gap after the glyph
         for (n, i) in shown.enumerated() {
             if n > 0 { title.append(NSAttributedString(string: " ")) }
             let isActive = i == active
@@ -35,6 +37,23 @@ final class StatusBar: NSObject {
         }
         item.button?.attributedTitle = title
     }
+
+    /// The app icon's mitre joint as a template image (follows the menu bar's colour).
+    static let glyph: NSImage = {
+        let img = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ in
+            let t: CGFloat = 4.2, seam: CGFloat = 0.9, lo: CGFloat = 1.5, hi: CGFloat = 14.5
+            let top = NSBezierPath()
+            top.move(to: NSPoint(x: lo + seam, y: hi)); top.line(to: NSPoint(x: hi, y: hi))
+            top.line(to: NSPoint(x: hi, y: hi - t)); top.line(to: NSPoint(x: lo + t + seam, y: hi - t)); top.close()
+            let left = NSBezierPath()
+            left.move(to: NSPoint(x: lo, y: hi - seam)); left.line(to: NSPoint(x: lo + t, y: hi - t - seam))
+            left.line(to: NSPoint(x: lo + t, y: lo)); left.line(to: NSPoint(x: lo, y: lo)); left.close()
+            NSColor.black.setFill(); top.fill(); left.fill()
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }()
 
     @objc private func reload() { manager.run(.reload) }
     @objc private func settings() { manager.run(.openSettings) }
