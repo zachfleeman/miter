@@ -4,7 +4,24 @@ A tiling window manager for macOS with Hyprland/Omarchy's navigation and speed.
 Swift; SIP stays on. How it works: `research/02-architecture.md`. What macOS
 allows and what things cost: `research/01-findings.md`.
 
-## Run
+## Install
+
+    brew install --cask zachfleeman/miter/miter
+
+Then grant Accessibility (System Settings › Privacy & Security › Accessibility ›
+Miter) and start it at login: `miter service install && miter service start`.
+
+## Release
+`scripts/release.sh <version>` builds a universal app signed with the Developer
+ID (hardened runtime), notarizes and staples it, zips it into `dist/`, and writes
+the cask (`dist/miter.rb`, from `packaging/homebrew/miter.rb`). Once per Mac:
+a "Developer ID Application" certificate in the keychain, and
+`xcrun notarytool store-credentials miter-notary --apple-id <you> --team-id <TEAM>`.
+Set `MITER_REPO=zachfleeman/miter`. Then tag `v<version>`, push, `gh release
+create v<version> dist/Miter-<version>.zip`, and copy `dist/miter.rb` to
+`Casks/miter.rb` in `zachfleeman/homebrew-miter`.
+
+## Run from source
 As an app (menu bar only), started at login:
 
     scripts/bundle.sh                          # builds build/Miter.app (icon: Resources/AppIcon.icns, drawn by scripts/make-icon.swift)
