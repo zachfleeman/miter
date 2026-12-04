@@ -51,7 +51,8 @@ try:
         open(bcmd, "a").write(f"move 0 {ax} {H - ay - 352}\n")
     move_f(tf[0] - 100, tf[1] + 200)                  # straddles T's left edge
     time.sleep(0.6)
-    daemon.ctl("focus", t); time.sleep(1.0)
+    daemon.ctl("focus", t); time.sleep(0.6)
+    open(bcmd, "a").write("front 0\n"); time.sleep(0.8)          # F's app brings it in front of T
     ff = frames()[f]
     holes, (drawn_in, cut_out), line = border_state()
     check("F over T's edge is cut out of T's border", any(h == ff for h in holes), f"holes {holes}, F {ff}")

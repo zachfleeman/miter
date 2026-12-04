@@ -62,7 +62,9 @@ try:
     daemon.ctl("focus", c); time.sleep(0.4)
     check("border around the focused floating window", wait(lambda: hugs(border(), frames()[c])), f"{border()} {frames()[c]}")
 
-    daemon.ctl("focus", a); time.sleep(0.3); daemon.ctl("ffm", "on"); time.sleep(0.2)
+    daemon.ctl("focus", a); time.sleep(0.3)
+    open(cmd, "a").write("front 2\n"); time.sleep(0.4)      # C in front of the tiles (focusing A can put A over it)
+    daemon.ctl("ffm", "on"); time.sleep(0.2)
     def topmost(x, y):          # front-to-back order from the WindowServer
         for l in daemon.wmtool("list").splitlines():
             w, _, _, wx, wy, ww, wh = l.split()
@@ -83,25 +85,6 @@ try:
         check("...and back onto a tile next to it", wait(lambda: focused() == target), f"{focused()} (wanted {target})")
     daemon.ctl("ffm", "off")
 
-    # Floating windows stay in front of the tiles: focus a tile of another app
-    # (which brings that app forward) and the floating window is still above
-    # it, without taking the keyboard focus.
-    cmd2 = f"{TMP}/h2.cmd"; open(cmd2, "w").close()
-    subprocess.Popen([f"{HERE}/helper", "1", cmd2, "--at", f"{d[0] + 300},{d[1] + 300}"],
-                     stdout=open(f"{TMP}/h2.log", "w"), stderr=subprocess.STDOUT)
-    wait(lambda: "READY" in open(f"{TMP}/h2.log").read(), 5)
-    h2 = open(f"{TMP}/h2.log").read()
-    (t,) = [int(x) for x in re.findall(r"WIN idx=\d+ wid=(\d+)", h2)]
-    tpid = int(re.search(r"READY pid=(\d+)", h2)[1]); ids.append(t)
-    wait(lambda: re.search(rf"\+ window {t} ", open(LOG).read()) is not None, 5)
-    time.sleep(0.6)
-    def order(): return [int(l.split()[0]) for l in daemon.wmtool("list").splitlines()]
-    for target in (t,):           # a tile of another app (same-app floating windows stay behind its key window)
-        daemon.ctl("focus", target); time.sleep(0.6)
-        o = order(); front = int((daemon.wmtool("focused", 1) or "0").split()[0])
-        target_pid = tpid if target == t else int(re.search(r"READY pid=(\d+)", open(f"{TMP}/h.log").read())[1])
-        check(f"after focusing tile {target}: floating C is in front of it, and its app keeps focus",
-              o.index(c) < o.index(target) and front == target_pid, f"front-to-back {o[:5]}, frontmost pid {front}")
 finally:
     for w in ids: daemon.ctl("close", w)
     time.sleep(0.8); open(cmd, "a").write("stop\n")

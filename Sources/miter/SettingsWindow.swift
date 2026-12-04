@@ -298,9 +298,8 @@ private struct GeneralPane: View {
                     Text("Focus follows mouse")
                     Text("The window under the pointer gets the keyboard.")
                 }
-                Toggle(isOn: model.bool("settings", "keep_floating_on_top", \.keepFloatingOnTop)) {
-                    Text("Keep floating windows in front")
-                    Text("When a tile is focused, floating windows come back in front of it. Off, they behave as on macOS and Super+Shift+Space brings them forward.")
+                LabeledContent("Floating windows") {
+                    Text("Super+Shift+Space brings them forward").foregroundStyle(.secondary)
                 }
             }
         }

@@ -1,7 +1,6 @@
-"""Same-app focus switches don't raise: with Miter managing, two tiled windows
-of one app (X, Y) and another app's floating window F over Y. Focusing Y from
-X must put the keyboard in Y (a typed key lands there), keep F in front, and
-need no floating-window hop. Test windows only. Run under `caffeinate -di`.
+"""Focus between two windows of one app (X, Y): each switch puts the keyboard
+in the target (a typed key lands there) and the app reports it focused.
+Test windows only. Run under `caffeinate -di`.
 """
 import os, re, subprocess, sys, tempfile, time
 
@@ -20,54 +19,33 @@ def wait(cond, secs=3.0):
         if cond(): return True
         time.sleep(0.1)
     return bool(cond())
-def helper(n, tag, *extra):
-    cmd, hl = f"{TMP}/{tag}.cmd", f"{TMP}/{tag}.log"; open(cmd, "w").close()
-    subprocess.Popen([f"{HERE}/helper", str(n), cmd, *extra], stdout=open(hl, "w"), stderr=subprocess.STDOUT)
-    wait(lambda: "READY" in open(hl).read(), 5)
-    text = open(hl).read()
-    return cmd, hl, int(re.search(r"READY pid=(\d+)", text)[1]), [int(w) for w in re.findall(r"WIN idx=\d+ wid=(\d+)", text)]
-def order(): return [int(l.split()[0]) for l in daemon.wmtool("list").splitlines()]
-def frames(): return {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in daemon.wmtool("list").splitlines()}
 def front(pid): return [int(x) for x in daemon.wmtool("focused", pid).split()[:2]]
 def keys(hl): return re.findall(r"KEY idx=(\d+)", open(hl).read())
 
 daemon.build()
 daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
-d = max(tuple(int(x) for x in l.split()) for l in daemon.wmtool("displays").splitlines())
-cmds, ids = [], []
+cmd, hl = f"{TMP}/a.cmd", f"{TMP}/a.log"; open(cmd, "w").close()
+ids = []
 try:
-    daemon.ctl("ffm", "off"); daemon.ctl("workspace", 7); time.sleep(0.5)     # an empty workspace
-    acmd, alog, apid, (x, y) = helper(2, "a", "--at", f"{d[0] + 100},{d[1] + 150}"); cmds.append(acmd); ids += [x, y]
-    wait(lambda: all(re.search(rf"\+ window {w} ", log()) for w in (x, y)), 5)
-    bcmd, blog, bpid, (f,) = helper(1, "b", "--at", f"{d[0] + 100},{d[1] + 150}"); cmds.append(bcmd); ids.append(f)
-    wait(lambda: re.search(rf"\+ window {f} ", log()) is not None, 5)
-    daemon.ctl("focus", f); time.sleep(0.4); daemon.ctl("float"); time.sleep(0.8)
-    fy = frames()[y]
-    H = int(daemon.wmtool("displays").split()[3])
-    open(bcmd, "a").write(f"move 0 {fy[0] + 60} {H - (fy[1] + 60) - 352}\n"); time.sleep(0.6)   # F over Y
-    for attempt in range(4):                       # windows can settle in any order after launch
-        daemon.ctl("focus", f); time.sleep(0.5)
-        daemon.ctl("focus", x); time.sleep(0.8)
-        o = order()
-        if o.index(f) < o.index(y) and front(apid) == [apid, x]: break
-    check("setup: F (floating, another app) in front of Y; X focused", o.index(f) < o.index(y) and front(apid) == [apid, x],
-          f"order {o[:4]}, front {front(apid)}")
-    for target, other, label in [(y, x, "X → Y"), (x, y, "Y → X"), (y, x, "X → Y again")]:
-        mark, k0 = len(log()), len(keys(alog))
+    daemon.ctl("ffm", "off"); daemon.ctl("workspace", 7); time.sleep(0.5)
+    subprocess.Popen([f"{HERE}/helper", "2", cmd], stdout=open(hl, "w"), stderr=subprocess.STDOUT)
+    wait(lambda: "READY" in open(hl).read(), 5)
+    text = open(hl).read()
+    pid = int(re.search(r"READY pid=(\d+)", text)[1])
+    x, y = [int(w) for w in re.findall(r"WIN idx=\d+ wid=(\d+)", text)]; ids = [x, y]
+    wait(lambda: all(re.search(rf"\+ window {w} ", log()) for w in ids), 5)
+    for target, label in [(x, "→ X"), (y, "X → Y"), (x, "Y → X"), (y, "X → Y again")]:
+        k0 = len(keys(hl))
         daemon.ctl("focus", target); time.sleep(0.5)
-        o = order(); fr = front(apid)
+        fr = front(pid)
         daemon.wmtool("press", 40, "none"); time.sleep(0.3)
-        ks = keys(alog)[k0:]
+        ks = keys(hl)[k0:]
         idx = "0" if target == x else "1"
-        check(f"{label}: keyboard in the target (typed key lands there)", ks[-1:] == [idx] and fr == [apid, target],
-              f"keys {ks}, front {fr}")
-        check(f"{label}: F stays in front of Y", o.index(f) < o.index(y), f"order {o[:4]}")
-        check(f"{label}: no floating-window hop needed", "back in front of" not in log()[mark:])
+        check(f"{label}: the keyboard is in the target", ks[-1:] == [idx] and fr == [pid, target], f"keys {ks}, front {fr}")
 finally:
     for w in ids: daemon.ctl("close", w)
     time.sleep(0.8)
-    for c in cmds: open(c, "a").write("stop\n")
-    time.sleep(0.6)
+    open(cmd, "a").write("stop\n"); time.sleep(0.6)
     daemon.ctl("workspace", 1); daemon.ctl("ffm", "on")
     daemon.restore_user_daemon()
 

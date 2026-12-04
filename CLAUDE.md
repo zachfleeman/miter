@@ -35,14 +35,13 @@ symbol and a 0 return don't mean the call worked.
   (0x200 user-generated) + two `SLPSPostEventRecordTo` make-key records.
   Make-key alone doesn't switch between two windows of one app. Costs:
   AXMain ~0.8 ms, make-key ~6.9 ms; key-to-focus ~13 ms.
-- Same-app switch without raising (yabai): event 0x0d, subtype 2 (resign)
-  then 1 (become key), wid at 0x3c, ~8 ms apart, then make-key. ~20 ms
-  slower, so used only when another app's floating window is showing.
-- **macOS only puts another app's window in front by focusing it.** The
-  keep-on-top "hop" (`keep_floating_on_top`, off by default) focuses the
-  floating window, waits until it's in front (polling the order), then
-  gives the keyboard back without AXMain (AXMain raises). Same-app floating
-  windows can't stay in front of that app's key window.
+- **macOS only puts another app's window in front by focusing it.** So
+  floating windows can't be pinned above tiles; Super+Shift+Space
+  (`toggle_focus_floating`) brings them forward by focusing them. A
+  keep-on-top "hop" (focus the floating window, then give the keyboard back
+  without raising, using yabai's 0x0d key-change records) worked but was
+  fragile and slow (~20 ms extra per focus); it was removed after commit
+  fb2ef28 — see git history before reviving it.
 - **Border**: our own window at level normal+1 (above all normal windows
   without ordering calls; ordering costs ~7 ms and fails for background
   apps). So windows in front of the focused one must be *cut out* of the
@@ -85,8 +84,7 @@ symbol and a 0 return don't mean the call worked.
 
 - File: `~/.config/miter/config.toml` (rift's format; a rift config works
   as-is). Workspace numbers in rules and keys are **0-based**.
-- Miter-only keys (rift ignores them): `keep_floating_on_top`,
-  `animation_curve`, `[settings.border] active_colors/angle/inactive_*`,
+- Miter-only keys (rift ignores them): `animation_curve`, `[settings.border] active_colors/angle/inactive_*`,
   `[settings.layout] master_ratio`.
 - Settings window and `ctl set|key|rule` edit the file with `TOMLEdit`:
   one line per change, comments and unknown keys kept, written in place

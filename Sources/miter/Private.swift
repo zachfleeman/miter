@@ -51,21 +51,9 @@ enum SkyLight {
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
     static let postEventRecord = sym("SLPSPostEventRecordTo", PostRecordFn.self)
 
-    /// Switch an app's key window without making it main (which raises it), as yabai does.
+    /// Make `wid` key in `pid` (front process + two make-key records).
     @discardableResult
-    static func postKeyChange(pid: pid_t, wid: CGWindowID, becameKey: Bool) -> Bool {
-        guard let postEventRecord else { return false }
-        var psn = ProcessSerialNumber()
-        guard GetProcessForPID(pid, &psn) == 0 else { return false }
-        var e = [UInt8](repeating: 0, count: 0xf8)
-        e[0x04] = 0xf8; e[0x08] = 0x0d; e[0x8a] = becameKey ? 0x01 : 0x02
-        withUnsafeBytes(of: wid.littleEndian) { for (i, b) in $0.enumerated() { e[0x3c + i] = b } }
-        return postEventRecord(&psn, &e) == 0
-    }
-
-    /// Make `wid` key in `pid`. `raising: false` activates the app without raising any window.
-    @discardableResult
-    static func makeKeyWindow(pid: pid_t, wid: CGWindowID, raising: Bool = true) -> Bool {
+    static func makeKeyWindow(pid: pid_t, wid: CGWindowID) -> Bool {
         guard let setFrontProcess, let postEventRecord else { return false }
         var psn = ProcessSerialNumber()
         guard GetProcessForPID(pid, &psn) == 0 else { return false }
@@ -78,7 +66,7 @@ enum SkyLight {
         for i in 0x20..<0x30 { e1[i] = 0xff }
         var e2 = e1
         e2[0x08] = 0x02
-        guard setFrontProcess(&psn, wid, raising ? 0x200 : 0x400) == 0 else { return false }
+        guard setFrontProcess(&psn, wid, 0x200) == 0 else { return false }   // kCPSUserGenerated
         _ = postEventRecord(&psn, &e1)
         _ = postEventRecord(&psn, &e2)
         return true

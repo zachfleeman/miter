@@ -1,5 +1,5 @@
 """A floating window opened by an app in the background (Xcode's Welcome
-window, a dialog) comes up in front, focused, with keep_floating_on_top off
+window, a dialog) comes up in front, focused
 (Hyprland focuses new windows; macOS would leave it behind the focused app).
 Test windows only. Run under `caffeinate -di`.
 """
@@ -34,7 +34,7 @@ def focused():
     return int(re.findall(r"^focused: (\d+)", log(), re.M)[-1])
 
 daemon.build()
-daemon.stop(); assert daemon.start(LOG, settings={"keep_floating_on_top": "false"}), "daemon didn't start"
+daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
 cmds, ids = [], []
 try:
     daemon.ctl("ffm", "off"); daemon.ctl("workspace", 7); time.sleep(0.5)

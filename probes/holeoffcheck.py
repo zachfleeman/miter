@@ -1,5 +1,4 @@
-"""The border hides behind floating windows with keep_floating_on_top = false
-too, following the window order as it changes: after focusing tile T the cut
+"""The border hides behind floating windows, following the window order as it changes: after focusing tile T the cut
 matches the order; a click into T puts it over floating window F (no cut); F
 brought forward with no focus change or event
 (the app orders it front itself) gets cut out; a click into T puts T back on top (no cut).
@@ -41,7 +40,7 @@ def front(pid): return [int(x) for x in daemon.wmtool("focused", pid).split()[:2
 def order(): return [int(l.split()[0]) for l in daemon.wmtool("list").splitlines()]
 
 daemon.build()
-daemon.stop(); assert daemon.start(LOG, settings={"keep_floating_on_top": "false"}), "daemon didn't start"
+daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
 H = int(daemon.wmtool("displays").split()[3])
 cmds, ids = [], []
 try:

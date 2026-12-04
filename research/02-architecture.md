@@ -37,22 +37,10 @@ and the easing curve. No system calls.
   reported in the first 15 s after start.
 - **Focus:** AXMain, then the private make-key call (SetFront + two event
   records); raise only for floating, stacked or zoomed windows. ~13 ms key to
-  focus. When another app's floating window is on the display, tiles are
-  focused without raising (kCPSNoWindows; tiles never overlap, so raising
-  only covers floating windows), and switching within one app uses yabai's
-  key-change events (0x0d resign/become key, 8 ms apart) instead of AXMain,
-  which raises; that route is ~20 ms slower, so it's used only then. If the
-  no-raise activation doesn't take, the window is focused normally.
-- **Floating windows in front:** macOS only brings another app's window
-  forward by focusing it. After a focus, click (no notification when the
-  clicked window already had focus) or Cmd+Tab, the order is watched off the
-  main thread (every 3 ms, ≤120 ms); a floating window behind the focused
-  tile is focused for a moment (AXMain + make-key + AXRaise; the activation
-  call alone doesn't raise it), and as soon as it's in front (polled 1 ms)
-  the tile's app gets the keyboard back with kCPSNoWindows and no AXMain.
-  ~34 ms floating-behind after a click; its app is frontmost ~20 ms. The hop
-  is abandoned if focus moves on meanwhile. Same-app floating windows can't
-  stay in front of the app's key window.
+  focus.
+- **Floating windows** aren't kept in front of tiles (macOS only brings
+  another app's window forward by focusing it); Super+Shift+Space focuses
+  them. The keep-on-top hop that did this was removed (see CLAUDE.md).
 - **Focus follows mouse** via a listen-only tap, refused when something else is
   on top (ignoring the software cursor and screen-wide Notification Center /
   Siri overlays); floating windows are hit first (frames cached 250 ms,
@@ -124,8 +112,6 @@ and the easing curve. No system calls.
   build/Miter.app with its own Accessibility grant; posting input and AX
   reads go through it (`ctl exec wmtool`, `probes/daemon.py`). Posted keys
   release their modifiers (a held Option once stuck system-wide).
-- `probes/focusexp.py`, `hopexp.py` + `hopsamp` — focus and floating-window
-  experiments, with Miter as an `--exec-host` (managing nothing).
 - `MITER_APP=<path>` runs another build of the app (bisecting regressions).
 - `probes/lagtest.py` — does animation add lag (animation on vs off).
 - Research probes: `slsprobe` (SkyLight), `axbench` (AX costs), `focusbench`

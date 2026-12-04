@@ -1,4 +1,4 @@
-"""keep_floating_on_top = false, and Super+Shift+Space (toggle_focus_floating):
+"""Super+Shift+Space (toggle_focus_floating):
 focusing a tile no longer brings another app's floating window back in front
 of it (no hop); the key brings the floating windows forward and focuses the
 last-used one; pressed again, it goes back to the tile. Test windows only.
@@ -35,7 +35,7 @@ def focused():
     return int(re.findall(r"^focused: (\d+)", log(), re.M)[-1])
 
 daemon.build()
-daemon.stop(); assert daemon.start(LOG, settings={"keep_floating_on_top": "false"}), "daemon didn't start"
+daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
 H = int(daemon.wmtool("displays").split()[3])
 cmds, ids = [], []
 try:

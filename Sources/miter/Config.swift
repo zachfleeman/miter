@@ -36,7 +36,6 @@ struct Config {
     var innerGap = 10.0
     var outerGap = 10.0
     var focusFollowsMouse = false
-    var keepFloatingOnTop = false  // keep floating windows in front of a focused tile
     var workspaceCount = 10
     var backAndForth = false      // re-selecting the showing workspace goes back
     var wrapWorkspaces = true
@@ -109,8 +108,6 @@ struct Config {
                 c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
             case ("settings", "hot_reload"):
                 c.hotReload = value.bool ?? c.hotReload
-            case ("settings", "keep_floating_on_top"):
-                c.keepFloatingOnTop = value.bool ?? c.keepFloatingOnTop
             case ("virtual_workspaces", "default_workspace_count"):
                 c.workspaceCount = clamp(value.number, 1...20) ?? c.workspaceCount
             case ("virtual_workspaces", "workspace_auto_back_and_forth"):

@@ -44,7 +44,7 @@ def miter_pid(): return int(subprocess.run(["pgrep", "-f", re.escape(daemon.BIN)
 def border_windows(): return [l for l in daemon.wmtool("owned", miter_pid()).splitlines() if l.split()[1] == "1" and float(l.split()[2]) > 0]
 
 daemon.build()
-daemon.stop(); assert daemon.start(LOG, settings={"keep_floating_on_top": "false"}), "daemon didn't start"
+daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
 daemon.ctl("set", "settings.border", "inactive_enabled", "true"); time.sleep(0.6)
 cmds, ids = [], []
 try:

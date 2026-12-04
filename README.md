@@ -52,7 +52,7 @@ the file is watched, so edits made in an editor apply as soon as they're
 saved (`hot_reload`). `miter ctl set <section> <key> <value>` does the same
 from a shell. Key bindings and rules are edited in the file.
 
-Settings: `focus_follows_mouse` (default false), `keep_floating_on_top` (miter, default false),
+Settings: `focus_follows_mouse` (default false),
 `animate`, `animation_duration`, inner/outer
 gaps, `stack_offset`, `[settings.border]` (`enabled`, `width`, `radius`),
 `default_workspace_count`, `workspace_names`, `workspace_auto_back_and_forth`,
@@ -89,27 +89,20 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
   that window animates, or is dragged with the mouse, it fades out (20 ms) and
   fades back in around where the window ends up (180 ms): a border drawn by
   another process can't keep pace with it. Floating windows in front of the
-  focused window cover it, as in Hyprland (they're cut out of the outline, with or without `keep_floating_on_top`, following the window order as it changes).
+  focused window cover it, as in Hyprland (they're cut out of the outline, following the window order as it changes).
 - **Master-stack layout** per workspace (`cycle_layout`): one master on the
   left, the rest stacked on the right; resize changes the master width.
 - **Scratchpad:** `move_to_scratchpad` hides a window there; `toggle_scratchpad`
   shows it centred over the current workspace and hides it again.
 - **Focus follows mouse** (`focus_follows_mouse = true`; off by default), ignoring menus, popovers and notification overlays;
   floating windows are reachable by mouse and by directional focus.
-- **Floating windows can stay in front of the tiles** (`keep_floating_on_top =
-  true`; off by default), as in Hyprland: when a tile
-  is focused (by key, mouse, click or Cmd+Tab) and covers another app's
-  floating window, Miter brings the floating window back in front (~35 ms
-  after a click). Floating windows of the *same* app as the focused window
-  can't stay in front of it (macOS keeps an app's key window above its others).
-  Off (the default), focus is simpler and plainer: tiles are focused the
-  ordinary way and may cover floating windows, and `toggle_focus_floating`
-  (e.g. Super+Shift+Space) brings them forward.
+- **Floating windows** behave as on macOS: a focused tile can cover them, and
+  `toggle_focus_floating` (Super+Shift+Space) brings them forward (macOS only
+  puts another app's window in front by focusing it).
 - **New floating windows come up in front, focused**, even when their app
   opens them in the background (macOS would leave them behind the focused app).
 - **Dialogs and file pickers** (Open/Save panels, alerts) are managed as
-  floating windows: focusable, never tiled (kept in front only with
-  `keep_floating_on_top`).
+  floating windows: focusable, never tiled.
 - **Closing a window** keeps you on your workspace (macOS activating the app's
   next window elsewhere doesn't pull you there), including apps that "close"
   by hiding the window and reopen the same one (Bear, Shapr3D).
@@ -146,8 +139,7 @@ build/Miter.app on empty workspaces (9; regress uses 8–10), so the user's
 windows are never moved, and put the login item back when done. Input is
 posted through the app (`probes/daemon.py`; Claude Code's own process isn't
 Accessibility-trusted). `MITER_APP=<path>` runs another build, e.g. to bisect.
-Experiments: `focusexp.py`, `hopexp.py` (Miter as `--exec-host`, managing
-nothing). Keep the display awake: `caffeinate -di`.
+Keep the display awake: `caffeinate -di`.
 
 ## Not yet
 Unplugging a display mid-session (the return path) hasn't been tested.

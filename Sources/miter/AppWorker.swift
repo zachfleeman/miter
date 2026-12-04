@@ -324,33 +324,14 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
     // MARK: Focus / actions
 
-    /// `afterFrames`: run after the frames already queued, else ahead of them.
-    /// `keepOrder`: make key without raising, unless it must become main first.
-    /// `from`: the app's focused window; switch key between the two without AXMain (no raise).
-    func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false, keepOrder: Bool = false,
-               from: WindowID? = nil, done: (@MainActor @Sendable () -> Void)? = nil) {
+    /// Make `wid` key (AXMain, then make-key; see CLAUDE.md). `afterFrames`: run
+    /// after the frames already queued, else ahead of them.
+    func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false, done: (@MainActor @Sendable () -> Void)? = nil) {
         let work = { [self] in
-            if let from, from != wid {
-                SkyLight.postKeyChange(pid: pid, wid: from, becameKey: false)
-                usleep(8_000)                  // apps get confused if both arrive at once
-                SkyLight.postKeyChange(pid: pid, wid: wid, becameKey: true)
-                SkyLight.makeKeyWindow(pid: pid, wid: wid, raising: !keepOrder)
-                if raise, let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
-                if let done { DispatchQueue.main.async { done() } }
-                return
-            }
             // AXMain first: make-key alone doesn't switch between one app's windows.
-            var noRaise = keepOrder && !raise
-            if let el = elements[wid] {
-                if !noRaise || bool(el, kAXMainAttribute) != true {
-                    AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue)
-                    noRaise = false                 // becoming main raised it
-                }
-            }
-            SkyLight.makeKeyWindow(pid: pid, wid: wid, raising: !noRaise)
-            if raise, let el = elements[wid] {
-                AXUIElementPerformAction(el, kAXRaiseAction as CFString)
-            }
+            if let el = elements[wid] { AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue) }
+            SkyLight.makeKeyWindow(pid: pid, wid: wid)
+            if raise, let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
             if let done { DispatchQueue.main.async { done() } }
         }
         guard afterFrames else { return urgent(work) }
@@ -360,24 +341,6 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         drainScheduled = true
         lock.unlock()
         if schedule { queue.async { [self] in drain() } }
-    }
-
-    /// Bring `wid` in front by focusing it, then call `done` on main as soon as it's
-    /// in front of `over` (polled, up to 150 ms).
-    func bringForward(_ wid: WindowID, over: WindowID, done: @escaping @MainActor @Sendable () -> Void) {
-        urgent { [self] in
-            if let el = elements[wid] { AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue) }
-            SkyLight.makeKeyWindow(pid: pid, wid: wid)
-            if let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
-            let t0 = nowNS()
-            while !WindowManager.isInFront(wid, of: over), nowNS() - t0 < 150_000_000 { usleep(1000) }
-            DispatchQueue.main.async { done() }
-        }
-    }
-
-    /// Give `wid` the keyboard again without raising (no AXMain: that raises).
-    func refocusWithoutRaising(_ wid: WindowID) {
-        urgent { [self] in SkyLight.makeKeyWindow(pid: pid, wid: wid, raising: false) }
     }
 
     func raise(_ wid: WindowID) {

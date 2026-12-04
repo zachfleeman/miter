@@ -316,11 +316,6 @@ final class WindowManager {
                 MainActor.assumeIsolated { self?.updateBorder() }
             }
         }
-        // Floating windows may start behind the tiles: raise them once apps report.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, let f = self.focused, let m = self.windows[f], !m.floating else { return }
-            self.raiseFloating(on: m.display)
-        }
     }
 
     nonisolated private static func pid(_ n: Notification) -> pid_t? {
@@ -670,12 +665,10 @@ final class WindowManager {
     }
 
     private func refreshFocus(pid: pid_t) {
-        guard !hoppingFloating else { return }     // our own activations while raising floating windows
         workers[pid]?.readFocused { [weak self] wid in
-            guard let self, !self.hoppingFloating, let wid, let m = self.windows[wid] else { return }
+            guard let self, let wid, let m = self.windows[wid] else { return }
             self.focused = wid
             self.updateBorder()
-            if !m.floating { self.raiseFloating(on: m.display) }   // a click or Cmd+Tab put a tile in front
             // An app activated a window on a hidden workspace: show that workspace,
             // except just after our own switch or a close.
             if let set = self.spaces[m.display], m.workspace != set.active, nowNS() - self.lastCloseAt < 1_000_000_000 {
@@ -998,11 +991,7 @@ final class WindowManager {
         }
         focused = hit
         updateBorder()
-        let display = m.display
-        workers[m.pid]?.focus(hit, raise: zoomed[m.display] != nil,
-                              keepOrder: !m.floating && otherAppFloating(on: display, than: m.pid)) { [weak self] in
-            if !m.floating { self?.raiseFloating(on: display) }
-        }
+        workers[m.pid]?.focus(hit, raise: zoomed[m.display] != nil)
         log("mouse → focus \(hit) \(workers[m.pid]?.name ?? "")")
     }
 
@@ -1020,8 +1009,6 @@ final class WindowManager {
     /// Left button released: settle drags (resized → move dividers; moved → swap
     /// or move to an empty display, else snap back).
     func mouseUp(at p: CGPoint) {
-        // A click can raise a tile with no event: put floating windows back in front.
-        if dragging.isEmpty, let f = focused, let m = windows[f], !m.floating { raiseFloating(on: m.display) }
         if dragging.isEmpty { refreshBorderHoles() }      // the click may have reordered windows
         // The border fades back in once the drop is handled.
         let released = borderDragHold != nil
@@ -1822,45 +1809,13 @@ final class WindowManager {
     }
 
     private func focus(_ target: WindowID, afterFrames: Bool = false) {
-        // Same app already in front: switch the key window without raising.
-        let previous = focused.flatMap { f -> WindowID? in
-            guard f != target, let fm = windows[f], fm.pid == windows[target]?.pid,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == fm.pid else { return nil }
-            return f
-        }
         focused = target
         updateBorder()
         if let m = windows[target] {
             // Tiled windows don't overlap, so no raise unless zoomed or stacked.
             let stacked = trees[m.display]?.stack(of: target) != nil
             if stacked { trees[m.display]?.activate(target) }
-            let display = m.display
-            // The no-raise route is slower; use it only when another app's floating
-            // window could be covered.
-            let keepOrder = !m.floating && otherAppFloating(on: display, than: m.pid)
-            workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil,
-                                  afterFrames: afterFrames, keepOrder: keepOrder,
-                                  from: keepOrder ? previous : nil) { [weak self] in
-                if !m.floating { self?.raiseFloating(on: display) }
-            }
-        }
-    }
-
-    /// Keeps other apps' floating windows in front of the focused tile by briefly
-    /// focusing them (see CLAUDE.md).
-    private func raiseFloating(on display: CGDirectDisplayID) {
-        guard config.keepFloatingOnTop else { return }
-        // Wait (off main, up to 120 ms) for the tile's raise to land, then act.
-        guard let f = focused, let fm = windows[f], !fm.floating else { return }
-        let candidates = windows.filter { $0.value.floating && $0.value.display == display && $0.value.pid != fm.pid && isShowing($0.value) }.map(\.key)
-        guard !candidates.isEmpty else { return }
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            let t0 = nowNS()
-            while nowNS() - t0 < 120_000_000 {
-                if candidates.contains(where: { WindowManager.isInFront(f, of: $0) }) { break }
-                usleep(3000)
-            }
-            DispatchQueue.main.async { self?.raiseFloatingNow(on: display) }
+            workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil, afterFrames: afterFrames)
         }
     }
 
@@ -1892,73 +1847,10 @@ final class WindowManager {
         return "focus floating \(target)" + (floats.isEmpty ? "" : " (raised \(floats.count) more)")
     }
 
-    /// Is `a` in front of `b` (WindowServer order)? Safe off the main thread.
-    nonisolated static func isInFront(_ a: WindowID, of b: WindowID) -> Bool {
-        let order = onScreenOrder()
-        guard let i = order.firstIndex(of: a), let j = order.firstIndex(of: b) else { return false }
-        return i < j
-    }
-
-    private func raiseFloatingNow(on display: CGDirectDisplayID) {
-        guard !hoppingFloating, let f = focused, let fm = windows[f], !fm.floating else { return }
-        // If the no-raise activation didn't take, the keyboard matters more.
-        if !ensureFrontmost(f, fm) { return }
-        let order = WindowManager.onScreenOrder()
-        guard let tile = order.firstIndex(of: f) else { return }
-        let behind = windows.filter { wid, m in
-            m.floating && m.display == display && isShowing(m) && m.pid != fm.pid
-                && (order.firstIndex(of: wid).map { $0 > tile } ?? false)
-        }.map { ($0.key, $0.value.pid) }
-        guard !behind.isEmpty else { return }
-        hoppingFloating = true
-        // Focus moved during the hop: stop, and give the keyboard to the new window.
-        func abandon() {
-            hoppingFloating = false
-            if let now = focused, let m = windows[now] { _ = ensureFrontmost(now, m) }
-        }
-        func next(_ rest: ArraySlice<(WindowID, pid_t)>) {
-            guard focused == f else { return abandon() }
-            guard let (wid, pid) = rest.first else {
-                // Floating windows are in front: give the keyboard back without raising.
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    guard self.focused == f else { return abandon() }
-                    self.workers[fm.pid]?.refocusWithoutRaising(f)
-                    self.refreshBorderHoles()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                        guard let self, self.focused == f else { return }
-                        _ = self.ensureFrontmost(f, fm)
-                    }
-                }
-                // Let the hop's activations settle before following focus again.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    guard let self, self.hoppingFloating else { return }
-                    self.hoppingFloating = false
-                    if self.focused != f, let now = self.focused, let m = self.windows[now] { _ = self.ensureFrontmost(now, m) }
-                }
-                return
-            }
-            workers[pid]?.bringForward(wid, over: f) { [weak self] in
-                guard self != nil else { return }
-                next(rest.dropFirst())
-            }
-        }
-        log("  floating \(behind.map { String($0.0) }.joined(separator: ", ")) back in front of \(f)")
-        next(behind[...])
-    }
-    private var hoppingFloating = false
     /// The window being moved or resized with the mouse (border hidden until release).
     private var borderDragHold: WindowID?
     /// The frame the border was last drawn around (for spotting a drag early).
     private var borderDrawnAt: CGRect?
-
-    /// True if `f`'s app is frontmost; otherwise focuses it normally (raising it).
-    private func ensureFrontmost(_ f: WindowID, _ m: Managed) -> Bool {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier != m.pid else { return true }
-        log("  \(name(f)) didn't come to the front without raising; focusing it normally")
-        workers[m.pid]?.focus(f, raise: false)
-        return false
-    }
 
     /// Floating windows over the focused window's border and in front of it.
     private func borderHoles(for f: WindowID, around frame: CGRect) -> [CGRect] {
@@ -2056,12 +1948,6 @@ final class WindowManager {
     }
     private var holesWatch: Timer?
 
-    /// Another app's floating window showing on `display`? Then tiles are focused
-    /// without raising.
-    private func otherAppFloating(on display: CGDirectDisplayID, than pid: pid_t) -> Bool {
-        config.keepFloatingOnTop && windows.contains { $0.value.floating && $0.value.display == display && $0.value.pid != pid && isShowing($0.value) }
-    }
-
     /// Normal-layer windows on screen, front to back.
     nonisolated static func onScreenOrder() -> [WindowID] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -2113,7 +1999,7 @@ final class WindowManager {
     private func dump() {
         print("focused: \(focused.map(String.init) ?? "none")")
         let c = config
-        print("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), keep floating on top \(c.keepFloatingOnTop), "
+        print("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), "
             + "animate \(c.animate) \(c.animationDuration) s, border \(c.border ? "\(c.borderWidth)/\(c.borderRadius)" : "off"), "
             + "gaps \(c.innerGap)/\(c.outerGap), stack offset \(c.stackOffset), workspaces \(c.workspaceCount), hot reload \(c.hotReload), "
             + "colors \(c.borderColors.map(\.hex).joined(separator: ",")) at \(c.borderAngle)°, curve \(c.animationCurveName), master \(c.masterRatio), "

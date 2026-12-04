@@ -1,6 +1,5 @@
 """Dialogs (a real Open panel, the file picker apps use) are managed as
-floating windows: kept in front of another app's tile when that tile is
-focused, and left open. Test windows only. Run under `caffeinate -di`.
+floating windows, left open, and brought forward by Super+Shift+Space. Test windows only. Run under `caffeinate -di`.
 """
 import os, re, subprocess, sys, tempfile, time
 
@@ -40,21 +39,11 @@ try:
     p = int(re.search(r"PANEL wid=(\d+)", open(blog).read())[1])
     check("the Open panel is managed as a floating window",
           wait(lambda: re.search(rf"\+ window {p} .*floating", log()) is not None, 4), f"panel {p}")
-    for i in range(3):
-        daemon.ctl("focus", t); time.sleep(0.9)
-        o = order()
-        check(f"focus another app's tile (#{i + 1}): the panel stays in front of it, and open",
-              p in o and t in o and o.index(p) < o.index(t), f"order {o[:4]}")
-    # Clicking into the tile that already has focus raises it with no focus
-    # change (no notification): the panel must still come back in front.
-    tf = {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in daemon.wmtool("list").splitlines()}[t]
-    pf = {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in daemon.wmtool("list").splitlines()}[p]
-    spot = next(((x, y) for x in range(tf[0] + 200, tf[0] + tf[2] - 40, 60) for y in range(tf[1] + 80, tf[1] + tf[3] - 40, 60)   # clear of the title-bar buttons
-                 if not (pf[0] - 10 <= x <= pf[0] + pf[2] + 10 and pf[1] - 10 <= y <= pf[1] + pf[3] + 10)), None)
-    for i in range(3):
-        daemon.wmtool("click", *spot); time.sleep(0.6)
-        o = order()
-        check(f"click into the focused tile (#{i + 1}): the panel comes back in front", o.index(p) < o.index(t), f"order {o[:4]}")
+    # Focusing another app's tile may cover it; Super+Shift+Space brings it back.
+    daemon.ctl("focus", t); time.sleep(0.9)
+    daemon.ctl("focusfloat"); time.sleep(0.9)
+    o = order()
+    check("focusfloat from another app's tile: the panel comes to the front", p in o and t in o and o.index(p) < o.index(t), f"order {o[:4]}")
     open(bcmd, "a").write("closepanel\n")
     check("closing the panel removes it", wait(lambda: re.search(rf"- window {p}\b", log()) is not None, 3))
     # A window with the AXDialog subrole (what Xcode's file picker reports)
@@ -64,8 +53,9 @@ try:
     check("an AXDialog window is managed as floating",
           wait(lambda: re.search(rf"\+ window {dg} .*floating", log()) is not None, 4), f"dialog {dg}")
     daemon.ctl("focus", t); time.sleep(0.9)
+    daemon.ctl("focusfloat"); time.sleep(0.9)
     o = order()
-    check("...and stays in front of another app's focused tile", dg in o and o.index(dg) < o.index(t), f"order {o[:4]}")
+    check("...and focusfloat brings it in front of another app's tile", dg in o and o.index(dg) < o.index(t), f"order {o[:4]}")
 finally:
     for x in ids: daemon.ctl("close", x)
     time.sleep(0.8)
