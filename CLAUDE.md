@@ -88,7 +88,7 @@ symbol and a 0 return don't mean the call worked.
   `[settings.layout] master_ratio`.
 - Settings window and `ctl set|key|rule` edit the file with `TOMLEdit`:
   one line per change, comments and unknown keys kept, written in place
-  (symlinked dotfiles stay symlinks). The file is watched (stat 2×/s) and
+  (symlinked dotfiles stay symlinks). The file is watched (file-system events) and
   reloads on change (`hot_reload`).
 
 ## Security

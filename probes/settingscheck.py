@@ -77,6 +77,12 @@ try:
     cfg, _ = dump()
     check("...border radius 6", "border 5.0/6.0" in cfg, cfg)
     check("...still exactly one border window", len(border_windows()) == 1, f"{owned()}")
+    mark = len(log())
+    text = re.sub(r"(?m)^radius = \d+", "radius = 7", open(CONF).read(), count=1)
+    open(CONF + ".tmp", "w").write(text); os.replace(CONF + ".tmp", CONF)   # how many editors save
+    check("a save that replaces the file (rename) applies too", wait(lambda: "config file changed: reloading" in log()[mark:], 2.5))
+    time.sleep(0.3)
+    check("...radius 7", "border 5.0/7.0" in dump()[0], dump()[0])
 
     daemon.ctl("set", "settings", "animation_curve", "ease_in_out"); time.sleep(0.6)
     daemon.ctl("set", "settings.layout", "master_ratio", "0.6"); time.sleep(0.6)

@@ -110,6 +110,19 @@ observer sees the result. miter animation off; rift's config has
 | Idle CPU / wakeups (20 s) | 0 % / 1 | 0 % / 0 | 0 % / 6 |
 | Idle memory (top footprint) | **11 MB** (15 MB with the border on) | 18 MB | 23 MB |
 
+Re-run 2026-12-04 (after removing keep-on-top, the settings window and the
+review fixes; Miter only, workspaces 8/9, border on), two runs:
+
+| | median / p90 |
+|---|---|
+| Focus change | 11.6–15.1 / 17.7–17.8 ms |
+| Workspace switch, all windows settled | 26.9–29.9 / 32.1–36.1 ms |
+| New terminal, first visible / settled | 64–65 / 291–296 ms |
+| Idle CPU / wakeups (20 s) / memory | 0.0 % / 1 / 15 MB |
+
+A config watcher that polled twice a second showed up here as 0.2 % idle
+CPU and 6 wakeups; it's event-driven now.
+
 - (Corrected 2026-12-03.) An earlier note said ~14 ms of every number was
   macOS delivering a posted key to the event tap. Measured from the key
   event's own timestamp (uptime ns) to its arrival in Miter's tap, posted

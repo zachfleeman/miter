@@ -217,20 +217,18 @@ final class WindowManager {
     var onSnapshotSettings: ((String, String) -> Void)?
     /// Modification time and size of the config file as last loaded.
     private var configStamp: Config.Stamp?
-    private var configWatch: Timer?
+    private var configWatch: FileWatcher?
 
-    /// Polls the config file twice a second; reloads when it changes.
+    /// Reloads when the config file changes (file-system events, no polling).
     private func watchConfig() {
         configStamp = Config.stamp(config.file)
-        configWatch = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.config.hotReload else { return }
-                let now = Config.stamp(self.config.file)
-                guard now != self.configStamp else { return }
-                self.configStamp = now
-                self.log("config file changed: reloading")
-                self.run(.reload)
-            }
+        configWatch = FileWatcher(path: config.file) { [weak self] in
+            guard let self, self.config.hotReload else { return }
+            let now = Config.stamp(self.config.file)
+            guard now != self.configStamp else { return }
+            self.configStamp = now
+            self.log("config file changed: reloading")
+            self.run(.reload)
         }
     }
     /// Called off the hot path with the active workspace and the non-empty ones.
