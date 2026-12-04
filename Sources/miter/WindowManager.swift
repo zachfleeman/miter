@@ -915,7 +915,25 @@ final class WindowManager {
     /// Left button released: settle any drag. Size changed → move that
     /// window's dividers by the difference. Only moved → swap with the tile
     /// under the pointer, or move to a display with no tiles, else snap back.
+    /// Left button dragging: the WindowServer moves a window being dragged by
+    /// its title bar before the app reports it, so compare the focused
+    /// window's frame with where the border was drawn and step the border
+    /// aside at once (a text selection doesn't move the window).
+    func mouseDragged() {
+        guard borderDragHold == nil, let border, let f = focused, let drawn = borderDrawnAt,
+              let now = SkyLight.bounds(f) else { return }
+        guard abs(now.minX - drawn.minX) > 1 || abs(now.minY - drawn.minY) > 1
+                || abs(now.width - drawn.width) > 1 || abs(now.height - drawn.height) > 1 else { return }
+        borderDragHold = f
+        if borderFadedFor != f { border.fadeOut(); borderFadedFor = f }
+    }
+
     func mouseUp(at p: CGPoint) {
+        // Once the drop is handled (a tiled window animates into place first,
+        // and the border comes back when it lands), fade the border back in.
+        let released = borderDragHold != nil
+        borderDragHold = nil
+        defer { if released { updateBorder() } }
         guard !dragging.isEmpty else { return }
         let dragged = dragging
         dragging.removeAll()
@@ -1656,13 +1674,16 @@ final class WindowManager {
             guard let f = self.focused, self.borderShows(f) else {
                 self.borderFadedFor = nil; border.show(around: nil); return
             }
-            if self.anims[f] != nil {
+            if self.anims[f] != nil || self.borderDragHold == f {
                 if self.borderFadedFor != f { border.fadeOut(); self.borderFadedFor = f }
                 return
             }
-            let frame = self.lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+            // A floating window is wherever it is now (it may just have been dragged).
+            let floatingNow = self.windows[f]?.floating == true ? SkyLight.bounds(f) : nil
+            let frame = floatingNow ?? self.lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
                 ?? self.shown[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
                 ?? SkyLight.bounds(f)
+            self.borderDrawnAt = frame
             if self.borderFadedFor == f, let frame {
                 border.fadeIn(around: frame)          // its animation just landed
             } else {
@@ -1753,6 +1774,10 @@ final class WindowManager {
         next(behind[...])
     }
     private var hoppingFloating = false
+    /// The window being moved or resized with the mouse (border hidden until release).
+    private var borderDragHold: WindowID?
+    /// The frame the border was last drawn around (for spotting a drag early).
+    private var borderDrawnAt: CGRect?
 
     /// True if `f`'s app is the frontmost one. If not (a no-raise activation
     /// that didn't take), focus it the ordinary way, which raises it.
@@ -1866,8 +1891,13 @@ final class WindowManager {
             // user is dragging. Act on mouse-up (see mouseUp).
             guard NSEvent.pressedMouseButtons & 1 != 0 else { return }
             var wid: CGWindowID = 0
-            guard _AXUIElementGetWindow(element, &wid) == .success, let m = windows[wid], !m.floating,
-                  lastFrames[wid] != nil else { return }
+            guard _AXUIElementGetWindow(element, &wid) == .success, let m = windows[wid] else { return }
+            // The border steps aside until the mouse is released (tiled or floating).
+            if borderDragHold != wid {
+                borderDragHold = wid
+                if wid == focused, borderFadedFor != wid { border?.fadeOut(); borderFadedFor = wid }
+            }
+            guard !m.floating, lastFrames[wid] != nil else { return }
             if dragging.insert(wid).inserted {
                 anims[wid] = nil
                 log("drag started: \(wid) \(name(wid))")

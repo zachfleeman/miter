@@ -34,7 +34,8 @@ final class Hotkeys {
         if let mouseTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
             eventsOfInterest: CGEventMask(1 << CGEventType.mouseMoved.rawValue)
-                | CGEventMask(1 << CGEventType.leftMouseUp.rawValue),
+                | CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
+                | CGEventMask(1 << CGEventType.leftMouseDragged.rawValue),
             callback: mouseCallback, userInfo: me) {
             self.mouseTap = mouseTap
             CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, mouseTap, 0), .commonModes)
@@ -65,7 +66,11 @@ final class Hotkeys {
             if let mouseTap { CGEvent.tapEnable(tap: mouseTap, enable: true) }
             return
         }
-        if type == .leftMouseUp { manager.mouseUp(at: event.location) } else { manager.mouseMoved(to: event.location) }
+        switch type {
+        case .leftMouseUp: manager.mouseUp(at: event.location)
+        case .leftMouseDragged: manager.mouseDragged()
+        default: manager.mouseMoved(to: event.location)
+        }
     }
 }
 
