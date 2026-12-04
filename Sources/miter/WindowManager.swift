@@ -976,11 +976,12 @@ final class WindowManager {
             hit = visibleFloating().first { contains($0.value, p) }?.key
                 ?? frontFrames().first { contains($0.value, p) }?.key
         }
-        guard let hit, hit != focused, let m = windows[hit] else { return }
+        guard let hit, hit != focused, windows[hit] != nil else { return }
         if let r = mouseRejected, r.wid == hit, nowNS() - r.at < 150_000_000 { return }
-        // Something else on top (menu, popover, Dock)? Leave focus alone.
+        // The guess comes from known frames; the WindowServer says what's really on top
+        // (another managed window, or a menu/popover/Dock that should keep focus put).
         let top = topWindow(at: p)
-        guard top.wid == hit else {
+        guard let target = top.wid, target != focused, let m = windows[target] else {
             mouseRejected = (hit, nowNS())
             if let blocker = top.blocker, blocker != lastBlocker || nowNS() - lastBlockerLogged > 2_000_000_000 {
                 log("mouse focus blocked by \(blocker)")
@@ -989,10 +990,10 @@ final class WindowManager {
             }
             return
         }
-        focused = hit
+        focused = target
         updateBorder()
-        workers[m.pid]?.focus(hit, raise: zoomed[m.display] != nil)
-        log("mouse → focus \(hit) \(workers[m.pid]?.name ?? "")")
+        workers[m.pid]?.focus(target, raise: zoomed[m.display] != nil)
+        log("mouse → focus \(target) \(workers[m.pid]?.name ?? "")")
     }
 
     /// Hides the border as soon as the focused window is dragged (the
@@ -1092,6 +1093,113 @@ final class WindowManager {
 
     // MARK: Commands
 
+    private func handleNewWindow(_ spec: String, _ menu: String, _ item: String) -> String {
+        var what = ""
+        guard let target = resolveApp(spec) else { what = "new window: can't find app \(spec)"; return what }
+        let isRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).isEmpty
+        reserveSlot(for: target.bundleID, timeout: isRunning ? 1.5 : 6)
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).first,
+           let worker = workers[running.processIdentifier] {
+            worker.pressMenuItem(menu: menu, item: item) { [weak self] ok, ns in
+                if ok {
+                    self?.log(String(format: "  pressed %@ › %@ in %@ (%.1f ms)", menu, item, worker.name, Double(ns) / 1e6))
+                } else {
+                    self?.log("  \(menu) › \(item) not found in \(worker.name); opening the app")
+                    NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
+                }
+            }
+            what = "new window: \(worker.name)"
+        } else {
+            NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
+            what = "new window: launching \(target.url.lastPathComponent)"
+        }
+        return what
+    }
+
+    private func handleFocusDisplay(_ dir: Direction) -> String {
+        var what = ""
+        // Untested: needs a second display.
+        guard let current = commandDisplay(), let from = displays.first(where: { $0.id == current }) else { return what }
+        let others = displays.filter { d in
+            switch dir {
+            case .right: return d.frame.midX > from.frame.midX
+            case .left: return d.frame.midX < from.frame.midX
+            case .down: return d.frame.midY > from.frame.midY
+            case .up: return d.frame.midY < from.frame.midY
+            }
+        }
+        guard let target = others.min(by: { abs($0.frame.midX - from.frame.midX) + abs($0.frame.midY - from.frame.midY)
+                                          < abs($1.frame.midX - from.frame.midX) + abs($1.frame.midY - from.frame.midY) }),
+              let set = spaces[target.id] else { what = "focus display \(dir): none"; return what }
+        if let w = set.lastFocused[set.active].flatMap({ windows[$0]?.workspace == set.active ? $0 : nil })
+            ?? set.activeTree.windowIDs.first {
+            focus(w)
+            what = "focus display \(target.id) → \(w) \(name(w))"
+        } else {
+            // Nothing to focus: move the pointer there so commands target that display.
+            focused = nil
+            focusedDisplay = target.id
+            CGWarpMouseCursorPosition(CGPoint(x: target.visible.midX, y: target.visible.midY))
+            what = "focus display \(target.id) (empty)"
+        }
+        return what
+    }
+
+    private func handleToggleScratchpad() -> String {
+        var what = ""
+        let scratch = windows.filter { $0.value.workspace == WindowManager.scratchpad }.map(\.key).sorted()
+        guard !scratch.isEmpty, let d = displays.first(where: { $0.id == commandDisplay() }) ?? displays.first else {
+            what = "scratchpad: empty"; return what
+        }
+        scratchVisible.toggle()
+        if scratchVisible {
+            // Centred over the current workspace, cascading.
+            for (i, wid) in scratch.enumerated() {
+                guard let m = windows[wid] else { continue }
+                windows[wid]?.display = d.id
+                let w = (d.visible.width * 0.7).rounded(), h = (d.visible.height * 0.7).rounded()
+                let r = Rect(x: d.visible.midX - w / 2 + Double(i) * 30, y: d.visible.midY - h / 2 + Double(i) * 30,
+                             width: w, height: h).rounded
+                shown[wid] = r
+                workers[m.pid]?.invalidate(wid)
+                workers[m.pid]?.submit([(wid, r)], final: true)
+            }
+            if let last = scratch.last { focus(last) }
+        } else {
+            for wid in scratch { hide(wid) }
+            let set = spaces[d.id]
+            if let set, let back = set.lastFocused[set.active] ?? set.activeTree.windowIDs.first { focus(back) }
+        }
+        what = "scratchpad \(scratchVisible ? "shown" : "hidden")"
+        return what
+    }
+
+    private func handleReload() -> String {
+        var what = ""
+        let old = config
+        config = Config.load(path: config.file, fallbackMod: .maskCommand)
+        configStamp = Config.stamp(config.file)
+        resolvedApps = [:]
+        if (old.border, old.borderWidth, old.borderRadius, old.borderAngle) != (config.border, config.borderWidth, config.borderRadius, config.borderAngle)
+            || old.borderColors != config.borderColors || old.inactiveColors != config.inactiveColors || old.inactiveBorder != config.inactiveBorder {
+            for b in inactiveBorders.values { b.close() }
+            inactiveBorders = [:]
+            border?.close()                          // one border window, never two
+            border = makeBorder()
+            borderFadedFor = nil
+            updateBorder()
+        }
+        if old.masterRatio != config.masterRatio {
+            // Workspaces still at the old default master width follow the new one.
+            for set in spaces.values { for i in 0..<set.count where abs(set.masterRatio[i] - old.masterRatio) < 0.001 { set.masterRatio[i] = config.masterRatio } }
+        }
+        onConfigReload?(config)
+        for set in spaces.values { applyWorkspaceLayouts(set) }
+        layoutAll()
+        what = "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
+        return what
+    }
+
     func run(_ command: Command) {
         floatingCache = nil
         let t0 = nowNS()
@@ -1103,12 +1211,7 @@ final class WindowManager {
             what = "focus \(dir) → \(target) \(name(target))"
 
         case .swap(let dir):
-            guard let f = focused, let fm = windows[f], !fm.floating,
-                  let target = neighbor(dir), let tm = windows[target], !tm.floating else { what = "swap: nothing"; break }
-            swapTiles(f, target)
-            focusedDisplay = tm.display
-            layout([fm.display, tm.display])
-            what = "swap \(dir) \(f)↔\(target)"
+            what = handleSwap(dir)
 
         case .toggleSplit:
             guard let f = focused, let m = windows[f], !m.floating else { break }
@@ -1117,20 +1220,7 @@ final class WindowManager {
             what = "togglesplit \(f)"
 
         case .toggleFloat:
-            guard let f = focused, let m = windows[f] else { break }
-            if m.floating {
-                windows[f]?.floating = false
-                let d = displays.first { $0.id == m.display } ?? displays[0]
-                trees[m.display]?.insert(f, splitting: nil, in: d.visible, gap: config.innerGap)
-            } else {
-                windows[f]?.floating = true
-                trees[m.display]?.remove(f)
-                if zoomed[m.display] == f { zoomed[m.display] = nil }
-                lastFrames[f] = nil
-            }
-            workers[m.pid]?.invalidate(f)
-            layout([m.display])
-            what = "float \(f) → \(windows[f]?.floating == true ? "floating" : "tiled")"
+            what = handleToggleFloat()
 
         case .focusFloating:
             what = focusFloating()
@@ -1142,16 +1232,7 @@ final class WindowManager {
             what = "zoom \(f) \(zoomed[m.display] == f ? "on" : "off")"
 
         case .fullscreen:
-            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-            if let f = focused, let m = windows[f], m.pid == front {
-                // Leaving native fullscreen makes a new window; this puts it back in place.
-                fullscreenHome[f] = (m.display, m.workspace, trees[m.display]?.spot(of: f))
-                workers[m.pid]?.toggleFullscreen(f)
-                what = "fullscreen \(f)"
-            } else if let w = workers[front] {
-                w.toggleFullscreen(nil)       // the app's window may be fullscreen (unmanaged)
-                what = "fullscreen: \(w.name)'s focused window"
-            }
+            what = handleFullscreen()
 
         case .close:
             guard let f = focused, let m = windows[f] else { break }
@@ -1166,20 +1247,7 @@ final class WindowManager {
             what = "close \(wid)"
 
         case .resize(let px, let axis, let window):
-            guard let f = window ?? focused, let m = windows[f], !m.floating,
-                  let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] else { break }
-            if let set = spaces[m.display], set.modes[set.active] == .master, axis != .vertical {
-                let grow = tree.windowIDs.first == f ? px : -px
-                set.masterRatio[set.active] = min(0.9, max(0.1, set.masterRatio[set.active] + grow / d.visible.width))
-                layout([m.display])
-                what = "master width \(Int(set.masterRatio[set.active] * 100))%"
-                break
-            }
-            // Rift's resize_window_by has no axis: try width, then height.
-            let axes: [Orientation] = axis.map { [$0] } ?? [.horizontal, .vertical]
-            let done = axes.first { tree.resize(f, by: px, axis: $0, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
-            layout([m.display])
-            what = "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done == nil ? " (no divider)" : "")"
+            what = handleResize(px, axis, window)
 
         case .setAnimate(let on):
             config.animate = on
@@ -1221,53 +1289,13 @@ final class WindowManager {
             what = "\(forward ? "next" : "prev") window → \(target) \(name(target))"
 
         case .newWindow(let spec, let menu, let item):
-            guard let target = resolveApp(spec) else { what = "new window: can't find app \(spec)"; break }
-            let isRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).isEmpty
-            reserveSlot(for: target.bundleID, timeout: isRunning ? 1.5 : 6)
-            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).first,
-               let worker = workers[running.processIdentifier] {
-                worker.pressMenuItem(menu: menu, item: item) { [weak self] ok, ns in
-                    if ok {
-                        self?.log(String(format: "  pressed %@ › %@ in %@ (%.1f ms)", menu, item, worker.name, Double(ns) / 1e6))
-                    } else {
-                        self?.log("  \(menu) › \(item) not found in \(worker.name); opening the app")
-                        NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
-                    }
-                }
-                what = "new window: \(worker.name)"
-            } else {
-                NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
-                what = "new window: launching \(target.url.lastPathComponent)"
-            }
+            what = handleNewWindow(spec, menu, item)
 
         case .swallow:
             return
 
         case .focusDisplay(let dir):
-            // Untested: needs a second display.
-            guard let current = commandDisplay(), let from = displays.first(where: { $0.id == current }) else { break }
-            let others = displays.filter { d in
-                switch dir {
-                case .right: return d.frame.midX > from.frame.midX
-                case .left: return d.frame.midX < from.frame.midX
-                case .down: return d.frame.midY > from.frame.midY
-                case .up: return d.frame.midY < from.frame.midY
-                }
-            }
-            guard let target = others.min(by: { abs($0.frame.midX - from.frame.midX) + abs($0.frame.midY - from.frame.midY)
-                                              < abs($1.frame.midX - from.frame.midX) + abs($1.frame.midY - from.frame.midY) }),
-                  let set = spaces[target.id] else { what = "focus display \(dir): none"; break }
-            if let w = set.lastFocused[set.active].flatMap({ windows[$0]?.workspace == set.active ? $0 : nil })
-                ?? set.activeTree.windowIDs.first {
-                focus(w)
-                what = "focus display \(target.id) → \(w) \(name(w))"
-            } else {
-                // Nothing to focus: move the pointer there so commands target that display.
-                focused = nil
-                focusedDisplay = target.id
-                CGWarpMouseCursorPosition(CGPoint(x: target.visible.midX, y: target.visible.midY))
-                what = "focus display \(target.id) (empty)"
-            }
+            what = handleFocusDisplay(dir)
 
         case .cycleLayout, .setLayout:
             guard let d = commandDisplay(), let set = spaces[d] else { break }
@@ -1278,84 +1306,22 @@ final class WindowManager {
             what = "layout → \(set.modes[set.active] == .master ? "master-stack" : "dwindle")"
 
         case .moveToScratchpad:
-            guard let f = focused, let m = windows[f] else { break }
-            if !m.floating {
-                spaces[m.display]?.remove(f)
-                lastFrames[f] = nil
-                layout([m.display])
-            }
-            windows[f]?.floating = true
-            windows[f]?.workspace = WindowManager.scratchpad
-            if !scratchVisible {
-                hide(f)
-                // Don't leave focus on a window that's now hidden.
-                let set = spaces[m.display]
-                let back = set?.lastFocused[set!.active].flatMap { $0 != f && windows[$0]?.workspace == set!.active ? $0 : nil }
-                    ?? set?.activeTree.windowIDs.first
-                if let back { focus(back) } else { focused = nil; updateBorder() }
-            }
-            stateChanged()
-            what = "moved \(f) \(name(f)) to the scratchpad"
+            what = handleMoveToScratchpad()
 
         case .toggleScratchpad:
-            let scratch = windows.filter { $0.value.workspace == WindowManager.scratchpad }.map(\.key).sorted()
-            guard !scratch.isEmpty, let d = displays.first(where: { $0.id == commandDisplay() }) ?? displays.first else {
-                what = "scratchpad: empty"; break
-            }
-            scratchVisible.toggle()
-            if scratchVisible {
-                // Centred over the current workspace, cascading.
-                for (i, wid) in scratch.enumerated() {
-                    guard let m = windows[wid] else { continue }
-                    windows[wid]?.display = d.id
-                    let w = (d.visible.width * 0.7).rounded(), h = (d.visible.height * 0.7).rounded()
-                    let r = Rect(x: d.visible.midX - w / 2 + Double(i) * 30, y: d.visible.midY - h / 2 + Double(i) * 30,
-                                 width: w, height: h).rounded
-                    shown[wid] = r
-                    workers[m.pid]?.invalidate(wid)
-                    workers[m.pid]?.submit([(wid, r)], final: true)
-                }
-                if let last = scratch.last { focus(last) }
-            } else {
-                for wid in scratch { hide(wid) }
-                let set = spaces[d.id]
-                if let set, let back = set.lastFocused[set.active] ?? set.activeTree.windowIDs.first { focus(back) }
-            }
-            what = "scratchpad \(scratchVisible ? "shown" : "hidden")"
+            what = handleToggleScratchpad()
 
         case .toggleStack:
-            guard let f = focused, let m = windows[f], !m.floating,
-                  let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display],
-                  tree.toggleStack(f, in: d.visible, gap: config.innerGap) else { what = "stack: nothing"; break }
-            layout([m.display])
-            focus(f)
-            what = tree.stack(of: f).map { "stacked \($0.count) windows" } ?? "unstacked"
+            what = handleToggleStack()
 
         case .join(let dir):
-            guard let f = focused, let m = windows[f], !m.floating, let target = neighbor(dir),
-                  let tm = windows[target], tm.display == m.display, !tm.floating,
-                  let d = displays.first(where: { $0.id == m.display }) else { what = "join: nothing"; break }
-            trees[m.display]?.join(f, into: target, in: d.visible, gap: config.innerGap)
-            layout([m.display])
-            focus(f)
-            what = "joined \(f) into \(target)'s stack"
+            what = handleJoin(dir)
 
         case .unjoin:
-            guard let f = focused, let m = windows[f], let d = displays.first(where: { $0.id == m.display }),
-                  trees[m.display]?.stack(of: f) != nil else { what = "unjoin: not stacked"; break }
-            trees[m.display]?.unjoin(f, in: d.visible, gap: config.innerGap)
-            layout([m.display])
-            focus(f)
-            what = "unjoined \(f)"
+            what = handleUnjoin()
 
         case .exec(let argv):
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: argv[0])
-            p.arguments = Array(argv.dropFirst())
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            do { try p.run(); what = "exec \(argv.joined(separator: " "))" }
-            catch { what = "exec failed: \(error.localizedDescription)" }
+            what = handleExec(argv)
 
         case .retile:
             minSizes.removeAll()          // relearned if they still apply
@@ -1365,27 +1331,7 @@ final class WindowManager {
             what = "retile"
 
         case .reload:
-            let old = config
-            config = Config.load(path: config.file, fallbackMod: .maskCommand)
-            configStamp = Config.stamp(config.file)
-            resolvedApps = [:]
-            if (old.border, old.borderWidth, old.borderRadius, old.borderAngle) != (config.border, config.borderWidth, config.borderRadius, config.borderAngle)
-                || old.borderColors != config.borderColors || old.inactiveColors != config.inactiveColors || old.inactiveBorder != config.inactiveBorder {
-                for b in inactiveBorders.values { b.close() }
-                inactiveBorders = [:]
-                border?.close()                          // one border window, never two
-                border = makeBorder()
-                borderFadedFor = nil
-                updateBorder()
-            }
-            if old.masterRatio != config.masterRatio {
-                // Workspaces still at the old default master width follow the new one.
-                for set in spaces.values { for i in 0..<set.count where abs(set.masterRatio[i] - old.masterRatio) < 0.001 { set.masterRatio[i] = config.masterRatio } }
-            }
-            onConfigReload?(config)
-            for set in spaces.values { applyWorkspaceLayouts(set) }
-            layoutAll()
-            what = "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
+            what = handleReload()
 
         case .openSettings:
             onOpenSettings?()
@@ -1425,6 +1371,141 @@ final class WindowManager {
             restoreAndExit()
         }
         log(String(format: "%@  [%.0f µs hot path]", what, Double(nowNS() - t0) / 1e3))
+    }
+
+    // MARK: Commands
+
+    private func handleSwap(_ dir: Direction) -> String {
+        var what = ""
+        guard let f = focused, let fm = windows[f], !fm.floating,
+              let target = neighbor(dir), let tm = windows[target], !tm.floating else { what = "swap: nothing"; return what }
+        swapTiles(f, target)
+        focusedDisplay = tm.display
+        layout([fm.display, tm.display])
+        what = "swap \(dir) \(f)↔\(target)"
+        return what
+    }
+
+    private func handleToggleFloat() -> String {
+        var what = ""
+        guard let f = focused, let m = windows[f] else { return what }
+        if m.floating {
+            windows[f]?.floating = false
+            let d = displays.first { $0.id == m.display } ?? displays[0]
+            trees[m.display]?.insert(f, splitting: nil, in: d.visible, gap: config.innerGap)
+        } else {
+            windows[f]?.floating = true
+            trees[m.display]?.remove(f)
+            if zoomed[m.display] == f { zoomed[m.display] = nil }
+            lastFrames[f] = nil
+        }
+        workers[m.pid]?.invalidate(f)
+        layout([m.display])
+        what = "float \(f) → \(windows[f]?.floating == true ? "floating" : "tiled")"
+        return what
+    }
+
+    private func handleFullscreen() -> String {
+        var what = ""
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        if let f = focused, let m = windows[f], m.pid == front {
+            // Leaving native fullscreen makes a new window; this puts it back in place.
+            fullscreenHome[f] = (m.display, m.workspace, trees[m.display]?.spot(of: f))
+            workers[m.pid]?.toggleFullscreen(f)
+            what = "fullscreen \(f)"
+        } else if let w = workers[front] {
+            w.toggleFullscreen(nil)       // the app's window may be fullscreen (unmanaged)
+            what = "fullscreen: \(w.name)'s focused window"
+        }
+        return what
+    }
+
+    private func handleResize(_ px: Double, _ axis: Orientation?, _ window: WindowID?) -> String {
+        var what = ""
+        guard let f = window ?? focused, let m = windows[f], !m.floating,
+              let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] else { return what }
+        if let set = spaces[m.display], set.modes[set.active] == .master, axis != .vertical {
+            let grow = tree.windowIDs.first == f ? px : -px
+            set.masterRatio[set.active] = min(0.9, max(0.1, set.masterRatio[set.active] + grow / d.visible.width))
+            layout([m.display])
+            what = "master width \(Int(set.masterRatio[set.active] * 100))%"
+            return what
+        }
+        // Rift's resize_window_by has no axis: try width, then height.
+        let axes: [Orientation] = axis.map { [$0] } ?? [.horizontal, .vertical]
+        let done = axes.first { tree.resize(f, by: px, axis: $0, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
+        layout([m.display])
+        what = "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done == nil ? " (no divider)" : "")"
+        return what
+    }
+
+    private func handleMoveToScratchpad() -> String {
+        var what = ""
+        guard let f = focused, let m = windows[f] else { return what }
+        if !m.floating {
+            spaces[m.display]?.remove(f)
+            lastFrames[f] = nil
+            layout([m.display])
+        }
+        windows[f]?.floating = true
+        windows[f]?.workspace = WindowManager.scratchpad
+        if !scratchVisible {
+            hide(f)
+            // Don't leave focus on a window that's now hidden.
+            let set = spaces[m.display]
+            let back = set?.lastFocused[set!.active].flatMap { $0 != f && windows[$0]?.workspace == set!.active ? $0 : nil }
+                ?? set?.activeTree.windowIDs.first
+            if let back { focus(back) } else { focused = nil; updateBorder() }
+        }
+        stateChanged()
+        what = "moved \(f) \(name(f)) to the scratchpad"
+        return what
+    }
+
+    private func handleToggleStack() -> String {
+        var what = ""
+        guard let f = focused, let m = windows[f], !m.floating,
+              let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display],
+              tree.toggleStack(f, in: d.visible, gap: config.innerGap) else { what = "stack: nothing"; return what }
+        layout([m.display])
+        focus(f)
+        what = tree.stack(of: f).map { "stacked \($0.count) windows" } ?? "unstacked"
+        return what
+    }
+
+    private func handleJoin(_ dir: Direction) -> String {
+        var what = ""
+        guard let f = focused, let m = windows[f], !m.floating, let target = neighbor(dir),
+              let tm = windows[target], tm.display == m.display, !tm.floating,
+              let d = displays.first(where: { $0.id == m.display }) else { what = "join: nothing"; return what }
+        trees[m.display]?.join(f, into: target, in: d.visible, gap: config.innerGap)
+        layout([m.display])
+        focus(f)
+        what = "joined \(f) into \(target)'s stack"
+        return what
+    }
+
+    private func handleUnjoin() -> String {
+        var what = ""
+        guard let f = focused, let m = windows[f], let d = displays.first(where: { $0.id == m.display }),
+              trees[m.display]?.stack(of: f) != nil else { what = "unjoin: not stacked"; return what }
+        trees[m.display]?.unjoin(f, in: d.visible, gap: config.innerGap)
+        layout([m.display])
+        focus(f)
+        what = "unjoined \(f)"
+        return what
+    }
+
+    private func handleExec(_ argv: [String]) -> String {
+        var what = ""
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: argv[0])
+        p.arguments = Array(argv.dropFirst())
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run(); what = "exec \(argv.joined(separator: " "))" }
+        catch { what = "exec failed: \(error.localizedDescription)" }
+        return what
     }
 
     /// Reserves a tile for `bundleID`'s next window and lays out now, so

@@ -17,7 +17,7 @@ import daemon
 MITER = daemon.BIN
 TMP = tempfile.mkdtemp(prefix="miter-bench-")
 
-H, L, ONE, TWO, RET = 4, 37, 18, 19, 36
+H, L, ONE, TWO, RET = 4, 37, 28, 25, 36   # workspaces 8 and 9: empty by convention, never the user's
 WMS = {
     # name: (focus right, focus left, ws1, ws2, move-to-2-and-follow, new terminal, label)
     "miter":     dict(new=(RET, "cmd"), new_label="built-in new_window"),
@@ -35,15 +35,12 @@ def pid_of(fragment):
         if fragment in comm: return int(pid)
 
 def stop_all():
-    run(MITER, "ctl", "quit")
-    run(f"{ROOT}/.build/debug/miter", "ctl", "quit")
-    run("rift", "service", "stop")
-    run("killall", "AeroSpace")
-    time.sleep(2)
+    daemon.stop()
+    time.sleep(1)
 
 def start(name):
     if name == "miter":
-        daemon.start(f"{TMP}/miter.log")
+        daemon.start(f"{TMP}/miter.log", workspace=8)
         time.sleep(2.5)
         run(MITER, "ctl", "animate", "off")
         run(MITER, "ctl", "ffm", "off")
@@ -89,7 +86,7 @@ def bench(name):
         time.sleep(0.3)
     r["focus"] = focus
 
-    # Workspaces: move the focused test window to 2 (following), then alternate.
+    # Workspaces: move the focused test window to 9 (following), then alternate 8 and 9.
     wm("frontmost-to", h2); time.sleep(0.4)
     wm("presswatch", TWO, "cmd,shift", 800); time.sleep(0.6)
     ws = []

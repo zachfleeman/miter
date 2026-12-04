@@ -85,6 +85,22 @@ try:
         check("...and back onto a tile next to it", wait(lambda: focused() == target), f"{focused()} (wanted {target})")
     daemon.ctl("ffm", "off")
 
+    # A tile covering the floating window: the pointer over that spot focuses the tile
+    # (the WindowServer's top window wins, not the floating window underneath).
+    daemon.ctl("focus", a); time.sleep(0.5)                 # A in front of C (same app: key window on top)
+    daemon.ctl("focus", b); time.sleep(0.5)
+    fa, fc = frames()[a], frames()[c]
+    spot = next(((x, y) for x in range(max(fa[0], fc[0]) + 20, min(fa[0] + fa[2], fc[0] + fc[2]) - 20, 20)
+                 for y in range(max(fa[1], fc[1]) + 40, min(fa[1] + fa[3], fc[1] + fc[3]) - 20, 20)
+                 if topmost(x, y) == a), None)
+    if spot is None:
+        check("setup: a spot where tile A covers floating C", False, f"A {fa} C {fc}")
+    else:
+        daemon.ctl("ffm", "on"); time.sleep(0.2)
+        daemon.wmtool("move", *spot)
+        check("pointer where a tile covers the floating window: the tile gets focus", wait(lambda: focused() == a), f"{focused()} (wanted {a})")
+        daemon.ctl("ffm", "off")
+
 finally:
     for w in ids: daemon.ctl("close", w)
     time.sleep(0.8); open(cmd, "a").write("stop\n")
