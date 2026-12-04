@@ -168,6 +168,19 @@ final class SettingsModel: ObservableObject {
     }
 
     var colors: [HexColor] { draftColors ?? config.borderColors }
+    @Published var draftInactive: [HexColor]?
+    var inactiveColors: [HexColor] { draftInactive ?? config.inactiveColors }
+
+    func setInactiveColors(_ colors: [HexColor]) {
+        draftInactive = colors
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.set("settings.border", "inactive_colors", .strings(colors.map(\.hex)))
+            self?.draftInactive = nil
+        }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
 
     func setColors(_ colors: [HexColor], soon: Bool) {
         let change = [("settings.border", "active_colors", TOMLEdit.Value.strings(colors.map(\.hex)))]
@@ -327,7 +340,7 @@ private struct AppearancePane: View {
     var body: some View {
         Form {
             Section {
-                DesktopPreview(config: c, colors: model.colors)
+                DesktopPreview(config: c, colors: model.colors, inactive: c.inactiveBorder ? model.inactiveColors : nil)
                     .frame(height: 210)
                     .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
             }
@@ -357,6 +370,13 @@ private struct AppearancePane: View {
                     NumberRow(label: "Gradient angle", value: c.borderAngle, range: 0...360, step: 15, unit: "°") {
                         model.set("settings.border", "angle", .number($0))
                     }
+                    Toggle("Border around the other windows", isOn: model.bool("settings.border", "inactive_enabled", \.inactiveBorder))
+                    LabeledContent("Other windows' color") {
+                        ColorPicker("", selection: Binding(get: { model.inactiveColors[0].swiftUI },
+                                                           set: { model.setInactiveColors([HexColor($0)]) }),
+                                    supportsOpacity: true).labelsHidden()
+                    }
+                    .disabled(!c.inactiveBorder)
                     LabeledContent("Presets") {
                         HStack(spacing: 10) {
                             ForEach(BorderPreset.all, id: \.name) { p in
@@ -1013,6 +1033,7 @@ private struct FilePane: View {
 private struct DesktopPreview: View {
     let config: Config
     let colors: [HexColor]
+    var inactive: [HexColor]?
 
     var body: some View {
         GeometryReader { g in
@@ -1032,6 +1053,16 @@ private struct DesktopPreview: View {
                     tile(i == 0 ? "Focused" : "", corner: corner)
                         .frame(width: r.width, height: r.height)
                         .offset(x: r.minX, y: r.minY)
+                }
+                if config.border, let inactive {
+                    let w = max(1, config.borderWidth * k)
+                    ForEach(Array([top, bottom].enumerated()), id: \.offset) { _, r in
+                        RoundedRectangle(cornerRadius: config.borderRadius * k + w, style: .continuous)
+                            .strokeBorder(LinearGradient(colors: inactive.count == 1 ? [inactive[0].swiftUI, inactive[0].swiftUI] : inactive.map(\.swiftUI),
+                                                         startPoint: .bottomLeading, endPoint: .topTrailing), lineWidth: w)
+                            .frame(width: r.width + 2 * w, height: r.height + 2 * w)
+                            .offset(x: r.minX - w, y: r.minY - w)
+                    }
                 }
                 if config.border {
                     let w = max(1, config.borderWidth * k)

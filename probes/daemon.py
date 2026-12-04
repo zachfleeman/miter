@@ -5,7 +5,7 @@ own Accessibility grant; the test process doesn't. Anything that needs the
 grant, like posting mouse and key events, runs through the daemon:
 `miter ctl exec wmtool ...` starts wmtool as a child of Miter.app.
 """
-import os, re, subprocess, time, uuid
+import atexit, os, re, subprocess, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -65,6 +65,9 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=T
     args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else []) + list(extra)
     if allow_wmtool:
         args += ["--allow-exec", WM]
+    global _restored
+    _restored = False
+    atexit.register(_restore_on_exit)          # even if the script dies early
     subprocess.run(args, check=True)
     end = time.time() + timeout
     while time.time() < end:
@@ -90,9 +93,19 @@ def stop(timeout=5):
 AGENT = os.path.expanduser("~/Library/LaunchAgents/dev.miter.plist")
 
 
+_restored = True
+
+
+def _restore_on_exit():
+    if not _restored:
+        restore_user_daemon()
+
+
 def restore_user_daemon():
     """Leave one quiet daemon running, as the user runs it: the login item
     (launchd) if it's installed, else the app started directly."""
+    global _restored
+    _restored = True
     if running():
         ctl("workspace", 1); time.sleep(0.3)        # back to the user's workspace
     stop()

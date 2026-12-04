@@ -53,6 +53,9 @@ struct Config {
     var borderColors = [HexColor(r: 0x33 / 255.0, g: 0xcc / 255.0, b: 1, a: 0xee / 255.0),
                         HexColor(r: 0, g: 1, b: 0x99 / 255.0, a: 0xee / 255.0)]
     var borderAngle = 45.0
+    /// Borders on the other windows (Hyprland's col.inactive_border).
+    var inactiveBorder = false
+    var inactiveColors = [HexColor(r: 0x59 / 255.0, g: 0x59 / 255.0, b: 0x59 / 255.0, a: 0xaa / 255.0)]
     /// The window animation's curve: a preset name or [x1, y1, x2, y2].
     var animationCurveName = "ease_out_quint"
     var animationCurve = CubicBezier.easeOutQuint
@@ -130,6 +133,11 @@ struct Config {
             case ("settings.border", "active_colors"):
                 let colors = (value.array ?? [value]).compactMap { $0.string.flatMap(HexColor.init) }
                 if !colors.isEmpty { c.borderColors = colors } else { c.unsupported.append("border active_colors: \(describe(value))") }
+            case ("settings.border", "inactive_enabled"):
+                c.inactiveBorder = value.bool ?? c.inactiveBorder
+            case ("settings.border", "inactive_colors"):
+                let colors = (value.array ?? [value]).compactMap { $0.string.flatMap(HexColor.init) }
+                if !colors.isEmpty { c.inactiveColors = colors } else { c.unsupported.append("border inactive_colors: \(describe(value))") }
             case ("settings.border", "angle"):
                 c.borderAngle = value.number ?? c.borderAngle
             case ("settings", "animation_curve"):

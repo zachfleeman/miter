@@ -903,6 +903,7 @@ final class WindowManager {
         }
         for (pid, batch) in moving { workers[pid]?.submit(batch, final: false) }
         if let f = focused, landed.values.contains(where: { $0.contains { $0.0 == f } }) { updateBorder() }
+        else if !landed.isEmpty, anims.isEmpty { updateInactiveBorders() }   // the others' borders come back
         for (pid, batch) in landed {
             let name = workers[pid]?.name ?? "?"
             let count = batch.count
@@ -1443,7 +1444,9 @@ final class WindowManager {
             configStamp = Config.stamp(config.file)
             resolvedApps = [:]
             if (old.border, old.borderWidth, old.borderRadius, old.borderAngle) != (config.border, config.borderWidth, config.borderRadius, config.borderAngle)
-                || old.borderColors != config.borderColors {
+                || old.borderColors != config.borderColors || old.inactiveColors != config.inactiveColors || old.inactiveBorder != config.inactiveBorder {
+                for b in inactiveBorders.values { b.close() }
+                inactiveBorders = [:]
                 border?.close()                          // one border window, never two
                 border = makeBorder()
                 borderFadedFor = nil
@@ -1868,10 +1871,11 @@ final class WindowManager {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard let f = self.focused, self.borderShows(f), !NSApp.isActive else {
-                self.borderFadedFor = nil; border.show(around: nil); return
+                self.borderFadedFor = nil; border.show(around: nil); self.updateInactiveBorders(); return
             }
             if self.anims[f] != nil || self.borderDragHold == f {
                 if self.borderFadedFor != f { border.fadeOut(); self.borderFadedFor = f }
+                self.updateInactiveBorders()
                 return
             }
             let frame = self.lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
@@ -1886,6 +1890,7 @@ final class WindowManager {
             }
             self.borderFadedFor = nil
             self.refreshBorderHoles()          // follow the order as the focus change lands
+            self.updateInactiveBorders()
         }
     }
 
@@ -2084,7 +2089,49 @@ final class WindowManager {
     private func recutBorder() {
         guard let border, let f = focused, borderFadedFor == nil, let drawn = borderDrawnAt else { return }
         border.setHoles(borderHoles(for: f, around: drawn))
+        updateInactiveBorders()
         watchHoles()
+    }
+
+    // MARK: Inactive borders
+
+    /// Borders around the other showing windows (settings.border.inactive_enabled).
+    private var inactiveBorders: [WindowID: Border] = [:]
+
+    private func updateInactiveBorders() {
+        let enabled = config.border && config.inactiveBorder
+        // Moving windows: step aside (as the focused border does) until they land.
+        if enabled, NSApp.isActive || !anims.isEmpty || borderDragHold != nil {
+            for b in inactiveBorders.values { b.show(around: nil) }
+            return
+        }
+        var frames: [WindowID: CGRect] = [:]
+        if enabled {
+            for (wid, m) in windows where wid != focused && isShowing(m) {
+                let r = m.floating ? SkyLight.bounds(wid) : lastFrames[wid].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+                if let r { frames[wid] = r }
+            }
+        }
+        for (wid, b) in inactiveBorders where frames[wid] == nil {
+            b.close()
+            inactiveBorders[wid] = nil
+        }
+        guard !frames.isEmpty else { return }
+        let order = WindowManager.onScreenOrder()
+        let all = windows.compactMap { wid, m -> (WindowID, CGRect)? in
+            guard isShowing(m) else { return nil }
+            return (m.floating ? SkyLight.bounds(wid) : lastFrames[wid].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }).map { (wid, $0) }
+        }
+        for (wid, frame) in frames {
+            // Cut out whatever is in front of it where its outline runs.
+            let band = frame.insetBy(dx: -config.borderWidth, dy: -config.borderWidth)
+            let mine = order.firstIndex(of: wid) ?? .max
+            let holes = all.filter { $0.0 != wid && $0.1.intersects(band) && (order.firstIndex(of: $0.0) ?? .max) < mine }.map(\.1)
+            let b = inactiveBorders[wid] ?? Border(width: config.borderWidth, radius: config.borderRadius,
+                                                     colors: config.inactiveColors, angle: config.borderAngle)
+            inactiveBorders[wid] = b
+            b.show(around: frame, holes: holes)
+        }
     }
 
     /// Some reorderings send no event at all (an app bringing its window
@@ -2174,6 +2221,9 @@ final class WindowManager {
             + "colors \(c.borderColors.map(\.hex).joined(separator: ",")) at \(c.borderAngle)°, curve \(c.animationCurveName), master \(c.masterRatio), "
             + "layouts \(c.workspaceLayouts.keys.sorted().map { "\($0 + 1):\(c.workspaceLayouts[$0]!)" }.joined(separator: ","))")
         if let border { print(border.debugSummary) }
+        if !inactiveBorders.isEmpty {
+            print("inactive borders: " + inactiveBorders.keys.sorted().map { "\($0) \(inactiveBorders[$0]!.debugSummary.replacingOccurrences(of: "border: ", with: ""))" }.joined(separator: " | "))
+        }
         print(Hotkeys.deliverySummary)
         for d in displays {
             let set = spaces[d.id]
