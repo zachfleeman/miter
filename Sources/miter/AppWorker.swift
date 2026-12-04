@@ -209,12 +209,18 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool)], _ dones: [@Sendable (UInt64, Int) -> Void]) {
         let t0 = nowNS()
         var finals: [(WindowID, Rect, AXUIElement, Int)] = []
+        // Moves first: they're cheap, and shouldn't wait behind another window's resize.
         let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool)? in
             guard let el = elements[wid] else { return nil }
             if lastApplied[wid] == req.rect {
                 return nil
             }
             return (wid, req.rect, el, req.final)
+        }.sorted { a, b in
+            func moveOnly(_ w: (WindowID, Rect, AXUIElement, Bool)) -> Bool {
+                lastApplied[w.0].map { $0.width == w.1.width && $0.height == w.1.height } ?? false
+            }
+            return moveOnly(a) && !moveOnly(b)
         }
         if !work.isEmpty {
             // Move only when the size is unchanged. AXEnhancedUserInterface is read once per app
@@ -232,10 +238,10 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                           AppWorker.fitsOnScreen(x: p.x, y: p.y, width: rect.width, height: rect.height) {
                     // Growing and fits at the current origin: size first (macOS clamps size to fit there).
                     timedSetSize(el, rect)
-                    setPosition(el, rect)
+                    if p.x != rect.x || p.y != rect.y { setPosition(el, rect) }
                 } else {
-                    // Otherwise position first, then size.
-                    setPosition(el, rect)
+                    // Otherwise position first (if it changes), then size.
+                    if previous.map({ $0.x != rect.x || $0.y != rect.y }) ?? true { setPosition(el, rect) }
                     timedSetSize(el, rect)
                 }
                 lastApplied[wid] = rect

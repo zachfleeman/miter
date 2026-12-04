@@ -1657,7 +1657,9 @@ final class WindowManager {
         let rect = WindowManager.parkRect(display: d.frame, width: size.width, height: size.height,
                                           others: displays.filter { $0.id != d.id }.map(\.frame))
         shown[wid] = rect
-        workers[m.pid]?.submit([(wid, rect)], final: true)
+        // Not `final`: macOS keeps the title bar on screen, so a parked window never lands
+        // exactly where asked, and the landing re-check would re-send it after every switch.
+        workers[m.pid]?.submit([(wid, rect)], final: false)
     }
 
     /// Bottom-right corner of `display`, or bottom-left if that overlaps other
