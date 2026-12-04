@@ -1,12 +1,8 @@
-// Directional focus (Omarchy: Super+arrows): pure arithmetic over the frames
-// already computed for the visible tiles.
+// Directional focus over the visible tiles' frames.
 
 public enum Navigation {
-    /// The window to focus when moving `direction` from `current`, or nil if
-    /// there is nothing that way. Chooses the nearest candidate whose center is
-    /// on the requested side, strongly preferring ones that overlap `current`
-    /// on the perpendicular axis (so Right from a left tile lands on the tile
-    /// actually beside it, not a diagonal one).
+    /// The nearest window in `direction` from `current`, or nil.
+    /// Tiles directly beside `current` win over diagonal ones.
     public static func neighbor(of current: WindowID,
                                 in frames: [WindowID: Rect],
                                 direction: Direction) -> WindowID? {
@@ -44,12 +40,10 @@ public enum Navigation {
             }
 
             guard onSide else { continue }
-            // Primary distance dominates; perpendicular offset breaks ties;
-            // a non-overlapping candidate is heavily penalized so adjacent
-            // tiles always win over diagonal ones.
+            // Distance first, then off-axis offset; non-overlapping is penalized.
             let gap = max(0, primaryGap)
             let score = gap + perpDistance * 0.5 + (perpOverlap ? 0 : 10_000)
-            // Ties broken by window id so the result is deterministic.
+            // Tie-break by id for determinism.
             if score < bestScore || (score == bestScore && best.map { wid < $0 } == true) {
                 bestScore = score
                 best = wid

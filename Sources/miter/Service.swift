@@ -1,9 +1,7 @@
 import Foundation
 
-/// `miter service install|uninstall|start|stop|status`: a per-user launch agent
-/// that starts miter at login and restarts it if it crashes (a clean quit
-/// stays quit). Run from the app bundle, so the Accessibility grant belongs to
-/// Miter.app rather than to whichever terminal started it.
+/// `miter service ...`: a launch agent that starts Miter at login and restarts it after a crash.
+/// Runs from Miter.app so the Accessibility grant belongs to it.
 enum Service {
     static let label = "dev.miter"
     static var plistPath: String { NSString(string: "~/Library/LaunchAgents/\(label).plist").expandingTildeInPath }
@@ -13,8 +11,7 @@ enum Service {
     /// Is the login item set up (Settings › Start Miter at login)?
     static var installed: Bool { FileManager.default.fileExists(atPath: plistPath) }
 
-    /// The settings window's switch. Turning it off removes the login item but
-    /// leaves this Miter running (no bootout, which would stop it now).
+    /// The Settings switch. Turning it off removes the login item but keeps this Miter running.
     @MainActor static func setStartAtLogin(_ on: Bool) -> Bool {
         if on { return installed || install() == 0 }
         do { if installed { try FileManager.default.removeItem(atPath: plistPath) }; return true } catch { return false }
@@ -58,7 +55,7 @@ enum Service {
         }
         let plist: [String: Any] = [
             "Label": label,
-            "ProgramArguments": [exe, "--verbose"],      // events go to the log, for diagnosing
+            "ProgramArguments": [exe, "--verbose"],      // log events
             "RunAtLoad": true,
             "KeepAlive": ["SuccessfulExit": false],
             "ProcessType": "Interactive",
@@ -84,7 +81,7 @@ enum Service {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         p.arguments = args
-        if args.first == "print", args.count == 2 {          // just asking whether it's loaded
+        if args.first == "print", args.count == 2 {          // is it loaded?
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
         }

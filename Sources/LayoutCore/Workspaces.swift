@@ -1,6 +1,4 @@
-// Workspaces for one display (Omarchy: every monitor has workspaces 1–10 of its
-// own). Pure bookkeeping — which windows belong where, which workspace is
-// showing, and how to step between them. The daemon does the hiding.
+// Workspaces of one display: bookkeeping only; the daemon does the hiding.
 
 public final class WorkspaceSet {
     public let count: Int
@@ -9,7 +7,7 @@ public final class WorkspaceSet {
     public private(set) var previous: Int?
     /// Window to focus when coming back to each workspace.
     public var lastFocused: [WindowID?]
-    /// Layout of each workspace (Omarchy cycles these per workspace).
+    /// Layout of each workspace.
     public var modes: [LayoutMode]
     /// Master width in master-stack mode, per workspace.
     public var masterRatio: [Double]
@@ -32,8 +30,7 @@ public final class WorkspaceSet {
 
     public var allWindows: [WindowID] { trees.flatMap(\.windowIDs) }
 
-    /// Make workspace `i` the visible one. With `backAndForth`, asking for the
-    /// workspace that's already showing goes to the previous one instead.
+    /// Shows workspace `i` (or the previous one, with `backAndForth`, if `i` is showing).
     /// Returns the workspace that was showing, or nil if nothing changed.
     @discardableResult
     public func activate(_ i: Int, backAndForth: Bool = false) -> Int? {
@@ -49,9 +46,7 @@ public final class WorkspaceSet {
         return old
     }
 
-    /// The workspace one step from the active one. `skipEmpty` steps over
-    /// workspaces with no windows (rift's `next_workspace = true`); `wrap`
-    /// goes around the ends.
+    /// The workspace one step from the active one, optionally skipping empty ones and wrapping.
     public func step(forward: Bool, skipEmpty: Bool, wrap: Bool) -> Int? {
         var i = active
         for _ in 0..<count {
@@ -66,8 +61,7 @@ public final class WorkspaceSet {
         return nil
     }
 
-    /// Move `w` into workspace `j` (no-op if it's already there). It joins by
-    /// splitting `j`'s last-focused window, like a new window would.
+    /// Moves `w` to workspace `j`, splitting its last-focused window.
     public func move(_ w: WindowID, to j: Int, in area: Rect? = nil, gap: Double = 0) {
         guard (0..<count).contains(j), let from = workspace(of: w), from != j else { return }
         trees[from].remove(w)

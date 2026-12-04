@@ -1,8 +1,6 @@
 import Foundation
 
-/// Change one setting in a config file's text and leave everything else as
-/// it was: comments, blank lines, key order, and keys Miter doesn't use (the
-/// file is a rift config too). Used by the settings window and `ctl set`.
+/// Edits one setting in config text, keeping comments, order and unknown keys.
 public enum TOMLEdit {
     /// A value to write.
     public enum Value: Equatable {
@@ -12,7 +10,7 @@ public enum TOMLEdit {
         case strings([String])
         /// An inline table, `{ key = value, ... }`, in this key order.
         case table([Field])
-        /// An array; `multiline` puts one item per line (as app_rules are written).
+        /// An array; `multiline` puts one item per line.
         case list([Value], multiline: Bool)
 
         public struct Field: Equatable {
@@ -21,8 +19,7 @@ public enum TOMLEdit {
             public init(_ key: String, _ value: Value) { self.key = key; self.value = value }
         }
 
-        /// TOML for it: whole numbers without a decimal point (as the user's
-        /// file writes them), strings quoted and escaped.
+        /// The value as TOML text.
         public var toml: String {
             switch self {
             case .bool(let b): return b ? "true" : "false"
@@ -42,8 +39,7 @@ public enum TOMLEdit {
             }
         }
 
-        /// A parsed value, to write back (an inline table's keys in `keyOrder`
-        /// first, then the rest alphabetically, so rewrites are stable).
+        /// A parsed value to write back; table keys in `keyOrder`, then sorted.
         public init(_ v: TOMLValue, keyOrder: [String] = []) {
             switch v {
             case .string(let s): self = .string(s)
@@ -70,14 +66,12 @@ public enum TOMLEdit {
         }
     }
 
-    /// `text` with `key` in `[section]` set to `value`. The key's line is
-    /// rewritten in place (keeping a trailing comment); a missing key goes at
-    /// the end of its section, and a missing section at the end of the file.
+    /// `text` with `[section]` `key` set to `value`, in place; missing keys and
+    /// sections are appended.
     public static func set(_ text: String, section: String, key: String, to value: Value) -> String {
         var lines = text.components(separatedBy: "\n")
         let entry = Self.key(key) + " = " + value.toml
         guard let header = lines.firstIndex(where: { headerName($0) == section }) else {
-            // No such section: add it at the end.
             while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
             if !lines.isEmpty { lines.append("") }
             lines += ["[\(section)]", entry, ""]
@@ -87,7 +81,7 @@ public enum TOMLEdit {
         var i = header + 1
         while i < end {
             if keyName(lines[i]) == key {
-                // The old value may run over several lines (an array).
+                // The old value may span several lines.
                 let span = valueSpan(lines, from: i)
                 let comment = trailingComment(lines[i + span - 1])
                 let indent = String(lines[i].prefix { $0 == " " || $0 == "\t" })
@@ -109,8 +103,7 @@ public enum TOMLEdit {
         return bare ? k : Value.string(k).toml
     }
 
-    /// `text` without `key` in `[section]` (all the lines its value takes, and
-    /// a trailing comment with it). Unchanged if it isn't there.
+    /// `text` without `[section]` `key`, all lines of its value included.
     public static func remove(_ text: String, section: String, key: String) -> String {
         var lines = text.components(separatedBy: "\n")
         guard let header = lines.firstIndex(where: { headerName($0) == section }) else { return text }
@@ -149,8 +142,7 @@ public enum TOMLEdit {
         return k.isEmpty ? nil : k
     }
 
-    /// How many lines the entry starting at `i` takes (1, or more for a
-    /// multi-line array or inline table). Non-entry lines count as 1.
+    /// How many lines the entry starting at line `i` takes.
     static func valueSpan(_ lines: [String], from i: Int) -> Int {
         guard keyName(lines[i]) != nil, let eq = lines[i].firstIndex(of: "=") else { return 1 }
         var depth = 0

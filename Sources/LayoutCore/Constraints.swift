@@ -1,6 +1,4 @@
-// Minimum window sizes. macOS apps can refuse to shrink below a minimum (Music
-// won't go under 980 px wide); the layout gives such a window at least that
-// much and takes the space from its neighbours.
+// Minimum window sizes: a window that won't shrink takes space from its neighbours.
 
 public struct MinSize: Equatable, Sendable, Codable {
     public var width: Double
@@ -10,7 +8,7 @@ public struct MinSize: Equatable, Sendable, Codable {
 }
 
 /// Split `total` into parts in proportion to `want`, but none below its `min`.
-/// If the minimums don't all fit, every part gets the same share of its minimum.
+/// If the minimums don't fit, each part gets the same fraction of its minimum.
 public func distribute(_ total: Double, want: [Double], min: [Double]) -> [Double] {
     let n = want.count
     guard n > 0, total > 0 else { return Array(repeating: 0, count: n) }

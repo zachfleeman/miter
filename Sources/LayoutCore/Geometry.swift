@@ -1,5 +1,4 @@
-// Geometry value types, independent of CoreGraphics so the layout engine needs
-// no system frameworks. Coordinates are AX-style: top-left origin.
+// Geometry without CoreGraphics. Coordinates are AX-style (top-left origin).
 
 public struct Rect: Equatable, Sendable {
     public var x: Double
@@ -19,14 +18,14 @@ public struct Rect: Equatable, Sendable {
     public var maxX: Double { x + width }
     public var maxY: Double { y + height }
 
-    /// Shrinks the rect inward by `gap` on every side.
+    /// Shrinks the rect by `gap` on every side.
     public func inset(by gap: Double) -> Rect {
         Rect(x: x + gap, y: y + gap,
              width: max(0, width - 2 * gap),
              height: max(0, height - 2 * gap))
     }
 
-    /// Rounds to whole pixels; AX frames are integral in practice.
+    /// Rounds to whole pixels, as AX frames are.
     public var rounded: Rect {
         Rect(x: x.rounded(), y: y.rounded(),
              width: width.rounded(), height: height.rounded())

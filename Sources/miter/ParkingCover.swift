@@ -2,22 +2,17 @@ import AppKit
 import ImageIO
 import LayoutCore
 
-/// Covers the sliver macOS leaves visible of a parked window (usually a 1 px
-/// column, 32 px tall, at the display's bottom corner) with a thin window of
-/// our own showing the desktop wallpaper behind it. The wallpaper comes from
-/// the wallpaper image file, laid out the way macOS draws it — no screen capture.
-/// Only the strip's pixels are kept. The strip sits inside the outer gap, so it
-/// never covers a tiled window.
+/// Paints the desktop wallpaper over the sliver a parked window leaves on screen.
+/// Rendered from the wallpaper file, no screen capture.
 @MainActor
 final class ParkingCovers {
     static let stripWidth: Double = 2
     static let stripHeight: Double = 34
 
     private var covers: [CGDirectDisplayID: NSWindow] = [:]
-    private var painted: [CGDirectDisplayID: String] = [:]   // what each cover shows: url + corner
+    private var painted: [CGDirectDisplayID: String] = [:]   // url + corner per display
 
-    /// Build a cover per display ahead of time (invisible) and render its strip
-    /// in the background, so a workspace switch never pays for it.
+    /// Build each display's cover ahead of time and render its strip in the background.
     func prepare(displays: [Display], leftCorner: @escaping (Display) -> Bool) {
         for d in displays {
             let left = leftCorner(d)
@@ -31,8 +26,7 @@ final class ParkingCovers {
         }
     }
 
-    /// Fade covers in on displays in `parked`, out elsewhere. The windows stay
-    /// ordered in: ordering in/out costs a WindowServer round trip, alpha doesn't.
+    /// Fade covers in on displays in `parked`, out elsewhere (alpha only, no ordering).
     func update(displays: [Display], parked: Set<CGDirectDisplayID>, leftCorner: @escaping (Display) -> Bool) {
         prepare(displays: displays, leftCorner: leftCorner)
         for d in displays { covers[d.id]?.alphaValue = parked.contains(d.id) ? 1 : 0 }
@@ -74,8 +68,7 @@ final class ParkingCovers {
         }
     }
 
-    /// Render just the strip's pixels of the wallpaper as macOS lays it out on
-    /// `display`. The wallpaper is decoded at screen resolution and dropped.
+    /// Render the wallpaper strip as macOS lays it out on `display`.
     struct WallpaperLayout: @unchecked Sendable {   // CGColor is immutable
         let scaling: NSImageScaling?
         let clip: Bool

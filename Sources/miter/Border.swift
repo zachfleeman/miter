@@ -1,11 +1,8 @@
 import AppKit
 import ConfigText
 
-/// Omarchy's active-window border: a gradient outline drawn by a window of our
-/// own just outside the focused window, in the gap, so it covers no tile.
-/// Floating windows in front of the focused window cover it, as in Hyprland:
-/// they're cut out of the outline (our window sits above all normal windows,
-/// so it can't simply be ordered behind them).
+/// Active-window border: a gradient ring drawn by our own window in the gap around the
+/// focused window. Windows in front of the focused one are cut out of the ring.
 @MainActor
 final class Border {
     private let window: NSWindow
@@ -23,16 +20,13 @@ final class Border {
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
-        // One layer above normal windows: always on top of tiles without an
-        // ordering call per focus change (ordering a background app's window
-        // above the active app's doesn't take effect, and AppKit's blocks ~7 ms).
-        // Floating panels and menus sit higher and still cover it.
+        // Above normal windows, so no ordering call per focus change (see CLAUDE.md).
         window.level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)
         window.collectionBehavior = [.ignoresCycle, .stationary, .fullScreenAuxiliary]
         let v = NSView()
         v.wantsLayer = true
         window.contentView = v
-        // Omarchy's default: rgba(33ccffee) → rgba(00ff99ee) at 45°.
+        // Omarchy's default gradient.
         let cg = colors.map { NSColor(srgbRed: $0.r, green: $0.g, blue: $0.b, alpha: $0.a).cgColor }
         gradient.colors = cg.count == 1 ? [cg[0], cg[0]] : cg
         let (start, end) = Border.gradientPoints(angle: angle)
@@ -44,22 +38,20 @@ final class Border {
         v.layer?.addSublayer(gradient)
     }
 
-    /// Unit-square gradient ends for `angle` degrees (0 = left to right, 90 =
-    /// bottom to top), through the centre.
+    /// Gradient endpoints in the unit square for `angle` degrees (0 = left to right, 90 = bottom to top).
     nonisolated static func gradientPoints(angle: Double) -> (CGPoint, CGPoint) {
         let r = angle * .pi / 180
         let dx = cos(r) / 2, dy = sin(r) / 2
         return (CGPoint(x: 0.5 - dx, y: 0.5 - dy), CGPoint(x: 0.5 + dx, y: 0.5 + dy))
     }
 
-    /// Take the border window away for good (the border settings changed).
+    /// Remove the border window for good.
     func close() {
         window.orderOut(nil)
         window.close()
     }
 
-    /// Outline `frame` (AX coordinates) at once, minus `holes` (AX frames of
-    /// windows in front of it); nil hides at once.
+    /// Outline `frame` (AX coordinates) now, minus `holes`; nil hides it.
     func show(around frame: CGRect?, holes: [CGRect] = []) {
         guard let frame else { setAlpha(0, over: 0); hidden = true; return }
         place(frame, holes: holes)
@@ -67,14 +59,13 @@ final class Border {
         hidden = false
     }
 
-    /// New holes for the outline where it is (a floating window moved).
+    /// Recompute the holes at the current frame.
     func setHoles(_ holes: [CGRect]) {
         guard let frame = placed else { return }
         place(frame, holes: holes)
     }
 
-    /// Fade out (while the focused window animates: a border drawn by another
-    /// process can't keep pace with it, so it steps aside instead).
+    /// Fade out while the focused window animates.
     func fadeOut(over seconds: Double = 0.02) { setAlpha(0, over: seconds) }
 
     /// Move to `frame` while invisible, then fade in.
@@ -85,9 +76,7 @@ final class Border {
         hidden = false
     }
 
-    /// For `miter ctl dump`: the holes, and a self-check of the cut outline:
-    /// points sampled along the ring every 3 px must be drawn outside the
-    /// holes and cut inside them (well inside, past their rounded corners).
+    /// For `miter ctl dump`: the holes, and a check that the ring is drawn outside them and cut inside.
     var debugSummary: String {
         if hidden { return "border: hidden" }
         guard let frame = placed, let path = mask.path else { return "border: not placed" }
@@ -114,7 +103,7 @@ final class Border {
     private var placed: CGRect?
     private var hidden = false
     private var placedHoles: [CGRect] = []
-    /// macOS windows' corner radius (Tahoe), for the cut-outs.
+    /// Window corner radius (Tahoe).
     private static let windowCorner: CGFloat = 12
 
     private func place(_ frame: CGRect, holes: [CGRect]) {
@@ -146,9 +135,7 @@ final class Border {
         CATransaction.commit()
     }
 
-    /// Every alpha change goes through the animator, so an instant one also
-    /// replaces a fade still running. Hidden by alpha, never ordered out, so
-    /// showing never waits on the WindowServer.
+    /// All alpha changes go through the animator. Hidden by alpha, never ordered out.
     private func setAlpha(_ alpha: CGFloat, over seconds: Double) {
         if !window.isVisible { window.alphaValue = 0; window.orderFrontRegardless() }
         NSAnimationContext.runAnimationGroup { ctx in

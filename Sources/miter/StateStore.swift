@@ -1,10 +1,8 @@
 import Foundation
 import LayoutCore
 
-/// Which workspace each window was on, and which workspace each display was
-/// showing, so restarting miter doesn't pile every window onto workspace 1.
-/// Window ids restart from low numbers at every boot, so an entry only counts
-/// if the boot and the owning process are the same as when it was saved.
+/// Each window's and display's workspace, kept across restarts. Entries count only for
+/// the same boot and owning process (window ids restart at boot).
 struct SavedState: Codable, Sendable {
     struct Place: Codable, Sendable { var display: UInt32; var workspace: Int; var pid: Int32 }
     var boot: Int = SavedState.currentBoot

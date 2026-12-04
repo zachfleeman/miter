@@ -1,5 +1,4 @@
-// Master-stack layout (Omarchy's other layout, cycled with Super+L): the first
-// window takes the left `ratio` of the area, the rest share the right column.
+// Master-stack: the first window takes the left `ratio`; the rest stack on the right.
 
 public enum LayoutMode: Sendable, Codable { case dwindle, master }
 

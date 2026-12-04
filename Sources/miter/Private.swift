@@ -1,9 +1,7 @@
 import ApplicationServices
 import Darwin
 
-// Private APIs. `_AXUIElementGetWindow` and `GetProcessForPID` link from
-// ApplicationServices; the SkyLight process calls only exist in the private
-// framework, which the linker can't see, so they are resolved at runtime.
+// Private APIs. SkyLight calls are resolved at runtime (the linker can't see that framework).
 
 @_silgen_name("_AXUIElementGetWindow")
 func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -29,9 +27,7 @@ enum SkyLight {
     private static let getWindowBounds = sym("SLSGetWindowBounds", GetBoundsFn.self)
     private static let cid: Int32 = mainConnection?() ?? 0
 
-    /// What the WindowServer is showing for `wid` (same coordinates as AX).
-    /// Never touches the app. SLS reads work across processes; SLS writes to
-    /// other apps' windows are silently ignored, which is why moves go via AX.
+    /// The WindowServer's frame for `wid` (AX coordinates). Read-only; never touches the app.
     typealias CurrentSpaceFn = @convention(c) (Int32, CFString) -> UInt64
     private static let currentSpace = sym("SLSManagedDisplayGetCurrentSpace", CurrentSpaceFn.self)
 
@@ -55,9 +51,7 @@ enum SkyLight {
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
     static let postEventRecord = sym("SLPSPostEventRecordTo", PostRecordFn.self)
 
-    /// Tell an app its key window changed (event type 0x0d: subtype 2 = `wid`
-    /// resigned key, 1 = `wid` became key), as yabai does to switch between one
-    /// app's windows without making the target main, which raises it.
+    /// Switch an app's key window without making it main (which raises it), as yabai does.
     @discardableResult
     static func postKeyChange(pid: pid_t, wid: CGWindowID, becameKey: Bool) -> Bool {
         guard let postEventRecord else { return false }
@@ -69,15 +63,13 @@ enum SkyLight {
         return postEventRecord(&psn, &e) == 0
     }
 
-    /// Make `wid` the key window of process `pid`. `raising: false` activates
-    /// its app without bringing any window forward (kCPSNoWindows), which keeps
-    /// a floating window raised just before still in front of it.
+    /// Make `wid` key in `pid`. `raising: false` activates the app without raising any window.
     @discardableResult
     static func makeKeyWindow(pid: pid_t, wid: CGWindowID, raising: Bool = true) -> Bool {
         guard let setFrontProcess, let postEventRecord else { return false }
         var psn = ProcessSerialNumber()
         guard GetProcessForPID(pid, &psn) == 0 else { return false }
-        // Event-record layout from Hammerspoon issue #370 (also used by yabai, rift).
+        // Event-record layout from Hammerspoon issue #370.
         var e1 = [UInt8](repeating: 0, count: 0x100)
         e1[0x04] = 0xf8
         e1[0x08] = 0x01

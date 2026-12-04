@@ -8,21 +8,17 @@ struct DiscoveredWindow: Sendable {
     let frame: Rect          // AX global coordinates (top-left origin)
     let resizable: Bool
     let title: String
-    var dialog = false       // AXDialog/AXSystemDialog: managed, always floating
+    var dialog = false       // managed, always floating
 }
 
-/// Dialogs (file pickers, alerts) are managed as floating windows, as in
-/// Hyprland (and rift's `ax_subrole = "AXDialog", floating = true` rules):
-/// kept in front of the tiles, focusable, never tiled.
+/// Dialog subroles: managed as floating windows, never tiled (as in Hyprland).
 let dialogSubroles: Set<String> = ["AXDialog", "AXSystemDialog"]
-/// File pickers report themselves as standard (resizable) windows, but say
-/// what they are in AXIdentifier.
+/// File pickers claim to be standard windows; AXIdentifier tells them apart.
 let dialogIdentifiers: Set<String> = ["open-panel", "save-panel"]
 
-/// One per application. Every AX call for that app runs on its private serial
-/// queue, so a slow or hung app only ever blocks itself — never the main
-/// thread that owns the model and reacts to keys.
-final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` and `lock`
+/// One per app. All of its AX calls run on a private serial queue, so a hung
+/// app blocks only itself, never the main thread.
+final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     let pid: pid_t
     let name: String
     let bundleID: String?
@@ -37,7 +33,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
     // Main-thread-owned.
     var observer: AXObserver?
 
-    /// A frozen app costs its own queue at most this long per AX call.
+    /// Per-call AX timeout for this app.
     static let messagingTimeout: Float = 0.25
 
     init(app: NSRunningApplication) {
@@ -53,14 +49,9 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
 
     // MARK: Discovery
 
-    /// Enumerate this app's tileable windows and deliver them on main. Delivers
-    /// `nil` when the app didn't answer: that means "unknown", not "no windows".
-    /// The app's manageable windows, its focused window, and the windows it
-    /// listed that aren't manageable (fullscreen, minimised, not standard), so
-    /// a window missing from both was left out by AX, not on purpose.
-    /// `stuck`: windows whose attributes timed out (left as they are, rather
-    /// than giving up on the whole app).
-    /// `skipped` maps each listed-but-unmanageable window to why.
+    /// Enumerate the app's windows and deliver them on main: the manageable ones (nil if the
+    /// app didn't answer), its focused window, skipped windows with reasons, and `stuck` ones
+    /// whose attributes timed out.
     func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, [WindowID: String], Set<WindowID>) -> Void) {
         urgent { [self] in
             var found: [DiscoveredWindow] = []
@@ -76,10 +67,10 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
             if err == .success, let wins = value as? [AXUIElement] {
                 for w in wins {
                     var wid: CGWindowID = 0
-                    // Can fail transiently; a later rescan picks the window up.
+                    // May fail transiently; a later rescan picks it up.
                     guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { continue }
                     if roleTimedOut(w) {
-                        stuck.insert(wid); seen.insert(wid)   // keep its element; ask again later
+                        stuck.insert(wid); seen.insert(wid)   // ask again later
                         continue
                     }
                     let subrole = string(w, kAXSubroleAttribute) ?? ""
@@ -105,8 +96,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                 }
             }
             for gone in Set(elements.keys).subtracting(seen) {
-                // A handle that's invalid means the window really closed (still
-                // fading out on screen, perhaps): don't mistake it for an AX glitch.
+                // An invalid handle means the window really closed, not an AX glitch.
                 if let el = elements[gone] {
                     var role: CFTypeRef?
                     if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .invalidUIElement {
@@ -122,7 +112,6 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         }
     }
 
-    /// The app's focused window id, read on the worker queue.
     func readFocused(_ done: @escaping @MainActor (WindowID?) -> Void) {
         urgent { [self] in
             let f = focusedWindowID()
@@ -140,9 +129,8 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
 
     // MARK: Applying frames
 
-    // Mailbox: callers overwrite the desired frame per window and the queue
-    // applies whatever is newest when it gets there, so a slow app gets fewer,
-    // larger steps instead of falling behind, and the final frame always lands.
+    // Mailbox: callers overwrite each window's desired frame; the queue applies the newest,
+    // so a slow app gets fewer, larger steps and the final frame always lands.
     private let lock = NSLock()
     private var pending: [WindowID: (rect: Rect, final: Bool)] = [:]
     private var pendingDone: [@Sendable (UInt64, Int) -> Void] = []
@@ -150,16 +138,14 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
     private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
     private var deferred: [() -> Void] = []     // lock-guarded; runs after the next frames
     private var stepsSinceFinal = 0   // queue-owned
-    private var enhancedUI: Bool?     // queue-owned; the app's AXEnhancedUserInterface
-    /// Called (on this queue) when a window stays larger than its resting frame
-    /// after a second try: the width and/or height it won't go below. Set once
-    /// at creation.
+    private var enhancedUI: Bool?     // queue-owned; AXEnhancedUserInterface
+    /// Called on this queue with the width and/or height a window won't shrink below.
     var onMinSize: (@Sendable (WindowID, Double?, Double?) -> Void)?
-    /// More than a terminal's cell snapping (the 4 px slack below).
+    /// Above a terminal's cell snapping (the 4 px slack below).
     static let minSizeSlack = 24.0
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
 
-    /// How long this app takes to apply a size change (moving average, ms).
+    /// Moving average of this app's resize time (ms).
     var resizeCostMs: Double {
         lock.lock(); defer { lock.unlock() }
         return resizeCostEMA
@@ -183,10 +169,8 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         return ids.prefix(Int(count)).contains { CGDisplayBounds($0).contains(r) }
     }
 
-    /// Request frames. `final` marks the resting frame (end of an animation or
-    /// an unanimated layout): only finals get the delayed verify-and-retry.
-    /// `onDone(ns, steps)` fires on this app's queue after the drain that
-    /// applies this request; `steps` = frames applied since the last final.
+    /// Request frames. Only `final` (resting) frames are verified and retried.
+    /// `onDone(ns, steps)` runs on this queue after the drain that applies them.
     func submit(_ batch: [(WindowID, Rect)], final: Bool, onDone: (@Sendable (UInt64, Int) -> Void)? = nil) {
         guard !batch.isEmpty else { return }
         lock.lock()
@@ -198,9 +182,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         if schedule { queue.async { [self] in drain() } }
     }
 
-    /// Queue only. Loops until it finds nothing left under the lock, and only
-    /// then clears `drainScheduled`: work added while a job runs must not be
-    /// stranded waiting for some later event to schedule another drain.
+    /// Queue only. Clears `drainScheduled` only once nothing is left, so no work is stranded.
     private func drain() {
         while true {
             lock.lock()
@@ -235,10 +217,8 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
             return (wid, req.rect, el, req.final)
         }
         if !work.isEmpty {
-            // Position-only when the size is unchanged (a resize makes the app
-            // re-lay-out; a move doesn't). One EnhancedUserInterface toggle per drain.
-            // Read once per app: asking on every batch costs a round trip
-            // into the app's (often busy) main thread before every move.
+            // Move only when the size is unchanged. AXEnhancedUserInterface is read once per app
+            // and toggled once per drain.
             if enhancedUI == nil { enhancedUI = bool(axApp, "AXEnhancedUserInterface") == true }
             let eui = enhancedUI == true
             if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
@@ -250,15 +230,11 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                     setPosition(el, rect)
                 } else if let p = previous, rect.width > p.width || rect.height > p.height,
                           AppWorker.fitsOnScreen(x: p.x, y: p.y, width: rect.width, height: rect.height) {
-                    // Growing, and the new size fits at the current origin: size
-                    // first, so the in-between frame overlaps instead of gapping.
-                    // macOS caps a size set to what fits on screen at the current
-                    // origin, so when it doesn't fit we must move first.
+                    // Growing and fits at the current origin: size first (macOS clamps size to fit there).
                     timedSetSize(el, rect)
                     setPosition(el, rect)
                 } else {
-                    // Shrinking, growing toward a screen edge, or first
-                    // placement: position first, then size.
+                    // Otherwise position first, then size.
                     setPosition(el, rect)
                     timedSetSize(el, rect)
                 }
@@ -275,14 +251,13 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         let elapsed = nowNS() - t0
         for done in dones { done(elapsed, steps) }
 
-        // Re-apply resting frames that didn't land (an app clamped or ignored a set).
+        // Re-apply resting frames that didn't land.
         guard !finals.isEmpty else { return }
         let settled = finals
         queue.asyncAfter(deadline: .now() + 0.15) { [self] in
             for (wid, rect, el, g) in settled where generation[wid] == g {
                 guard let actual = frame(of: el) else { continue }
-                // 4 px slack: terminals snap their size to whole cells, and
-                // fighting that makes the window wiggle.
+                // 4 px slack: terminals snap to whole cells.
                 if abs(actual.width - rect.width) > 4 || abs(actual.height - rect.height) > 4
                     || abs(actual.x - rect.x) > 4 || abs(actual.y - rect.y) > 4 {
                     setPosition(el, rect)
@@ -290,7 +265,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                     let wider = actual.width > rect.width + AppWorker.minSizeSlack
                     let taller = actual.height > rect.height + AppWorker.minSizeSlack
                     guard wider || taller, onMinSize != nil else { continue }
-                    // Still bigger after the second try (not just slow): that's its minimum.
+                    // Still bigger after the second try: that's its minimum.
                     queue.asyncAfter(deadline: .now() + 0.3) { [self] in
                         guard generation[wid] == g, let now = frame(of: el) else { return }
                         let w = now.width > rect.width + AppWorker.minSizeSlack ? now.width : nil
@@ -302,8 +277,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         }
     }
 
-    /// Place a window the daemon asked for straight from its "window created"
-    /// event into the reserved slot, ahead of the full rescan.
+    /// Place a just-created window into its reserved slot, ahead of the full rescan.
     func placeCreated(_ el: AXUIElement, at rect: Rect, done: @escaping @MainActor (WindowID?, UInt64) -> Void) {
         let work = { [self] in
             let t0 = nowNS()
@@ -324,8 +298,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         urgent(work)
     }
 
-    /// Run `work` on this app's queue ahead of queued animation frames.
-    /// Everything except animation frames goes through here.
+    /// Run `work` on this app's queue ahead of animation frames.
     func urgent(_ work: @escaping () -> Void) {
         lock.lock()
         priority.append(work)
@@ -335,7 +308,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         if schedule { queue.async { [self] in drain() } }
     }
 
-    /// Run any urgent work (queue only). Called before and between frame writes.
+    /// Run any urgent work (queue only).
     private func runPriority() {
         lock.lock()
         let urgent = priority
@@ -351,31 +324,22 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
 
     // MARK: Focus / actions
 
-    /// `afterFrames`: run once the frames already queued for this app are
-    /// applied (a workspace switch shouldn't hold its windows back for the
-    /// ~17 ms make-key call); otherwise ahead of them.
-    /// `keepOrder`: make it key without bringing any window forward (so a
-    /// floating window of another app stays in front of it), unless it has
-    /// to become its app's main window first, which raises it anyway.
-    /// `from`: the app's currently focused window, when focus moves between
-    /// two windows of this app; then the switch is announced to the app as a
-    /// key-window change (no AXMain, so nothing is raised). Measured with test
-    /// windows: the keyboard lands in the target every time with a 5–10 ms gap
-    /// between the two events, and a window of another app over it stays in front.
+    /// `afterFrames`: run after the frames already queued, else ahead of them.
+    /// `keepOrder`: make key without raising, unless it must become main first.
+    /// `from`: the app's focused window; switch key between the two without AXMain (no raise).
     func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false, keepOrder: Bool = false,
                from: WindowID? = nil, done: (@MainActor @Sendable () -> Void)? = nil) {
         let work = { [self] in
             if let from, from != wid {
                 SkyLight.postKeyChange(pid: pid, wid: from, becameKey: false)
-                usleep(8_000)                  // apps get confused if both arrive at once (yabai)
+                usleep(8_000)                  // apps get confused if both arrive at once
                 SkyLight.postKeyChange(pid: pid, wid: wid, becameKey: true)
                 SkyLight.makeKeyWindow(pid: pid, wid: wid, raising: !keepOrder)
                 if raise, let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
                 if let done { DispatchQueue.main.async { done() } }
                 return
             }
-            // AXMain first: the make-key call brings the app forward but doesn't
-            // switch between two windows of the same app on its own.
+            // AXMain first: make-key alone doesn't switch between one app's windows.
             var noRaise = keepOrder && !raise
             if let el = elements[wid] {
                 if !noRaise || bool(el, kAXMainAttribute) != true {
@@ -398,13 +362,8 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         if schedule { queue.async { [self] in drain() } }
     }
 
-    /// Bring `wid` in front (by focusing it: macOS has no other way to put a
-    /// window above another app's), then call `done` on main.
-    /// Calls `done` as soon as `wid` is in front of `over` (polled every
-    /// 1 ms, up to 150 ms), so the tile's app gets the keyboard back as early
-    /// as possible: measured, this app is frontmost ~20 ms instead of ~110.
-    /// (Activation alone, or the make-key records without AXMain and AXRaise,
-    /// don't bring the window forward.)
+    /// Bring `wid` in front by focusing it, then call `done` on main as soon as it's
+    /// in front of `over` (polled, up to 150 ms).
     func bringForward(_ wid: WindowID, over: WindowID, done: @escaping @MainActor @Sendable () -> Void) {
         urgent { [self] in
             if let el = elements[wid] { AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue) }
@@ -416,10 +375,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         }
     }
 
-    /// Give `wid` the keyboard again without bringing any of this app's
-    /// windows forward.
-    /// (No AXMain here: making a window main makes AppKit raise it. It's
-    /// still the app's main window from being focused just before.)
+    /// Give `wid` the keyboard again without raising (no AXMain: that raises).
     func refocusWithoutRaising(_ wid: WindowID) {
         urgent { [self] in SkyLight.makeKeyWindow(pid: pid, wid: wid, raising: false) }
     }
@@ -430,10 +386,9 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         }
     }
 
-    private var menuItems: [String: AXUIElement] = [:]   // queue-owned cache
+    private var menuItems: [String: AXUIElement] = [:]   // queue-owned
 
-    /// Press `menu` › `item` in this app's menu bar (e.g. File › New Window).
-    /// The element is cached; a stale one is looked up again once.
+    /// Press `menu` › `item` in the menu bar (e.g. File › New Window). Elements are cached.
     func pressMenuItem(menu: String, item: String, done: @escaping @MainActor (Bool, UInt64) -> Void) {
         urgent { [self] in
             let t0 = nowNS()
@@ -465,7 +420,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         return children(menuEl).first { string($0, kAXTitleAttribute) == item }
     }
 
-    private var parkedFrom: [WindowID: Rect] = [:]   // queue-owned: floating windows' frames before parking
+    private var parkedFrom: [WindowID: Rect] = [:]   // queue-owned: frames before parking
 
     /// Park a floating window off-screen, remembering where it was.
     func park(_ wid: WindowID, display: Rect, others: [Rect]) {
@@ -489,10 +444,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
         }
     }
 
-    /// Native macOS fullscreen (the window moves to its own Space).
-    /// If this app's focused window is in native fullscreen, take it out (it
-    /// isn't managed while fullscreen, so it's found through the app). Otherwise
-    /// put `wid` into fullscreen.
+    /// Toggle native fullscreen: take the app's fullscreen window out, else put `wid` in.
     func toggleFullscreen(_ wid: WindowID?) {
         urgent { [self] in
             var value: CFTypeRef?

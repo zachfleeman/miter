@@ -1,7 +1,6 @@
 import AppKit
 
-/// Menu bar indicator, like Omarchy's workspace list: the workspaces of the
-/// focused display that have windows, with the showing one highlighted.
+/// Menu bar workspace list (Omarchy-style): the focused display's occupied workspaces, active highlighted.
 @MainActor
 final class StatusBar: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

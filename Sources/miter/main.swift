@@ -15,8 +15,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--log"), i + 1 < CommandLine.ar
     let path = NSString(string: CommandLine.arguments[i + 1]).expandingTildeInPath
     freopen(path, "a", stdout); freopen(path, "a", stderr)
 }
-// Started by launchd, logging to Service.logPath: keep the log under ~20 MB
-// (the previous one is kept as miter.old.log).
+// Under launchd: cap the log at ~20 MB (previous kept as miter.old.log).
 if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "dev.miter",
    let size = (try? FileManager.default.attributesOfItem(atPath: Service.logPath))?[.size] as? Int, size > 20_000_000 {
     let old = Service.logPath.replacingOccurrences(of: ".log", with: ".old.log")
@@ -24,7 +23,7 @@ if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "dev.miter",
     try? FileManager.default.copyItem(atPath: Service.logPath, toPath: old)
     ftruncate(STDOUT_FILENO, 0)
 }
-setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered, so a log file shows lines as they happen
+setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered
 var signalSources: [DispatchSourceSignal] = []
 let commandNotification = Notification.Name("dev.miter.command")
 let args = Array(CommandLine.arguments.dropFirst())
@@ -51,10 +50,7 @@ if let i = args.firstIndex(of: "--mod"), i + 1 < args.count {
     }
 }
 
-// `miter ctl exec` would let any local program run something with miter's
-// Accessibility permission, so it's refused unless started with
-// --allow-exec <path> for that program (the test harness allows wmtool).
-// exec bindings in the config aren't affected.
+// `ctl exec` runs only programs passed with --allow-exec <path> (config exec bindings are unaffected).
 var allowedExec = Set<String>()
 for (i, a) in args.enumerated() where a == "--allow-exec" && i + 1 < args.count { allowedExec.insert(args[i + 1]) }
 
@@ -172,18 +168,14 @@ guard keys.start() else {
 print("Miter running — emergency quit: Cmd+Alt+Ctrl+Shift+Escape, or `miter ctl quit`")
 }
 
-// --exec-host: manage nothing, only run allowed `ctl exec` programs with
-// Miter's Accessibility permission (experiments where window management
-// would interfere).
+// --exec-host: manage nothing; only run allowed `ctl exec` programs.
 let execHost = args.contains("--exec-host")
 if execHost {
     print("Miter exec host (managing nothing); allowed: \(allowedExec.sorted())")
 } else if AXIsProcessTrusted() {
     startManaging()
 } else {
-    // Ask once, then keep checking without blocking the main thread, so quit
-    // and signals still work (exiting would make a launch agent restart us in
-    // a loop).
+    // Poll for permission without blocking main (exiting would make launchd restart us in a loop).
     print("Miter needs Accessibility permission (System Settings → Privacy & Security → "
         + "Accessibility). Waiting for it…")
     let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary

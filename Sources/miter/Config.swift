@@ -4,19 +4,15 @@ import Foundation
 import LayoutCore
 import ConfigText
 
-// Reads ~/.config/miter/config.toml, which uses rift's config format, so a
-// rift config can be copied over as-is. Only the parts miter implements are
-// used; unsupported key actions are reported and left unbound so those keys
-// keep reaching apps.
+// The config file (rift's format). Unsupported key actions are reported and left unbound.
 
-/// rift's app_rules: match an app (and optionally a window title); make its
-/// windows float and/or open on a workspace, optionally switching there.
+/// rift's app_rules: matching windows float and/or open on a workspace.
 struct AppRule {
     var appID: String?
     var appName: String?
     var titleRegex: NSRegularExpression?
     var floating = false
-    var workspace: Int?          // 0-based, resolved from an index or a workspace name
+    var workspace: Int?          // 0-based
     var focus = false
 
     func matches(bundleID: String?, appName name: String, title: String) -> Bool {
@@ -40,34 +36,32 @@ struct Config {
     var innerGap = 10.0
     var outerGap = 10.0
     var focusFollowsMouse = false
-    var keepFloatingOnTop = false  // bring floating windows back in front of a focused tile
+    var keepFloatingOnTop = false  // keep floating windows in front of a focused tile
     var workspaceCount = 10
-    var backAndForth = false      // switching to the showing workspace goes to the previous one
+    var backAndForth = false      // re-selecting the showing workspace goes back
     var wrapWorkspaces = true
     var stackOffset = 30.0
     var border = false              // Omarchy's active-window border
     var borderWidth = 2.0
     var borderRadius = 12.0
-    /// The border's gradient (Hyprland's col.active_border), and its angle in
-    /// degrees (0 = left to right, 90 = bottom to top).
+    /// Active border gradient and its angle in degrees (0 = left to right).
     var borderColors = [HexColor(r: 0x33 / 255.0, g: 0xcc / 255.0, b: 1, a: 0xee / 255.0),
                         HexColor(r: 0, g: 1, b: 0x99 / 255.0, a: 0xee / 255.0)]
     var borderAngle = 45.0
-    /// Borders on the other windows (Hyprland's col.inactive_border).
+    /// Border on the other windows.
     var inactiveBorder = false
     var inactiveColors = [HexColor(r: 0x59 / 255.0, g: 0x59 / 255.0, b: 0x59 / 255.0, a: 0xaa / 255.0)]
     /// The window animation's curve: a preset name or [x1, y1, x2, y2].
     var animationCurveName = "ease_out_quint"
     var animationCurve = CubicBezier.easeOutQuint
-    /// New master-stack workspaces start with the master this wide.
+    /// Initial master width for master-stack.
     var masterRatio = 0.55
-    /// The file's [keys] and rules as written (the settings editors rewrite
-    /// them from these, keeping fields Miter doesn't use).
+    /// [keys] and rules as written, so editors keep fields Miter doesn't use.
     var rawKeys: [(combo: String, value: TOMLValue)] = []
     var rawAppRules: [TOMLValue] = []
     var rawWorkspaceRules: [TOMLValue] = []
     var animate = true
-    var animationDuration = 0.303   // Omarchy: windows speed 3.03 (tenths of a second)
+    var animationDuration = 0.303   // Omarchy's window speed
     var bindings: [KeyBinding] = []
     var appRules: [AppRule] = []
     var floatRuleCount: Int { appRules.filter(\.floating).count }
@@ -76,12 +70,11 @@ struct Config {
     var workspaceLayouts: [Int: LayoutMode] = [:]
     var unsupported: [String] = []
     var path: String?
-    /// The file this config is (or would be) read from; settings are written there.
+    /// The file this config is read from and written to.
     var file = Config.defaultPath
-    var hotReload = true          // apply edits to the file as soon as they're saved
+    var hotReload = true          // reload when the file changes
 
-    /// ~/.config/miter/config.toml, or the old ~/.config/macwm one if that's
-    /// the only one there (from before the rename).
+    /// ~/.config/miter/config.toml, or the legacy ~/.config/macwm one if only it exists.
     static let defaultPath: String = {
         let new = NSString(string: "~/.config/miter/config.toml").expandingTildeInPath
         let old = NSString(string: "~/.config/macwm/config.toml").expandingTildeInPath
@@ -182,7 +175,7 @@ struct Config {
                 break
             }
         }
-        // Rules name workspaces by index or by name, so they're read last.
+        // Rules may name workspaces, so they're read last.
         func workspaceIndex(_ v: TOMLValue?) -> Int?? {
             guard let v else { return .some(nil) }
             if let n = v.number { return .some(Int(n)) }
@@ -207,8 +200,7 @@ struct Config {
                 continue
             }
             r.workspace = ws
-            // ax_role/ax_subrole dialog rules are already covered: only
-            // AXStandardWindow windows are ever tiled.
+            // ax_role/ax_subrole rules are unneeded: only standard windows tile.
             guard r.appID != nil || r.appName != nil || r.titleRegex != nil, r.floating || r.workspace != nil else { continue }
             c.appRules.append(r)
         }
@@ -278,14 +270,13 @@ struct Config {
         case "prev_workspace":
             return .stepWorkspace(forward: false, skipEmpty: arg.bool ?? false)
         case "new_window":
-            // { new_window = "default_browser" } or
-            // { new_window = { app = "com.mitchellh.ghostty", menu = "File", item = "New Window" } }
+            // "default_browser" or { app = "…", menu = "File", item = "New Window" }
             if let app = arg.string { return .newWindow(app: app, menu: "File", item: "New Window") }
             guard let t = arg.table, let app = t["app"]?.string else { return nil }
             return .newWindow(app: app, menu: t["menu"]?.string ?? "File", item: t["item"]?.string ?? "New Window")
         case "exec":
             let argv = (arg.array ?? []).compactMap(\.string)
-            // rift configs swallow a key with exec /usr/bin/true; no process needed.
+            // rift's idiom for swallowing a key.
             if argv == ["/usr/bin/true"] { return .swallow }
             return argv.isEmpty ? nil : .exec(argv)
         default: return nil
@@ -319,7 +310,7 @@ struct Config {
         return (key, mods)
     }
 
-    /// The config's name for a key code (the first spelling, e.g. "return" over "enter").
+    /// The config's name for a key code (first spelling, e.g. "return").
     static func keyName(_ code: Int) -> String? {
         let preferred = ["return", "escape", "backspace", "delete"]
         let names = keyCodes.filter { $0.value == code }.map(\.key)
@@ -376,8 +367,7 @@ struct Config {
 }
 
 extension Config {
-    /// What the config watcher compares: modification time and size (after
-    /// following a symlink); nil if the file isn't there.
+    /// Modification time and size (through symlinks) for the watcher; nil if missing.
     struct Stamp: Equatable { let modified: Date; let size: Int }
 
     static func stamp(_ path: String) -> Stamp? {
@@ -387,9 +377,8 @@ extension Config {
     }
 }
 
-/// Writing settings into the config file (the settings window, `ctl set`):
-/// only the changed lines change; comments and everything else stay. Written
-/// in place, so a symlinked dotfile stays a symlink.
+/// Writes settings into the config file, changing only their lines, in place
+/// (symlinks survive).
 enum ConfigFile {
     @discardableResult
     static func set(_ changes: [(section: String, key: String, value: TOMLEdit.Value)], in path: String) -> Bool {
@@ -398,7 +387,7 @@ enum ConfigFile {
         }
     }
 
-    /// Any change to the file's text, written in place.
+    /// Applies `change` to the file's text and writes it in place.
     @discardableResult
     static func edit(_ path: String, _ change: (inout String) -> Void) -> Bool {
         var text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""

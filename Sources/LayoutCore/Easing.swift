@@ -1,7 +1,6 @@
 // Animation curves, matching Hyprland's `bezier` definitions.
 
-/// CSS/Hyprland-style cubic bezier from (0,0) to (1,1) with control points
-/// (x1,y1) and (x2,y2). `callAsFunction(progress)` returns the eased value.
+/// Cubic bezier from (0,0) to (1,1), CSS/Hyprland style. Call it with a progress to ease it.
 public struct CubicBezier: Sendable {
     public let x1, y1, x2, y2: Double
 
@@ -9,10 +8,10 @@ public struct CubicBezier: Sendable {
         self.x1 = x1; self.y1 = y1; self.x2 = x2; self.y2 = y2
     }
 
-    /// Omarchy's window curve: `easeOutQuint`, (0.23, 1), (0.32, 1).
+    /// Omarchy's window curve.
     public static let easeOutQuint = CubicBezier(0.23, 1, 0.32, 1)
 
-    /// The curves the settings offer, by config name (`animation_curve`).
+    /// Curves offered in settings, keyed by `animation_curve` name.
     public static let presets: [(name: String, title: String, curve: CubicBezier)] = [
         ("ease_out_quint", "Omarchy (ease-out quint)", easeOutQuint),
         ("ease_out_cubic", "Ease out", CubicBezier(0.33, 1, 0.68, 1)),
@@ -34,7 +33,7 @@ public struct CubicBezier: Sendable {
     public func callAsFunction(_ x: Double) -> Double {
         if x <= 0 { return 0 }
         if x >= 1 { return 1 }
-        // Solve coord_x(t) = x: Newton first, bisection if the slope is flat.
+        // Solve x(t) = x: Newton, then bisection if the slope is flat.
         var t = x
         for _ in 0..<8 {
             let err = coord(t, x1, x2) - x
@@ -56,7 +55,7 @@ public struct CubicBezier: Sendable {
 }
 
 extension Rect {
-    /// Linear interpolation toward `other`; `t` is usually an eased progress.
+    /// Linear interpolation toward `other`.
     public func lerp(to other: Rect, _ t: Double) -> Rect {
         Rect(x: x + (other.x - x) * t,
              y: y + (other.y - y) * t,

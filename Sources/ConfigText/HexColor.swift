@@ -1,7 +1,6 @@
 import Foundation
 
-/// Colors in the config file, as Hyprland writes them: "#rrggbb" or
-/// "#rrggbbaa" (also "rgba(rrggbbaa)"), components 0–1.
+/// A config color: "#rrggbb", "#rrggbbaa" or "rgba(rrggbbaa)"; components 0–1.
 public struct HexColor: Equatable, Sendable {
     public var r, g, b, a: Double
 

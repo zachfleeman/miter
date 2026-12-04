@@ -1,39 +1,34 @@
-// Dwindle (binary space partition) layout, Hyprland's default: each new window
-// splits the focused window's tile in two. Pure data: insert/remove mutate the
-// tree, `frames(in:)` computes geometry on demand.
+// Dwindle (BSP) layout: each new window splits the focused tile in two.
 
 public final class Dwindle {
     public indirect enum Node: Codable, Sendable {
         case leaf(WindowID)
-        /// Several windows sharing one tile as a cascade (rift's stacks):
-        /// each is offset along `axis` so every member's edge stays visible.
+        /// Windows sharing one tile as a cascade, offset along `axis`.
         case stack([WindowID], active: Int, axis: Orientation)
         case split(Orientation, ratio: Double, first: Node, second: Node)
     }
 
     private(set) var root: Node?
 
-    /// The minimum size of a window, if it has one (see Constraints.swift).
+    /// Minimum size of a window, if it has one.
     public var minSize: ((WindowID) -> MinSize?)?
-    /// The stack cascade offset last laid out with; stacks need that much more room.
+    /// Last stack cascade offset; stacks need that much more room.
     private var stackOffset: Double = 30
 
     public init() {}
 
-    /// The whole tree, for saving across restarts.
+    /// The tree, for saving across restarts.
     public var saved: Node? { root }
 
-    /// Restore a saved tree (replacing this one).
+    /// Replaces this tree with a saved one.
     public func restore(_ node: Node?) { root = node }
 
-    /// Drop every window not in `keep` (e.g. ones that closed while miter
-    /// wasn't running), letting their neighbours take the room.
+    /// Drops every window not in `keep`.
     public func prune(keeping keep: Set<WindowID>) {
         for w in windowIDs where !keep.contains(w) { remove(w) }
     }
 
-    /// The least room `node` needs: a split adds its children along its axis
-    /// (plus the gap) and takes the larger across it.
+    /// The least room `node` needs, given its windows' minimums.
     func minimum(_ node: Node, gap: Double) -> MinSize {
         switch node {
         case .leaf(let w):
@@ -77,14 +72,8 @@ public final class Dwindle {
 
     // MARK: Insert
 
-    /// Insert `new` by splitting the leaf holding `focused` (or the last leaf,
-    /// or the whole area if empty). The new window always becomes the second
-    /// child — right or below (Hyprland `force_split = 2`).
-    ///
-    /// When `area` is given, the split direction follows the shape of the leaf
-    /// being split, as Hyprland does: wider than tall → side by side, else
-    /// stacked. The direction is then fixed (`preserve_split = true`). Without
-    /// an area it falls back to alternating by depth.
+    /// Inserts `new` right of or below `focused` (else the last leaf).
+    /// With `area`, wide tiles split side by side, tall ones stacked; else by depth.
     public func insert(_ new: WindowID, splitting focused: WindowID?,
                        in area: Rect? = nil, gap: Double = 0) {
         guard let root else { self.root = .leaf(new); return }
@@ -111,7 +100,6 @@ public final class Dwindle {
             }
             return node
         case .split(let o, let r, let a, let b):
-            // Descend toward the subtree that contains the focused window.
             if let focused, subtree(a, contains: focused) {
                 return .split(o, ratio: r,
                               first: insert(new, into: a, splitting: focused, depth: depth + 1, forced: forced),
@@ -120,7 +108,7 @@ public final class Dwindle {
                 return .split(o, ratio: r, first: a,
                               second: insert(new, into: b, splitting: focused, depth: depth + 1, forced: forced))
             }
-            // No focus hint: append into the deepest-right leaf.
+            // No focus: split the deepest-right leaf.
             return .split(o, ratio: r, first: a,
                           second: insert(new, into: b, splitting: nil, depth: depth + 1, forced: forced))
         }
@@ -137,7 +125,7 @@ public final class Dwindle {
 
     // MARK: Remove
 
-    /// Remove `w`; its sibling collapses up to take the parent's slot.
+    /// Removes `w`; its sibling takes the parent's place.
     public func remove(_ w: WindowID) {
         guard let root else { return }
         self.root = remove(w, from: root)
@@ -145,17 +133,15 @@ public final class Dwindle {
 
     // MARK: Spots
 
-    /// Where a tiled window sits, relative to its neighbours, so it can be put
-    /// back exactly there later (after native fullscreen, or a restart).
+    /// Where a tile sits among its neighbours, to put it back later.
     public struct Spot: Equatable, Sendable, Codable {
         public var orientation: Orientation
         public var ratio: Double
         public var first: Bool                 // left/top of its split
-        public var sibling: Set<WindowID>      // the windows sharing the split
+        public var sibling: Set<WindowID>      // windows on the other side
     }
 
-    /// The spot of `w` if it's a tile of its own in a split (nil when it's the
-    /// only window, stacked, or not here).
+    /// The spot of `w`, or nil if it's alone, stacked or not here.
     public func spot(of w: WindowID) -> Spot? {
         guard let root else { return nil }
         func find(_ n: Node) -> Spot? {
@@ -167,9 +153,7 @@ public final class Dwindle {
         return find(root)
     }
 
-    /// Put `w` back at `spot`: split the subtree holding exactly the spot's
-    /// sibling windows the way it was. False (nothing changed) if no subtree
-    /// matches any more.
+    /// Puts `w` back at `spot`. False if its siblings no longer form a subtree.
     @discardableResult
     public func insert(_ w: WindowID, at spot: Spot) -> Bool {
         guard let root, !spot.sibling.isEmpty, !contains(w) else { return false }
@@ -213,17 +197,14 @@ public final class Dwindle {
 
     // MARK: Resize
 
-    /// Grow `w` by `pixels` (negative shrinks) along `axis`: moves the nearest
-    /// enclosing divider of that orientation — `.horizontal` = a left/right
-    /// split (changes width), `.vertical` = a top/bottom split (height). The
-    /// ratio change is computed from that split's actual size. Returns false
-    /// if no such divider exists (e.g. a full-width window has no width to trade).
+    /// Grows `w` by `pixels` (negative shrinks) along `axis` by moving the nearest
+    /// divider of that orientation. False if there is none.
     @discardableResult
     public func resize(_ w: WindowID, by pixels: Double, axis: Orientation,
                        in area: Rect, gap: Double = 0, outer: Double? = nil) -> Bool {
         guard let root else { return false }
         let (node, _, handled) = resize(w, pixels, axis, root, area.inset(by: outer ?? gap), gap)
-        if handled { self.root = node }     // nothing moved: leave the stored ratios alone
+        if handled { self.root = node }     // else keep the stored ratios
         return handled
     }
 
@@ -241,12 +222,10 @@ public final class Dwindle {
             let span = (o == .horizontal ? area.width : area.height) - gap
             guard span > 0 else { return (node, true, false) }
             let delta = (aHas ? px : -px) / span
-            // Start from where the divider is drawn (a minimum may hold it away
-            // from the stored ratio), so every press moves it.
+            // Start from the drawn divider (a minimum may hold it off the ratio).
             let shown = (o == .horizontal ? aRect.width : aRect.height) / span
             let ratio = min(0.9, max(0.1, shown + delta))
-            // Minimums can pin this divider: keep the new ratio (so room gained
-            // further out goes to this window) and let the next divider out move.
+            // Pinned by minimums: keep the ratio and move the next divider out.
             let moved = childRects(o, ratio, area, gap, na, nb).0
             if abs((o == .horizontal ? moved.width - aRect.width : moved.height - aRect.height)) < 1 {
                 return (.split(o, ratio: ratio, first: na, second: nb), true, false)
@@ -255,8 +234,7 @@ public final class Dwindle {
         }
     }
 
-    /// The two halves of a split: `r` of the room to the first child, but each
-    /// child at least its minimum along the split's axis.
+    /// Splits the room `r` to the first child, each at least its minimum.
     private func childRects(_ o: Orientation, _ r: Double, _ area: Rect, _ gap: Double,
                             _ a: Node, _ b: Node) -> (Rect, Rect) {
         let horizontal = o == .horizontal
@@ -274,7 +252,7 @@ public final class Dwindle {
 
     // MARK: Stacks
 
-    /// The members of the stack holding `w`, or nil if `w` isn't stacked.
+    /// Members of the stack holding `w`, or nil.
     public func stack(of w: WindowID) -> [WindowID]? {
         guard let root, case .stack(let ws, _, _)? = tile(holding: w, in: root) else { return nil }
         return ws
@@ -294,7 +272,7 @@ public final class Dwindle {
         return out
     }
 
-    /// Make `w` the front window of its stack (no-op if it isn't stacked).
+    /// Makes `w` the front window of its stack.
     public func activate(_ w: WindowID) {
         guard let root else { return }
         self.root = map(root) { node in
@@ -303,9 +281,7 @@ public final class Dwindle {
         }
     }
 
-    /// rift's toggle_stack: if `w` is stacked, unstack its stack back into
-    /// tiles; otherwise stack every window under `w`'s parent split. The stack
-    /// cascades along the longer side of its tile.
+    /// rift's toggle_stack: unstack `w`'s stack, or stack `w`'s parent split.
     @discardableResult
     public func toggleStack(_ w: WindowID, in area: Rect, gap: Double = 0) -> Bool {
         guard let root else { return false }
@@ -326,8 +302,7 @@ public final class Dwindle {
         return true
     }
 
-    /// rift's join_window: move `w` into `target`'s tile, as the front window
-    /// of its stack (creating the stack if needed).
+    /// rift's join_window: moves `w` to the front of `target`'s stack.
     public func join(_ w: WindowID, into target: WindowID, in area: Rect, gap: Double = 0) {
         guard w != target, contains(w), contains(target), stack(of: target)?.contains(w) != true else { return }
         let targetRect = frames(in: area, gap: gap)[target] ?? area
@@ -347,8 +322,7 @@ public final class Dwindle {
         }
     }
 
-    /// rift's unjoin_windows: take `w` out of its stack into its own tile
-    /// beside the stack.
+    /// rift's unjoin_windows: moves `w` out of its stack into a tile beside it.
     public func unjoin(_ w: WindowID, in area: Rect, gap: Double = 0) {
         guard let members = stack(of: w), members.count > 1 else { return }
         let rest = members.filter { $0 != w }
@@ -380,14 +354,14 @@ public final class Dwindle {
         }
     }
 
-    /// Replace the subtree whose windows are exactly `old`'s with `new`.
+    /// Replaces the subtree with `old`'s windows by `new`.
     private func replace(_ old: Node, with new: Node, in node: Node) -> Node {
         if parentKey(node) == parentKey(old) { return new }
         guard case .split(let o, let r, let a, let b) = node else { return node }
         return .split(o, ratio: r, first: replace(old, with: new, in: a), second: replace(old, with: new, in: b))
     }
 
-    /// Identify a subtree by its windows (each window is in exactly one place).
+    /// A subtree's windows, used as its identity.
     private func parentKey(_ node: Node) -> [WindowID] {
         var ws: [WindowID] = []
         collect(node, into: &ws)
@@ -421,8 +395,7 @@ public final class Dwindle {
 
     // MARK: Toggle split
 
-    /// Flip the orientation of the split directly containing `w`
-    /// (Hyprland `togglesplit`, Omarchy Super+J).
+    /// Flips the split directly containing `w` (Hyprland `togglesplit`).
     public func toggleSplit(_ w: WindowID) {
         guard let root else { return }
         self.root = toggle(w, in: root)
@@ -438,8 +411,7 @@ public final class Dwindle {
 
     // MARK: Swap
 
-    /// Swap the positions of two windows. A window that isn't in this tree is
-    /// swapped in, which is how cross-display swaps work (apply to both trees).
+    /// Swaps two windows; one not in this tree is swapped in (cross-display).
     public func swap(_ x: WindowID, _ y: WindowID) {
         guard let root, x != y else { return }
         self.root = swap(x, y, in: root)
@@ -462,8 +434,7 @@ public final class Dwindle {
 
     // MARK: Frames
 
-    /// Compute each window's frame within `area`: `gap` between tiles and
-    /// `outer` (defaults to `gap`) around the edge.
+    /// Each window's frame in `area`, with `gap` between tiles and `outer` around.
     public func frames(in area: Rect, gap: Double = 0, outer: Double? = nil,
                        stackOffset: Double = 30) -> [WindowID: Rect] {
         var out: [WindowID: Rect] = [:]
@@ -479,8 +450,7 @@ public final class Dwindle {
         case .leaf(let w):
             out[w] = area.rounded
         case .stack(let ws, _, let axis):
-            // rift's cascade: each window is shorter along `axis` by the total
-            // offset and shifted by its index, clamped to stay in the tile.
+            // Cascade: shrink by the total offset, shift by index.
             let horizontal = axis == .horizontal
             let extent = horizontal ? area.width : area.height
             let length = min(extent, max(100, extent - Double(ws.count - 1) * offset))

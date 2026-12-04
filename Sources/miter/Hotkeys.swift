@@ -1,10 +1,8 @@
 import ApplicationServices
 import Carbon.HIToolbox
 
-/// Two event taps on the main run loop:
-/// - keys: an active tap. Table lookup, run the command synchronously
-///   (microseconds), swallow only keys we bind.
-/// - mouse: listen-only, so focus-follows-mouse can never delay the pointer.
+/// Event taps on the main run loop: an active key tap that swallows only bound keys,
+/// and a listen-only mouse tap for focus-follows-mouse.
 @MainActor
 final class Hotkeys {
     private var bindings: [KeyBinding]
@@ -21,8 +19,7 @@ final class Hotkeys {
 
     func update(_ bindings: [KeyBinding]) { self.bindings = bindings + [Hotkeys.emergencyQuit] }
 
-    /// While a shortcut is being recorded in Settings, keys reach it instead of
-    /// running their bindings (the emergency quit still works).
+    /// While Settings records a shortcut, keys go to it (emergency quit still works).
     nonisolated(unsafe) static var paused = false
 
     func start() -> Bool {
@@ -50,10 +47,7 @@ final class Hotkeys {
         return true
     }
 
-    /// Returns true to swallow the event.
-    /// How late bound keys reach the tap: from the event's own timestamp
-    /// (uptime nanoseconds, when the key happened) to now. Hardware and posted
-    /// (synthetic) keys kept apart; `miter ctl dump` shows both.
+    /// Bound-key latency (event timestamp to tap), hardware and posted apart; shown by `ctl dump`.
     nonisolated(unsafe) static var delivery: (hardware: [Double], posted: [Double]) = ([], [])
 
     static func recordDelivery(_ stamp: CGEventTimestamp, posted: Bool) {

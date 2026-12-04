@@ -4,9 +4,7 @@ import ConfigText
 import LayoutCore
 import SwiftUI
 
-/// Miter › Settings…: a window over the config file. Every control writes its
-/// line of the file (comments and the rest of the file stay as they are) and
-/// reloads; edits made to the file in an editor show up here the same way.
+/// The settings window: each control writes its line of the config file and reloads.
 @MainActor
 final class SettingsWindow: NSObject, NSWindowDelegate {
     static let shared = SettingsWindow()
@@ -37,10 +35,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    /// The window's title follows the pane (as in System Settings).
+    /// The window title follows the pane.
     func paneChanged(_ pane: SettingsPane) { window?.title = pane.title }
 
-    /// After every reload (from here, `ctl set`, or an edit to the file).
+    /// Called after every config reload.
     func refresh(_ config: Config) {
         guard window?.isVisible == true else { return }
         model.refresh(config)
@@ -50,9 +48,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     func close() { window?.performClose(nil) }
 
-    /// Debug (`ctl settings snapshot <pane> <file.png>`): render this window's
-    /// own content to an image, to check the layout. Only Miter's window is
-    /// drawn; nothing is read from the screen.
+    /// `ctl settings snapshot`: renders only this window's content to an image.
     func snapshot(pane: SettingsPane, to path: String, config: Config, editRule: Int? = nil, editKey: Int? = nil) {
         show(config: config, pane: pane)
         if let editKey, editKey < config.rawKeys.count {
@@ -84,8 +80,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        // An accessory app keeps being the active app with no window open:
-        // hand the keyboard back to the app that had it.
+        // An accessory app stays active with no window: hand focus back.
         DispatchQueue.main.async { NSApp.hide(nil) }
     }
 }
@@ -136,7 +131,7 @@ final class SettingsModel: ObservableObject {
     @Published var pane: SettingsPane = .general { didSet { SettingsWindow.shared.paneChanged(pane) } }
     /// The app rule open in the editor sheet.
     @Published var editingRule: RuleDraft?
-    /// Colors being picked but not written yet.
+    /// Colors picked but not yet written.
     @Published var draftColors: [HexColor]?
     private var pending: DispatchWorkItem?
 
@@ -145,8 +140,7 @@ final class SettingsModel: ObservableObject {
         startAtLogin = Service.installed
     }
 
-    /// Write to the file, then apply it (the watcher would too, within half a
-    /// second; this is immediate).
+    /// Writes to the file and reloads now (sooner than the watcher).
     func set(_ changes: [(section: String, key: String, value: TOMLEdit.Value)]) {
         pending?.cancel(); pending = nil
         if ConfigFile.set(changes, in: config.file) {
@@ -158,8 +152,7 @@ final class SettingsModel: ObservableObject {
     }
     func set(_ section: String, _ key: String, _ value: TOMLEdit.Value) { set([(section, key, value)]) }
 
-    /// For controls that change continuously (color wells): write once things
-    /// have been still for a moment.
+    /// Debounced write, for continuous controls like color wells.
     func setSoon(_ changes: [(section: String, key: String, value: TOMLEdit.Value)], after: Double = 0.35) {
         pending?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.set(changes); self?.draftColors = nil }
@@ -201,18 +194,16 @@ final class SettingsModel: ObservableObject {
     /// The shortcut being edited (nil: none; a draft with no original: new).
     @Published var editingKey: KeyDraft?
 
-    /// Save a shortcut: replaces the one it was (if its keys changed) and any
-    /// other entry for the same keys, keeping everything else in [keys].
+    /// Saves a shortcut, replacing its old entry and any other for the same keys.
     func saveKey(original: String?, combo: String, value: TOMLEdit.Value) {
         let others = config.rawKeys.map(\.combo).filter { $0 != original && $0 != combo && KeyCombo.same($0, combo) }
         let ok = ConfigFile.edit(config.file) { text in
             if let original, original != combo {
-                // Keep its place in the file: write the new value under the old
-                // keys, then rename that one line.
+                // Keep its place: write under the old keys, then rename the line.
                 text = TOMLEdit.set(text, section: "keys", key: original, to: value)
                 text = text.replacingOccurrences(of: TOMLEdit.key(original) + " = " + value.toml,
                                                  with: TOMLEdit.key(combo) + " = " + value.toml)
-                text = TOMLEdit.remove(text, section: "keys", key: original)     // only if the rename didn't happen
+                text = TOMLEdit.remove(text, section: "keys", key: original)     // if the rename didn't happen
             } else {
                 text = TOMLEdit.set(text, section: "keys", key: combo, to: value)
             }
@@ -225,8 +216,7 @@ final class SettingsModel: ObservableObject {
         if ConfigFile.edit(config.file, { $0 = TOMLEdit.remove($0, section: "keys", key: combo) }) { manager.run(.reload) }
     }
 
-    /// App rules: the file's app_rules array, rewritten one rule per line
-    /// (fields Miter doesn't use are kept).
+    /// Rewrites app_rules, one rule per line, keeping unknown fields.
     private func writeRules(_ rules: [[String: TOMLValue]]) {
         let order = ["app_id", "app_name", "title_regex", "ax_role", "ax_subrole", "workspace", "floating", "focus"]
         set("virtual_workspaces", "app_rules", .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: order) }, multiline: true))
@@ -245,15 +235,14 @@ final class SettingsModel: ObservableObject {
         writeRules(rules)
     }
 
-    /// Per-workspace starting layouts, written as rift's workspace_rules
-    /// (0-based workspace numbers; fields other than layout are kept).
+    /// Writes per-workspace layouts as workspace_rules, keeping other fields.
     func setLayout(_ mode: LayoutMode, workspace i: Int) {
         var rules = config.rawWorkspaceRules.compactMap(\.table)
         let index = rules.firstIndex { ($0["workspace"]?.number).map(Int.init) == i }
         let name = mode == .master ? "master_stack" : "bsp"
         if let index { rules[index]["layout"] = .string(name) }
         else { rules.append(["workspace": .number(Double(i)), "layout": .string(name)]) }
-        // A rule that only says "dwindle" is the default: drop it.
+        // A dwindle-only rule is the default: drop it.
         rules.removeAll { $0.keys.sorted() == ["layout", "workspace"] && $0["layout"]?.string == "bsp" }
         set("virtual_workspaces", "workspace_rules",
             .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: ["workspace", "layout"]) }, multiline: !rules.isEmpty))
@@ -560,7 +549,7 @@ private struct KeysPane: View {
     private func summary(_ v: TOMLValue) -> String { KeyActionValue(v)?.summary ?? describeAction(v) }
 }
 
-/// A shortcut being edited. An action Miter doesn't know keeps its value.
+/// A shortcut being edited; unknown actions keep their value.
 struct KeyDraft: Identifiable {
     let id = UUID()
     var original: String?
@@ -687,8 +676,7 @@ private struct ArgEditor: View {
     }
 }
 
-/// Click, then press the keys. Miter's own shortcuts are paused while it
-/// listens, so a bound combination is recorded rather than run.
+/// Records a key combination; Miter's shortcuts pause while it listens.
 private struct ShortcutRecorder: View {
     @Binding var combo: String
     @State private var recording = false
@@ -806,8 +794,7 @@ private struct RulesPane: View {
     }
 }
 
-/// One app rule being edited. Fields Miter doesn't use (ax_role, …) ride
-/// along in `extra` and are written back unchanged.
+/// An app rule being edited; unknown fields are kept in `extra`.
 struct RuleDraft: Identifiable {
     let id = UUID()
     var index: Int?
@@ -828,7 +815,7 @@ struct RuleDraft: Identifiable {
         workspace = t["workspace"]?.number.map { Int($0) }
         focus = t["focus"]?.bool ?? false
         extra = t.filter { !["app_id", "app_name", "title_regex", "floating", "workspace", "focus"].contains($0.key) }
-        if t["workspace"] != nil, workspace == nil { extra["workspace"] = t["workspace"] }   // a workspace given by name
+        if t["workspace"] != nil, workspace == nil { extra["workspace"] = t["workspace"] }   // named workspace
     }
 
     var isDialogRule: Bool { appID.isEmpty && appName.isEmpty && (extra["ax_role"] != nil || extra["ax_subrole"] != nil) }
@@ -918,7 +905,7 @@ private struct RuleEditor: View {
     private var regexValid: Bool { draft.title.isEmpty || (try? NSRegularExpression(pattern: draft.title)) != nil }
 }
 
-/// Pick a running app, or any app on disk.
+/// Picks a running app or any app on disk.
 private struct AppMenu: View {
     @Binding var selection: RuleDraft
     var body: some View {
@@ -1027,9 +1014,7 @@ private struct FilePane: View {
 
 // MARK: - Pieces
 
-/// A miniature desktop: three tiles with the gaps, the focused one with the
-/// border, drawn from the settings (gaps and border at twice their share of
-/// the screen, so they read at this size).
+/// Miniature desktop previewing gaps and border (drawn at 2x scale to read).
 private struct DesktopPreview: View {
     let config: Config
     let colors: [HexColor]
@@ -1233,8 +1218,7 @@ extension HexColor {
     }
 }
 
-/// A slider with a stepper and the value; writes once, when the drag ends
-/// (or on each step), not on every pixel of a drag.
+/// Slider with a stepper; writes when the drag ends, not during it.
 private struct NumberRow: View {
     let label: String
     let value: Double

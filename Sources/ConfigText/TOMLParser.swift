@@ -1,7 +1,6 @@
 import Foundation
 
-// The config file's TOML: parsing (TOMLParser) and line-preserving edits
-// (TOMLEdit). No AppKit, so it's unit-tested.
+// TOML values and parser for the config file.
 
 public indirect enum TOMLValue: Equatable {
     case string(String)
@@ -17,8 +16,8 @@ public indirect enum TOMLValue: Equatable {
     public var table: [String: TOMLValue]? { if case .table(let t) = self { return t }; return nil }
 }
 
-/// Parser for the TOML subset rift configs use: [section] headers, quoted or
-/// bare keys, strings, numbers, booleans, (multi-line) arrays, inline tables.
+/// Parser for the TOML subset rift configs use: sections, keys, strings, numbers,
+/// booleans, arrays and inline tables.
 public struct TOMLParser {
     private let c: [Character]
     private var i = 0

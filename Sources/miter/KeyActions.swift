@@ -2,15 +2,13 @@ import AppKit
 import Carbon.HIToolbox
 import ConfigText
 
-/// What the shortcut editor offers: every [keys] action Miter runs, with the
-/// kind of argument it takes and how it's written in the config file (rift's
-/// format, so the file still works in rift).
+/// The [keys] actions the shortcut editor offers, with their argument kinds.
 struct KeyAction: Identifiable, Hashable {
     enum Arg: Hashable {
         case none
         case direction              // { move_focus = "left" }
         case workspace              // { switch_to_workspace = 0 }   (0-based)
-        case moveToWorkspace        // { move_window_to_workspace = 0 } or { ... = { workspace = 0, follow = false } }
+        case moveToWorkspace        // { move_window_to_workspace = 0 }, optionally with follow
         case skipEmpty              // "next_workspace" or { next_workspace = true }
         case axis                   // { resize_window_grow = "horizontal" }
         case amount                 // { resize_window_by = { amount = 50.0 } }
@@ -74,8 +72,7 @@ struct KeyActionValue: Hashable {
 
     init() {}
 
-    /// From the file's value; nil if Miter doesn't know the action (the
-    /// editor then leaves it as it is).
+    /// From the file's value; nil for unknown actions (left untouched).
     init?(_ v: TOMLValue) {
         if let s = v.string {
             guard KeyAction.named(s) != nil else { return nil }
@@ -102,7 +99,7 @@ struct KeyActionValue: Hashable {
         }
     }
 
-    /// What goes in the file.
+    /// The value written to the file.
     var toml: TOMLEdit.Value {
         guard let a = action else { return .string(name) }
         func one(_ v: TOMLEdit.Value) -> TOMLEdit.Value { .table([.init(name, v)]) }
@@ -170,7 +167,7 @@ enum KeyCombo {
         return (parts + [display(key)]).joined(separator: " + ")
     }
 
-    /// The same key and modifiers, however it's spelled ("cmd+h" = "Meta + H").
+    /// Same key and modifiers, ignoring spelling ("cmd+h" = "Meta + H").
     static func same(_ a: String, _ b: String) -> Bool {
         guard let x = Config.parseCombo(a), let y = Config.parseCombo(b) else { return a == b }
         return x.0 == y.0 && x.1 == y.1
