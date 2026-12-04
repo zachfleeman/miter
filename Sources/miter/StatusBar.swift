@@ -13,7 +13,7 @@ final class StatusBar: NSObject {
         menu.addItem(withTitle: "Reload config", action: #selector(reload), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Retile", action: #selector(retile), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit macwm", action: #selector(quit), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Quit Miter", action: #selector(quit), keyEquivalent: "").target = self
         item.menu = menu
         show(active: 0, occupied: [])
     }

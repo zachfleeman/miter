@@ -1,6 +1,6 @@
 """Layout across restarts: a reshaped layout (resized divider, toggled
-split, a stack) comes back exactly after macwm restarts, and a window closed
-while macwm was stopped is pruned from it. Test windows only, on the last
+split, a stack) comes back exactly after miter restarts, and a window closed
+while miter was stopped is pruned from it. Test windows only, on the last
 display. Run under `caffeinate -di`.
 """
 import os, re, subprocess, sys, tempfile, time
@@ -58,7 +58,7 @@ try:
     daemon.ctl("ffm", "off")
     daemon.ctl("focus", ids[3]); time.sleep(0.3); daemon.ctl("stack"); time.sleep(0.8)   # unstack again
 
-    # A window closed while macwm is stopped is pruned; the rest re-tile.
+    # A window closed while miter is stopped is pruned; the rest re-tile.
     daemon.stop()
     open(cmd, "a").write("close 1\n"); time.sleep(0.6)
     assert daemon.start(LOG), "daemon didn't restart"
@@ -77,12 +77,12 @@ try:
     # but whose pid doesn't (ids restart at login) is placed as new.
     import json
     daemon.stop()
-    state = os.path.expanduser("~/Library/Application Support/macwm/state.json")
+    state = os.path.expanduser("~/Library/Application Support/miter/state.json")
     st = json.load(open(state)); victim = ids[0]
     st["windows"][str(victim)]["pid"] = 999999
     json.dump(st, open(state, "w"))
     assert daemon.start(LOG), "daemon didn't restart"
-    log_now = lambda: open(LOG).read().rsplit("macwm running", 1)[-1]
+    log_now = lambda: open(LOG).read().rsplit("Miter running", 1)[-1]
     check("a saved tile with another pid isn't reused",
           wait(lambda: "ignored 1 saved tile(s) of processes no longer running" in open(LOG).read()
                and re.search(rf"\+ window {victim} .*tiled", log_now()) is not None, 4))

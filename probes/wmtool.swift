@@ -1,5 +1,5 @@
 // wmtool — test utilities for driving and observing the desktop. Everything it
-// reports comes from the WindowServer or the target app, never from macwm.
+// reports comes from the WindowServer or the target app, never from miter.
 //
 //   wmtool list                         on-screen normal windows: wid pid owner x y w h
 //   wmtool press <keycode> <mods>       synthetic key; mods = none or cmd,alt,ctrl,shift
@@ -69,7 +69,7 @@ func focusedNow() -> (pid_t, CGWindowID) {
 
 var args = Array(CommandLine.arguments.dropFirst())
 // --out FILE: write output to FILE (via FILE.part, renamed at exit), for runs
-// launched by the daemon (`macwm ctl exec …`) so they post events as macwm.app.
+// launched by the daemon (`miter ctl exec …`) so they post events as Miter.app.
 if args.first == "--out", args.count > 1 {
     let out = args[1]; args.removeFirst(2)
     freopen(out + ".part", "w", stdout)
@@ -123,13 +123,13 @@ case "drag":
     }
     usleep(80000); post(.leftMouseUp, p2)
 
-case "axlist":   // axlist <pid>: the app's AX windows, as macwm's discovery sees them
+case "axlist":   // axlist <pid>: the app's AX windows, as miter's discovery sees them
     let app = AXUIElementCreateApplication(pid_t(args[1])!)
     var v: CFTypeRef?
     let t0 = DispatchTime.now().uptimeNanoseconds
     let err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
     print("AXWindows err \(err.rawValue) in \(Int(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6)) ms")
-    AXUIElementSetMessagingTimeout(app, 0.25)        // as macwm does
+    AXUIElementSetMessagingTimeout(app, 0.25)        // as miter does
     func attr(_ e: AXUIElement, _ a: String) -> String {
         var x: CFTypeRef?
         let t0 = DispatchTime.now().uptimeNanoseconds

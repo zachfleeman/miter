@@ -1,6 +1,6 @@
 """AX glitch check: an app whose Accessibility window list goes empty while
 its windows stay on screen (what a broken AX tree or a revoked permission
-looks like) keeps its windows managed, and macwm picks it up again when AX
+looks like) keeps its windows managed, and miter picks it up again when AX
 comes back. A window that really closes is still dropped. Test windows only,
 on the last display. Run under `caffeinate -di`.
 """
@@ -44,7 +44,7 @@ try:
     check("logged as an AX glitch, not as closed windows",
           "AX didn't list" in log() and not re.search(rf"- window ({a}|{b})\b", log()))
     open(cmd, "a").write("axshow\n")
-    check("AX back: macwm notices on its own (retry)", wait(lambda: "AX is back" in log(), 6))
+    check("AX back: miter notices on its own (retry)", wait(lambda: "AX is back" in log(), 6))
     m = managed()
     check("both windows still managed after recovery", f" {a} " in m and f" {b} " in m)
     # An app that stops answering altogether: retries don't pile up, its

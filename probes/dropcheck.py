@@ -3,7 +3,7 @@ one display (the one you'll unplug); when it goes away they move to the
 remaining display, and when it comes back they return to it, in their tiles.
 
 Needs two displays connected. Run it, then follow the prompts it prints (and
-writes to /tmp/macwm-dropcheck.status): unplug the display, wait, plug it
+writes to /tmp/miter-dropcheck.status): unplug the display, wait, plug it
 back in. Run under `caffeinate -di`.
 
     python3 probes/dropcheck.py [--unplug left|right]   (default: right)
@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import daemon
 
-STATUS = "/tmp/macwm-dropcheck.status"
+STATUS = "/tmp/miter-dropcheck.status"
 TMP = tempfile.mkdtemp(); LOG = f"{TMP}/daemon.log"
 results = []
 def say(msg):

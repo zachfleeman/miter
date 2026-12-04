@@ -35,7 +35,7 @@ enum Command {
     case dump
     case quit
 
-    /// Text form, for `macwm ctl …`.
+    /// Text form, for `miter ctl …`.
     init?(_ text: String) {
         let p = text.split(separator: " ").map(String.init)
         guard let head = p.first?.lowercased() else { return nil }
@@ -257,7 +257,7 @@ final class WindowManager {
         // A launching app's windows can take a few seconds to become ordinary
         // windows, with no event when they do (Bear): look again meanwhile, so
         // they're tiled where the user is, not at some later rescan.
-        if nowNS() - startedAt > 2_000_000_000 {          // launched while macwm runs
+        if nowNS() - startedAt > 2_000_000_000 {          // launched while miter runs
             for delay in [1.0, 2.5, 5.0] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.rescan(app.processIdentifier) }
             }
@@ -345,7 +345,7 @@ final class WindowManager {
 
     private var loggedSkips: [WindowID: String] = [:]
     /// Windows that have left during this run. The previous run's saved
-    /// placements are for the windows apps report as macwm starts; one that
+    /// placements are for the windows apps report as miter starts; one that
     /// appears later, or comes back after leaving (Bear and Shapr3D hide a
     /// window on close and show the same one again), is a new window and goes
     /// to the current workspace.
@@ -380,7 +380,7 @@ final class WindowManager {
     /// Current retry delay (s) for apps whose AX list is missing on-screen windows.
     private var axRetry: [pid_t: Double] = [:]
 
-    /// The desktop Spaces macwm manages (each display's, when it started or
+    /// The desktop Spaces miter manages (each display's, when it started or
     /// was added). Another Space showing (a fullscreen app) means "away":
     /// apps then leave the desktop's windows out of their AX lists.
     private var homeSpaces = Set<UInt64>()
@@ -1506,7 +1506,7 @@ final class WindowManager {
         pruneRestored(expected, tries: 8)
     }
 
-    /// Drop restored tiles whose windows aren't on screen (closed while macwm
+    /// Drop restored tiles whose windows aren't on screen (closed while miter
     /// was stopped). Ones on screen but not reported yet (a slow app) are
     /// checked again later.
     private func pruneRestored(_ expected: Set<WindowID>, tries: Int) {
@@ -1772,7 +1772,7 @@ final class WindowManager {
     }
     /// Focus follows mouse asks on every move; a WindowServer read costs up to
     /// ms while windows move, so this is cached briefly and dropped whenever
-    /// macwm acts or an app reports a window moved or resized.
+    /// miter acts or an app reports a window moved or resized.
     private var floatingCache: (at: UInt64, frames: [WindowID: Rect])?
 
     private func readFloating() -> [WindowID: Rect] {

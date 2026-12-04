@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [
         .library(name: "LayoutCore", targets: ["LayoutCore"]),
-        .executable(name: "macwm", targets: ["macwm"]),
+        .executable(name: "miter", targets: ["miter"]),
     ],
     targets: [
         // Pure, value-type tiling engine. No AppKit, no I/O, no system calls —
@@ -15,7 +15,7 @@ let package = Package(
         // The daemon. Swift 5 language mode for now: AX/CF C callbacks and
         // per-app queues fight Swift 6 strict concurrency; tighten later.
         .executableTarget(
-            name: "macwm",
+            name: "miter",
             dependencies: ["LayoutCore"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),

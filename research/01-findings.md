@@ -93,16 +93,16 @@ WindowServer, never the process that made the change.
   `SLSPackagesGetWindowConstraints` returned zeros for every window, and the
   `SLSWindowIteratorGetConstraints` path reported a test window's *current*
   size (420×352) instead of its 900×400 minimum, zeros for another, and
-  took 10 ms. So macwm learns minimums: a window still >24 px bigger than
+  took 10 ms. So miter learns minimums: a window still >24 px bigger than
   its tile after a re-apply and 0.3 s has that as its minimum on that axis.
 
 ## Head-to-head (2026-12-02, `probes/bench.py`, release build)
 Same machine and test windows; each WM alone with its own config and keys.
 Time from the keypress (posted by the measuring process) until an independent
-observer sees the result. macwm animation off; rift's config has
+observer sees the result. miter animation off; rift's config has
 `animate = false`; AeroSpace doesn't animate.
 
-| | macwm | rift | AeroSpace |
+| | miter | rift | AeroSpace |
 |---|---|---|---|
 | Focus change, median / p90 | **18.3 / 28.7 ms** | 29.6 / 33.4 | 31.6 / 35.6 |
 | Workspace switch, all windows settled | 33.6 / 36.4 ms | **32.1 / 34.2** | 57.5 / 59.8 |
@@ -137,5 +137,5 @@ observer sees the result. macwm animation off; rift's config has
     frames while easeOutQuint's first frames jump the window.
 - AX broke system-wide once for ~1.5 h (2026-12-02): every app's AXWindows
   returned non-window elements and _AXUIElementGetWindow failed, with or
-  without macwm running; it recovered on its own. Same symptom as the earlier
+  without Miter running; it recovered on its own. Same symptom as the earlier
   Music "lost its window".

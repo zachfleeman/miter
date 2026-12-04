@@ -5,7 +5,7 @@ Also reports how the border tracks during animations. Stops before acting if
 focus lands on a window that isn't a test window. Run under `caffeinate -di`.
 """
 import subprocess, time, os, re, sys, tempfile
-ROOT = os.path.expanduser("~/workspace/macwm")
+ROOT = os.path.expanduser("~/workspace/miter")
 sys.path.insert(0, f"{ROOT}/probes")
 import daemon
 BIN = daemon.BIN

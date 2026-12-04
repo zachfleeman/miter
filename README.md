@@ -1,4 +1,4 @@
-# macwm
+# Miter
 
 A tiling window manager for macOS with Hyprland/Omarchy's navigation and speed.
 Swift; SIP stays on. How it works: `research/02-architecture.md`. What macOS
@@ -7,14 +7,14 @@ allows and what things cost: `research/01-findings.md`.
 ## Run
 As an app (menu bar only), started at login:
 
-    scripts/bundle.sh                          # builds build/macwm.app
-    build/macwm.app/Contents/MacOS/macwm service install
-    build/macwm.app/Contents/MacOS/macwm service start
+    scripts/bundle.sh                          # builds build/Miter.app
+    build/Miter.app/Contents/MacOS/miter service install
+    build/Miter.app/Contents/MacOS/miter service start
 
-Or just start it: `open -n build/macwm.app --args --log ~/Library/Logs/macwm.log [--verbose]`.
+Or just start it: `open -n build/Miter.app --args --log ~/Library/Logs/miter.log [--verbose]`.
 
 The app needs its own Accessibility permission (System Settings → Privacy &
-Security → Accessibility → macwm); it asks on first start and waits. It's
+Security → Accessibility → miter); it asks on first start and waits. It's
 signed with the local "macwm local signing" identity when that's in the
 keychain, so the permission survives rebuilds (ad hoc otherwise, and macOS
 drops the permission on every rebuild). Stop any other tiling WM's login item
@@ -22,13 +22,13 @@ first (`rift service uninstall`). `service stop` / `uninstall` reverse it.
 
 Emergency quit: Cmd+Alt+Ctrl+Shift+Escape. Workspaces, split shapes, stacks,
 layout modes and learned minimum sizes survive restarts
-(`~/Library/Application Support/macwm/state.json`, same boot only).
+(`~/Library/Application Support/miter/state.json`, same boot only).
 
 ## Config
-`~/.config/macwm/config.toml`, in rift's format; a rift config can be copied
+`~/.config/miter/config.toml`, in rift's format; a rift config can be copied
 over as-is. Unsupported actions are listed at startup and left unbound, so
 those keys keep working in apps. Reload with `reload_config` or
-`macwm ctl reload`. Without a config file: Omarchy's tiling keys with Cmd as
+`miter ctl reload`. Without a config file: Omarchy's tiling keys with Cmd as
 Super (`--mod alt` for Option).
 
 Actions: `move_focus`, `move_node`, `close_window`, `toggle_orientation`,
@@ -38,7 +38,7 @@ Actions: `move_focus`, `move_node`, `close_window`, `toggle_orientation`,
 `next_workspace` / `prev_workspace` (`= true` skips empty ones),
 `switch_to_last_workspace`, `toggle_stack`, `join_window`, `unjoin_windows`,
 `focus_display`, `cycle_layout`, `toggle_scratchpad`, `move_to_scratchpad`,
-`new_window` (macwm: press File › New Window in an app, e.g.
+`new_window` (miter: press File › New Window in an app, e.g.
 `{ new_window = "default_browser" }`), `exec`, `swallow`, `reload_config`.
 
 Settings: `focus_follows_mouse`, `animate`, `animation_duration`, inner/outer
@@ -88,16 +88,16 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
 - **Displays:** focus and windows move between them; a display that drops out
   for a moment gets its windows back when it returns.
 - **Accessibility glitches** (an app's window list going blank while its
-  windows are still on screen) don't drop windows; macwm retries until it's back.
+  windows are still on screen) don't drop windows; miter retries until it's back.
 
 ## Control from the shell
-    macwm ctl focus left | swap right | togglesplit | float | close [<wid>]
-    macwm ctl stack | join left | unjoin | display right | layout | scratchpad | toscratch
-    macwm ctl workspace 3 | move 2 [nofollow] | nextws [skip] | prevws | lastws
-    macwm ctl newwindow <app> | retile | reload | dump | quit
+    miter ctl focus left | swap right | togglesplit | float | close [<wid>]
+    miter ctl stack | join left | unjoin | display right | layout | scratchpad | toscratch
+    miter ctl workspace 3 | move 2 [nofollow] | nextws [skip] | prevws | lastws
+    miter ctl newwindow <app> | retile | reload | dump | quit
 
-`macwm ctl exec` is refused unless macwm was started with `--allow-exec <path>`
-for that program (otherwise any local program could run things with macwm's
+`miter ctl exec` is refused unless miter was started with `--allow-exec <path>`
+for that program (otherwise any local program could run things with miter's
 Accessibility permission); `exec` bindings in the config are unaffected.
 
 ## Tests
@@ -105,8 +105,8 @@ Accessibility permission); `exec` bindings in the config are unaffected.
     caffeinate -di python3 probes/regress.py   # the app, end to end (test windows only)
 
 Also in `probes/`: `bordercheck`, `displaycheck` (two displays), `floatcheck`,
-`fullscreencheck`, `restartcheck`, `axglitchcheck`, `bench` (macwm only). They
-build and run build/macwm.app; input is posted through it (`probes/daemon.py`).
+`fullscreencheck`, `restartcheck`, `axglitchcheck`, `bench` (miter only). They
+build and run build/Miter.app; input is posted through it (`probes/daemon.py`).
 
 ## Not yet
 Unplugging a display mid-session (the return path) hasn't been tested.

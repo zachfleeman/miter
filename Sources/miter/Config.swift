@@ -3,8 +3,8 @@ import CoreGraphics
 import Foundation
 import LayoutCore
 
-// Reads ~/.config/macwm/config.toml, which uses rift's config format, so a
-// rift config can be copied over as-is. Only the parts macwm implements are
+// Reads ~/.config/miter/config.toml, which uses rift's config format, so a
+// rift config can be copied over as-is. Only the parts miter implements are
 // used; unsupported key actions are reported and left unbound so those keys
 // keep reaching apps.
 
@@ -191,7 +191,13 @@ struct Config {
     var unsupported: [String] = []
     var path: String?
 
-    static let defaultPath = NSString(string: "~/.config/macwm/config.toml").expandingTildeInPath
+    /// ~/.config/miter/config.toml, or the old ~/.config/macwm one if that's
+    /// the only one there (from before the rename).
+    static let defaultPath: String = {
+        let new = NSString(string: "~/.config/miter/config.toml").expandingTildeInPath
+        let old = NSString(string: "~/.config/macwm/config.toml").expandingTildeInPath
+        return !FileManager.default.fileExists(atPath: new) && FileManager.default.fileExists(atPath: old) ? old : new
+    }()
 
     static func load(path: String = defaultPath, fallbackMod: CGEventFlags) -> Config {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
@@ -301,7 +307,7 @@ struct Config {
         return c
     }
 
-    // MARK: Actions (rift names → macwm commands)
+    // MARK: Actions (rift names → miter commands)
 
     private static func direction(_ s: String?) -> Direction? {
         switch s { case "left": .left; case "right": .right; case "up": .up; case "down": .down; default: nil }

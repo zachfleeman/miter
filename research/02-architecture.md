@@ -1,4 +1,4 @@
-# How macwm works
+# How miter works
 
 Swift 6 (strict concurrency), SIP on. Every choice below follows from `01-findings.md`: moving other
 apps' windows is Accessibility-only and costs a round trip into the app, so
@@ -10,7 +10,7 @@ window splits the focused tile; split direction from the tile's shape, then
 fixed), directional navigation over computed frames, per-display workspaces,
 and the easing curve. No system calls.
 
-## Daemon (`Sources/macwm`)
+## Daemon (`Sources/miter`)
 - **Main thread owns the model** (`WindowManager`, `@MainActor`) and never does AX I/O.
   Handling a key is model change + frame math + enqueue: ~0.1 ms.
 - **One `AppWorker` per app**, each with its own serial queue and a 0.25 s AX
@@ -31,7 +31,7 @@ and the easing curve. No system calls.
   Notification Center / Siri overlays).
 - **Input:** an active CGEventTap for keys (table lookup, swallow only bound
   keys), a listen-only tap for mouse moves and button-up.
-- **Config:** `~/.config/macwm/config.toml` in rift's format; unsupported
+- **Config:** `~/.config/miter/config.toml` in rift's format; unsupported
   actions are listed at startup and left unbound.
 - **New windows:** `new_window` presses File › New Window over AX, reserves the
   window's slot at once (that app's own windows move without animation so its
@@ -73,7 +73,7 @@ and the easing curve. No system calls.
 - `swift test` — layout core.
 - `probes/*.py` — the app end to end (regress, border, displays, floating,
   fullscreen, restart, AX glitch), with test windows closed by id and an
-  independent observer. macwm runs as build/macwm.app with its own
+  independent observer. miter runs as build/Miter.app with its own
   Accessibility grant; event posting goes through it (`probes/daemon.py`).
 - `probes/lagtest.py` — does animation add lag (animation on vs off).
 - Research probes: `slsprobe` (SkyLight), `axbench` (AX costs), `focusbench`

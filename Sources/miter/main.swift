@@ -1,13 +1,13 @@
 import AppKit
 @preconcurrency import ApplicationServices
 
-// macwm              run the daemon with ~/.config/macwm/config.toml
+// miter              run the daemon with ~/.config/miter/config.toml
 //                    (rift's config format; without one, Omarchy's keys with Cmd as Super)
-// macwm --mod alt    Super key for the built-in keys when there's no config (default cmd)
-// macwm --verbose    log every command and window event
-// macwm ctl <cmd>    send a command to the running daemon, e.g.
-//                    `macwm ctl focus left`, `macwm ctl dump`, `macwm ctl quit`
-// macwm service install|uninstall|start|stop|status   login item (from macwm.app)
+// miter --mod alt    Super key for the built-in keys when there's no config (default cmd)
+// miter --verbose    log every command and window event
+// miter ctl <cmd>    send a command to the running daemon, e.g.
+//                    `miter ctl focus left`, `miter ctl dump`, `miter ctl quit`
+// miter service install|uninstall|start|stop|status   login item (from Miter.app)
 
 // --log <file>: append output there (an app started with `open` has nowhere to print).
 if let i = CommandLine.arguments.firstIndex(of: "--log"), i + 1 < CommandLine.arguments.count {
@@ -16,7 +16,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--log"), i + 1 < CommandLine.ar
 }
 setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered, so a log file shows lines as they happen
 var signalSources: [DispatchSourceSignal] = []
-let commandNotification = Notification.Name("dev.macwm.command")
+let commandNotification = Notification.Name("dev.miter.command")
 let args = Array(CommandLine.arguments.dropFirst())
 
 if args.first == "service" { exit(Service.run(Array(args.dropFirst()))) }
@@ -41,7 +41,7 @@ if let i = args.firstIndex(of: "--mod"), i + 1 < args.count {
     }
 }
 
-// `macwm ctl exec` would let any local program run something with macwm's
+// `miter ctl exec` would let any local program run something with miter's
 // Accessibility permission, so it's refused unless started with
 // --allow-exec <path> for that program (the test harness allows wmtool).
 // exec bindings in the config aren't affected.
@@ -102,7 +102,7 @@ guard keys.start() else {
     print("could not create the keyboard event tap (Accessibility permission?)")
     exit(1)
 }
-print("macwm running — emergency quit: Cmd+Alt+Ctrl+Shift+Escape, or `macwm ctl quit`")
+print("Miter running — emergency quit: Cmd+Alt+Ctrl+Shift+Escape, or `miter ctl quit`")
 }
 
 if AXIsProcessTrusted() {
@@ -111,7 +111,7 @@ if AXIsProcessTrusted() {
     // Ask once, then keep checking without blocking the main thread, so quit
     // and signals still work (exiting would make a launch agent restart us in
     // a loop).
-    print("macwm needs Accessibility permission (System Settings → Privacy & Security → "
+    print("Miter needs Accessibility permission (System Settings → Privacy & Security → "
         + "Accessibility). Waiting for it…")
     let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
     _ = AXIsProcessTrustedWithOptions(prompt)

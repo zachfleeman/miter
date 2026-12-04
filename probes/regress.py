@@ -7,7 +7,7 @@ themselves), closes every test window by id, and leaves the daemon running.
 
     python3 probes/regress.py
 
-Builds and runs build/macwm.app (see daemon.py for why).
+Builds and runs build/Miter.app (see daemon.py for why).
 """
 import os, re, subprocess, sys, tempfile, time
 
@@ -15,13 +15,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBES = f"{ROOT}/probes"
 sys.path.insert(0, PROBES)
 import daemon
-MACWM = daemon.BIN
-TMP = tempfile.mkdtemp(prefix="macwm-regress-")
-LOG = f"{TMP}/macwm.log"
+MITER = daemon.BIN
+TMP = tempfile.mkdtemp(prefix="miter-regress-")
+LOG = f"{TMP}/miter.log"
 results = []
 
 def run(*a, **kw): return subprocess.run(list(map(str, a)), capture_output=True, text=True, **kw).stdout
-def ctl(*a): run(MACWM, "ctl", *a)
+def ctl(*a): run(MITER, "ctl", *a)
 def wm(*a): return daemon.wmtool(*a)
 def log(): return open(LOG).read() if os.path.exists(LOG) else ""
 
@@ -41,7 +41,7 @@ def frames():
     out = {}
     for line in wm("list").splitlines():
         wid, pid, owner, x, y, w, h = line.split()
-        if owner == "macwm": continue          # the border and covers are ours
+        if owner == "miter": continue          # the border and covers are ours
         out[int(wid)] = (int(x), int(y), int(w), int(h))
     return out
 
@@ -145,7 +145,7 @@ def main():
         return max(0, w) * max(0, h) / min(f[2] * f[3], g[2] * g[3])
     tiled = lambda: [w for w in frames() if w in (a, b, c) or w in frames()]
     def tiled_now():
-        # The windows macwm tiles on the showing workspaces (from its dump), so a
+        # The windows miter tiles on the showing workspaces (from its dump), so a
         # floating window of the user's (e.g. Xcode's) doesn't count as overlap.
         ctl("dump"); time.sleep(0.25)
         last = log().rsplit("focused:", 1)[-1]
@@ -189,7 +189,7 @@ def main():
     def border_frame():
         own = os.getpid()
         out = run("swift", "-e", "import CoreGraphics; for w in (CGWindowListCopyWindowInfo([.optionOnScreenOnly], "
-                  "kCGNullWindowID) as! [[String:Any]]) where (w[kCGWindowOwnerName as String] as? String) == \"macwm\" "
+                  "kCGNullWindowID) as! [[String:Any]]) where (w[kCGWindowOwnerName as String] as? String) == \"miter\" "
                   "&& (w[kCGWindowLayer as String] as? Int) == 1 { let b = w[kCGWindowBounds as String] as! [String:Any]; "
                   "print(b[\"X\"]!, b[\"Y\"]!, b[\"Width\"]!, b[\"Height\"]!) }")
         rows = [tuple(int(float(v)) for v in l.split()) for l in out.splitlines() if l.strip()]

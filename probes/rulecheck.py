@@ -26,7 +26,7 @@ def dump():
 def active(): return int(re.findall(r"workspace (\d+)\n", dump())[0])
 def frames(): return {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in daemon.wmtool("list").splitlines()}
 
-conf = open(os.path.expanduser("~/.config/macwm/config.toml")).read()
+conf = open(os.path.expanduser("~/.config/miter/config.toml")).read()
 assert "app_rules = [" in conf and "workspace_rules = []" in conf, "unexpected config layout"
 conf = conf.replace("app_rules = [", '''app_rules = [
   { app_name = "helper", title_regex = "^probe-0$", workspace = 3 },

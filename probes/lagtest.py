@@ -11,11 +11,11 @@ import os, re, subprocess, sys, time, collections
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = os.environ.get("SCRATCH", "/tmp")
-MACWM = f"{ROOT}/.build/debug/macwm"
-LOG = f"{S}/lag-macwm.log"
+MITER = f"{ROOT}/.build/debug/miter"
+LOG = f"{S}/lag-miter.log"
 
 def sh(cmd, **kw): return subprocess.run(cmd, shell=True, capture_output=True, text=True, **kw).stdout
-def ctl(*a): subprocess.run([MACWM, "ctl", *map(str, a)])
+def ctl(*a): subprocess.run([MITER, "ctl", *map(str, a)])
 def log_lines(): return open(LOG).read().splitlines()
 
 def windows():
@@ -72,7 +72,7 @@ def run_case(label, wids, names, command, pattern, settle=1.2, ms=1100):
 
 def main():
     ctl("quit"); time.sleep(0.6)
-    subprocess.Popen(f"nohup {MACWM} --verbose > {LOG} 2>&1 &", shell=True); time.sleep(1.8)
+    subprocess.Popen(f"nohup {MITER} --verbose > {LOG} 2>&1 &", shell=True); time.sleep(1.8)
     ctl("ffm", "off"); time.sleep(0.2)
     cmdfile = f"{S}/lag-helper-cmd.txt"; open(cmdfile, "w").close()
     subprocess.Popen(f"nohup {ROOT}/probes/helper 2 {cmdfile} --slow-resize 90 > {S}/lag-helper.log 2>&1 &", shell=True)

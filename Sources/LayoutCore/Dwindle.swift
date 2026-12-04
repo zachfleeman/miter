@@ -26,7 +26,7 @@ public final class Dwindle {
     /// Restore a saved tree (replacing this one).
     public func restore(_ node: Node?) { root = node }
 
-    /// Drop every window not in `keep` (e.g. ones that closed while macwm
+    /// Drop every window not in `keep` (e.g. ones that closed while miter
     /// wasn't running), letting their neighbours take the room.
     public func prune(keeping keep: Set<WindowID>) {
         for w in windowIDs where !keep.contains(w) { remove(w) }

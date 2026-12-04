@@ -1,13 +1,13 @@
 import Foundation
 
-/// `macwm service install|uninstall|start|stop|status`: a per-user launch agent
-/// that starts macwm at login and restarts it if it crashes (a clean quit
+/// `miter service install|uninstall|start|stop|status`: a per-user launch agent
+/// that starts miter at login and restarts it if it crashes (a clean quit
 /// stays quit). Run from the app bundle, so the Accessibility grant belongs to
-/// macwm.app rather than to whichever terminal started it.
+/// Miter.app rather than to whichever terminal started it.
 enum Service {
-    static let label = "dev.macwm"
+    static let label = "dev.miter"
     static var plistPath: String { NSString(string: "~/Library/LaunchAgents/\(label).plist").expandingTildeInPath }
-    static var logPath: String { NSString(string: "~/Library/Logs/macwm.log").expandingTildeInPath }
+    static var logPath: String { NSString(string: "~/Library/Logs/miter.log").expandingTildeInPath }
     static var domain: String { "gui/\(getuid())" }
 
     static func run(_ args: [String]) -> Int32 {
@@ -21,7 +21,7 @@ enum Service {
         case "start":
             if launchctl("print", "\(domain)/\(label)") != 0 {
                 guard FileManager.default.fileExists(atPath: plistPath) else {
-                    print("not installed; run `macwm service install` first"); return 1
+                    print("not installed; run `miter service install` first"); return 1
                 }
                 return launchctl("bootstrap", domain, plistPath)
             }
@@ -35,7 +35,7 @@ enum Service {
             p.waitUntilExit()
             return p.terminationStatus
         default:
-            print("usage: macwm service install|uninstall|start|stop|status")
+            print("usage: miter service install|uninstall|start|stop|status")
             return 2
         }
     }
@@ -43,7 +43,7 @@ enum Service {
     private static func install() -> Int32 {
         guard let exe = Bundle.main.executablePath, exe.contains(".app/Contents/MacOS/") else {
             print("run this from the app bundle (build it with scripts/bundle.sh), so the "
-                + "Accessibility permission belongs to macwm.app")
+                + "Accessibility permission belongs to Miter.app")
             return 1
         }
         let plist: [String: Any] = [
@@ -64,7 +64,7 @@ enum Service {
         } catch {
             print("couldn't write \(plistPath): \(error.localizedDescription)"); return 1
         }
-        print("wrote \(plistPath); macwm will start at login. `macwm service start` starts it now.")
+        print("wrote \(plistPath); Miter will start at login. `miter service start` starts it now.")
         print("stop any other tiling window manager's login item first (e.g. `rift service uninstall`).")
         return 0
     }

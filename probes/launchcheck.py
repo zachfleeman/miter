@@ -16,7 +16,7 @@ def check(name, ok, detail=""):
 
 daemon.build()
 daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
-time.sleep(2.5)                                   # so the helper counts as launched while macwm runs
+time.sleep(2.5)                                   # so the helper counts as launched while miter runs
 cmd = f"{TMP}/h.cmd"; open(cmd, "w").close()
 subprocess.Popen([f"{HERE}/helper", "1", cmd, "--plain-first", "2"], stdout=open(f"{TMP}/h.log", "w"), stderr=subprocess.STDOUT)
 try:

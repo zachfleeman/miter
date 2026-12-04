@@ -1,5 +1,5 @@
 """Closing a window keeps you on your workspace: after a close, macOS
-activates the app's next window, which may be on a hidden workspace; macwm
+activates the app's next window, which may be on a hidden workspace; miter
 must not follow it there. And a closed window leaves the layout at once, not
 after the AX-glitch grace period. Test windows only (workspace 7, then back
 to 1). Run under `caffeinate -di`.
@@ -90,7 +90,7 @@ try:
     line = next((l for l in log()[mark:].splitlines() if f"+ window {c} " in l), "")
     check("reopened after a restart: lands on the current workspace (5), not its saved one (6)",
           back and "hidden workspace" not in line and active_workspace() == 5, line.strip())
-    # ...and the same when macwm restarts while the window is closed (hidden):
+    # ...and the same when miter restarts while the window is closed (hidden):
     # once startup is over, its saved placement no longer applies.
     daemon.ctl("move", 6); time.sleep(0.5)
     daemon.stop(); assert daemon.start(LOG), "daemon didn't restart"     # saved: C on 6
@@ -105,7 +105,7 @@ try:
     open(cmd2, "a").write("show 0\n")
     back = wait(lambda: re.search(rf"\+ window {c} ", log()[mark:]) is not None, 3)
     line = next((l for l in log()[mark:].splitlines() if f"+ window {c} " in l), "")
-    check("closed while macwm restarted, reopened later: lands on the current workspace",
+    check("closed while miter restarted, reopened later: lands on the current workspace",
           back and "hidden workspace" not in line and active_workspace() == 5, line.strip())
     daemon.ctl("close", c); time.sleep(0.5)
     open(cmd2, "a").write("stop\n")

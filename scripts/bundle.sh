@@ -1,23 +1,24 @@
 #!/bin/bash
-# Build build/macwm.app (menu bar only, no Dock icon).
+# Build build/Miter.app (menu bar only, no Dock icon).
 # Signing: with the "macwm local signing" identity if it's in the keychain (a
 # stable identity keeps the Accessibility grant across rebuilds), else ad hoc
-# (macOS then drops the grant on every rebuild). MACWM_SIGN_IDENTITY overrides.
+# (macOS then drops the grant on every rebuild). MITER_SIGN_IDENTITY overrides.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 swift build -c release
-APP=build/macwm.app
+APP=build/Miter.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-cp .build/release/macwm "$APP/Contents/MacOS/macwm"
+cp .build/release/miter "$APP/Contents/MacOS/miter"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>dev.macwm</string>
-    <key>CFBundleName</key><string>macwm</string>
-    <key>CFBundleExecutable</key><string>macwm</string>
+    <key>CFBundleIdentifier</key><string>dev.miter</string>
+    <key>CFBundleName</key><string>Miter</string>
+    <key>CFBundleDisplayName</key><string>Miter</string>
+    <key>CFBundleExecutable</key><string>miter</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1</string>
     <key>CFBundleVersion</key><string>$(git rev-list --count HEAD 2>/dev/null || echo 1)</string>
@@ -27,8 +28,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 identities=$(security find-identity -p codesigning)   # not piped into grep -q: with pipefail that can fail
-if [ -z "${MACWM_SIGN_IDENTITY:-}" ] && [[ "$identities" == *'"macwm local signing"'* ]]; then
-    MACWM_SIGN_IDENTITY="macwm local signing"
+if [ -z "${MITER_SIGN_IDENTITY:-}" ] && [[ "$identities" == *'"macwm local signing"'* ]]; then
+    MITER_SIGN_IDENTITY="macwm local signing"
 fi
-codesign --force --sign "${MACWM_SIGN_IDENTITY:--}" --identifier dev.macwm "$APP"
-echo "built $APP (signed: ${MACWM_SIGN_IDENTITY:-ad hoc})"
+codesign --force --sign "${MITER_SIGN_IDENTITY:--}" --identifier dev.miter "$APP"
+echo "built $APP (signed: ${MITER_SIGN_IDENTITY:-ad hoc})"

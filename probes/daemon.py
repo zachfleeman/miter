@@ -1,18 +1,18 @@
-"""Run the macwm app for tests.
+"""Run the miter app for tests.
 
-macwm runs as build/macwm.app (signed with the local identity), so it has its
+miter runs as build/Miter.app (signed with the local identity), so it has its
 own Accessibility grant; the test process doesn't. Anything that needs the
 grant, like posting mouse and key events, runs through the daemon:
-`macwm ctl exec wmtool ...` starts wmtool as a child of macwm.app.
+`miter ctl exec wmtool ...` starts wmtool as a child of Miter.app.
 """
 import os, re, subprocess, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-APP = f"{ROOT}/build/macwm.app"
-BIN = f"{APP}/Contents/MacOS/macwm"
+APP = f"{ROOT}/build/Miter.app"
+BIN = f"{APP}/Contents/MacOS/miter"
 WM = f"{HERE}/wmtool"
-USER_LOG = os.path.expanduser("~/Library/Logs/macwm.log")
+USER_LOG = os.path.expanduser("~/Library/Logs/miter.log")
 
 
 def build():
@@ -41,7 +41,7 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True):
         if os.path.exists(log):
             with open(log) as f:
                 f.seek(start_at)
-                if "macwm running" in f.read():
+                if "Miter running" in f.read():
                     return True
         time.sleep(0.1)
     return False
@@ -55,7 +55,7 @@ def stop(timeout=5):
     return not running()
 
 
-AGENT = os.path.expanduser("~/Library/LaunchAgents/dev.macwm.plist")
+AGENT = os.path.expanduser("~/Library/LaunchAgents/dev.miter.plist")
 
 
 def restore_user_daemon():
@@ -73,9 +73,9 @@ def restore_user_daemon():
 
 
 def post(*args, timeout=5):
-    """Run wmtool through the daemon (so its events come from macwm.app);
+    """Run wmtool through the daemon (so its events come from Miter.app);
     waits for it to finish and returns what it printed."""
-    out = f"/tmp/macwm-wmtool-{uuid.uuid4().hex}.out"
+    out = f"/tmp/miter-wmtool-{uuid.uuid4().hex}.out"
     ctl("exec", WM, "--out", out, *map(str, args))
     end = time.time() + timeout
     while time.time() < end and not os.path.exists(out):

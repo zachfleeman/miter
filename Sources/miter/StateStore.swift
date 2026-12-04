@@ -2,7 +2,7 @@ import Foundation
 import LayoutCore
 
 /// Which workspace each window was on, and which workspace each display was
-/// showing, so restarting macwm doesn't pile every window onto workspace 1.
+/// showing, so restarting miter doesn't pile every window onto workspace 1.
 /// Window ids restart from low numbers at every boot, so an entry only counts
 /// if the boot and the owning process are the same as when it was saved.
 struct SavedState: Codable, Sendable {
@@ -29,7 +29,7 @@ struct SavedState: Codable, Sendable {
     }()
 
     static var path: String {
-        NSString(string: "~/Library/Application Support/macwm/state.json").expandingTildeInPath
+        NSString(string: "~/Library/Application Support/miter/state.json").expandingTildeInPath
     }
 
     /// The saved state, or an empty one if it's from another boot or unreadable.

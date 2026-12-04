@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Head-to-head: macwm vs rift vs AeroSpace, same machine, same test windows.
+"""Head-to-head: miter vs rift vs AeroSpace, same machine, same test windows.
 
 Each WM runs alone with its own config; keys come from each config. Timings
 start right before the keypress, in the process that posts it (wmtool), and
-end when an independent observer sees the result. Animation is off for macwm
+end when an independent observer sees the result. Animation is off for miter
 (rift's config has animate = false; AeroSpace doesn't animate).
 
-    python3 probes/bench.py [macwm rift aerospace]
+    python3 probes/bench.py [miter rift aerospace]
 """
 import os, re, statistics, subprocess, sys, tempfile, time
 
@@ -14,19 +14,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBES = f"{ROOT}/probes"
 sys.path.insert(0, f"{ROOT}/probes")
 import daemon
-MACWM = daemon.BIN
-TMP = tempfile.mkdtemp(prefix="macwm-bench-")
+MITER = daemon.BIN
+TMP = tempfile.mkdtemp(prefix="miter-bench-")
 
 H, L, ONE, TWO, RET = 4, 37, 18, 19, 36
 WMS = {
     # name: (focus right, focus left, ws1, ws2, move-to-2-and-follow, new terminal, label)
-    "macwm":     dict(new=(RET, "cmd"), new_label="built-in new_window"),
+    "miter":     dict(new=(RET, "cmd"), new_label="built-in new_window"),
     "rift":      dict(new=(RET, "cmd"), new_label="osascript launcher script"),
     "aerospace": dict(new=(RET, "cmd,shift"), new_label="osascript launcher script"),
 }
 
 def run(*a, **kw): return subprocess.run(list(map(str, a)), capture_output=True, text=True, **kw).stdout
-def wm(*a): return daemon.wmtool(*a)   # key posts and AX reads go through macwm.app (see daemon.py)
+def wm(*a): return daemon.wmtool(*a)   # key posts and AX reads go through Miter.app (see daemon.py)
 def ps_comm(): return run("ps", "-axo", "pid=,comm=")
 
 def pid_of(fragment):
@@ -35,19 +35,19 @@ def pid_of(fragment):
         if fragment in comm: return int(pid)
 
 def stop_all():
-    run(MACWM, "ctl", "quit")
-    run(f"{ROOT}/.build/debug/macwm", "ctl", "quit")
+    run(MITER, "ctl", "quit")
+    run(f"{ROOT}/.build/debug/miter", "ctl", "quit")
     run("rift", "service", "stop")
     run("killall", "AeroSpace")
     time.sleep(2)
 
 def start(name):
-    if name == "macwm":
-        daemon.start(f"{TMP}/macwm.log")
+    if name == "miter":
+        daemon.start(f"{TMP}/miter.log")
         time.sleep(2.5)
-        run(MACWM, "ctl", "animate", "off")
-        run(MACWM, "ctl", "ffm", "off")
-        return pid_of("macwm.app/Contents/MacOS/macwm")
+        run(MITER, "ctl", "animate", "off")
+        run(MITER, "ctl", "ffm", "off")
+        return pid_of("Miter.app/Contents/MacOS/miter")
     if name == "rift":
         run("rift", "service", "start"); time.sleep(3)
         return pid_of("/rift")
@@ -135,12 +135,12 @@ def fmt(v):
     return f"{statistics.median(v):6.1f} ms (p90 {sorted(v)[int(len(v) * 0.9) - 1 if len(v) > 1 else 0]:6.1f}, n={len(v)})"
 
 def main():
-    # Key presses are posted through macwm.app (see daemon.py), so only macwm
+    # Key presses are posted through Miter.app (see daemon.py), so only miter
     # can be measured from here now; rift/AeroSpace runs need a key poster
     # with its own Accessibility grant.
-    names = sys.argv[1:] or ["macwm"]
-    if any(n != "macwm" for n in names):
-        sys.exit("only macwm can be benchmarked from here (keys are posted through macwm.app)")
+    names = sys.argv[1:] or ["miter"]
+    if any(n != "miter" for n in names):
+        sys.exit("only miter can be benchmarked from here (keys are posted through Miter.app)")
     results = {}
     try:
         for n in names: results[n] = bench(n)
