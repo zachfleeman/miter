@@ -1704,6 +1704,9 @@ final class WindowManager {
 
     private func raiseFloatingNow(on display: CGDirectDisplayID) {
         guard !hoppingFloating, let f = focused, let fm = windows[f], !fm.floating else { return }
+        // The no-raise activation doesn't always take; the keyboard going to
+        // the right app matters more than the floating window staying in front.
+        if !ensureFrontmost(f, fm) { return }
         let order = WindowManager.onScreenOrder()
         guard let tile = order.firstIndex(of: f) else { return }
         let behind = windows.filter { wid, m in
@@ -1712,15 +1715,33 @@ final class WindowManager {
         }.map { ($0.key, $0.value.pid) }
         guard !behind.isEmpty else { return }
         hoppingFloating = true
+        /// Focus moved on during the hop: stop, and make sure the window that
+        /// has it now gets the keyboard (not the tile the hop started for).
+        func abandon() {
+            hoppingFloating = false
+            if let now = focused, let m = windows[now] { _ = ensureFrontmost(now, m) }
+        }
         func next(_ rest: ArraySlice<(WindowID, pid_t)>) {
+            guard focused == f else { return abandon() }
             guard let (wid, pid) = rest.first else {
                 // Once the floating windows' raise has landed, give the tile's app
                 // the keyboard back without bringing its windows forward.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                    self?.workers[fm.pid]?.refocusWithoutRaising(f)
+                    guard let self else { return }
+                    guard self.focused == f else { return abandon() }
+                    self.workers[fm.pid]?.refocusWithoutRaising(f)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                        guard let self, self.focused == f else { return }
+                        _ = self.ensureFrontmost(f, fm)
+                    }
                 }
-                // Let the activations from the hop settle before following focus again.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.hoppingFloating = false }
+                // Let the activations from the hop settle before following focus
+                // again; if focus moved meanwhile, check the new window's app.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    guard let self, self.hoppingFloating else { return }
+                    self.hoppingFloating = false
+                    if self.focused != f, let now = self.focused, let m = self.windows[now] { _ = self.ensureFrontmost(now, m) }
+                }
                 return
             }
             workers[pid]?.bringForward(wid) { [weak self] in
@@ -1732,6 +1753,15 @@ final class WindowManager {
         next(behind[...])
     }
     private var hoppingFloating = false
+
+    /// True if `f`'s app is the frontmost one. If not (a no-raise activation
+    /// that didn't take), focus it the ordinary way, which raises it.
+    private func ensureFrontmost(_ f: WindowID, _ m: Managed) -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier != m.pid else { return true }
+        log("  \(name(f)) didn't come to the front without raising; focusing it normally")
+        workers[m.pid]?.focus(f, raise: false)
+        return false
+    }
 
     /// Another app's floating window showing on `display`? Then a tile is
     /// focused without being raised (tiles don't overlap; raising one would
