@@ -64,7 +64,7 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=T
         extra = list(extra) + ["--config", test_config(log, {**TEST_SETTINGS, **(settings or {})})]
     args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else []) + list(extra)
     if allow_wmtool:
-        args += ["--allow-exec", WM]
+        args += ["--allow-exec", WM, "--test"]
     global _restored
     _restored = False
     atexit.register(_restore_on_exit)          # even if the script dies early
@@ -87,6 +87,12 @@ def stop(timeout=5):
     end = time.time() + timeout
     while time.time() < end and running():
         time.sleep(0.1)
+    if running():
+        # One that isn't on the socket (an older copy): SIGTERM still restores its windows.
+        subprocess.run(["pkill", "-TERM", "-f", re.escape(BIN)], capture_output=True)
+        end = time.time() + timeout
+        while time.time() < end and running():
+            time.sleep(0.1)
     return not running()
 
 

@@ -25,7 +25,6 @@ if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "dev.miter",
 }
 setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered
 var signalSources: [DispatchSourceSignal] = []
-let commandNotification = Notification.Name("dev.miter.command")
 let args = Array(CommandLine.arguments.dropFirst())
 
 if args.first == "service" { exit(Service.run(Array(args.dropFirst()))) }
@@ -36,8 +35,10 @@ if args.first == "ctl" {
         FileHandle.standardError.write("unknown command: \(text)\n".data(using: .utf8)!)
         exit(2)
     }
-    DistributedNotificationCenter.default().postNotificationName(
-        commandNotification, object: text, userInfo: nil, deliverImmediately: true)
+    guard CtlSocket.send(text) else {
+        FileHandle.standardError.write("Miter isn't running\n".data(using: .utf8)!)
+        exit(1)
+    }
     exit(0)
 }
 
@@ -78,13 +79,24 @@ for sig in [SIGINT, SIGTERM] {
     signalSources.append(src)
 }
 
-DistributedNotificationCenter.default().addObserver(
-    forName: commandNotification, object: nil, queue: .main
-) { note in
-    // Delivered on the main queue.
-    guard let text = note.object as? String else { return }
-    MainActor.assumeIsolated {
+// Test-only commands (snapshots, fake sleep) need --test; the login item never passes it.
+let testMode = args.contains("--test")
+
+// One Miter at a time: two would fight over every window.
+if CtlSocket.otherRunning() {
+    print("Miter is already running (`miter ctl quit` stops it)")
+    exit(0)
+}
+
+CtlSocket.listen { text in
+    do {
         guard let cmd = Command(text) else { return }
+        if !testMode {
+            switch cmd {
+            case .snapshotSettings, .simulateScreen: print("refused '\(text)': test-only (start with --test)"); return
+            default: break
+            }
+        }
         if manager == nil {                         // waiting for permission, or an exec host
             if case .quit = cmd { exit(0) }
             if execHost, case .exec(let argv) = cmd, allowedExec.contains(argv[0]) {

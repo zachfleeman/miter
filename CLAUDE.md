@@ -95,9 +95,20 @@ symbol and a 0 return don't mean the call worked.
 
 ## Security
 
-- `ctl` commands arrive as distributed notifications (any local process can
-  send them). `ctl exec` runs only programs passed with `--allow-exec`
-  (tests); the login item allows none.
+- `ctl` goes over a unix socket, `~/Library/Application Support/miter/ctl.sock`
+  (directory 0700, socket 0600, peer uid checked). Sandboxed apps can't
+  reach it; anything that can is the user and could edit the config anyway.
+  (It used to be a distributed notification: any app could send commands,
+  including writing an `exec` key binding.)
+- `ctl exec` runs only programs passed with `--allow-exec`. Test-only
+  commands (`settings snapshot`, `simulate-sleep/wake`) need `--test`. The
+  login item passes neither.
+- Config writes: section names must be dotted bare names; keys and values
+  are quoted (newlines can't escape a string). Numbers must be finite and
+  < 1e9 (a `nan` would otherwise crash every start under launchd); counts
+  are clamped. A read failure aborts the write; writes are atomic (temp
+  file + rename on the symlink's target).
+- Logs hold app names and window ids, never window titles.
 - No screen capture, ever (privacy): no Screen Recording permission, no
   window images. `ctl settings snapshot` renders only Miter's own window.
 

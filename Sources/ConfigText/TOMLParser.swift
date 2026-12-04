@@ -130,7 +130,7 @@ public struct TOMLParser {
             while i < c.count, !stops.contains(c[i]) { w.append(c[i]); i += 1 }
             if w == "true" { return .bool(true) }
             if w == "false" { return .bool(false) }
-            if let n = Double(w) { return .number(n) }
+            if let n = Double(w), n.isFinite, abs(n) < 1e9 { return .number(n) }
             throw err("bad value '\(w)'")
         }
     }

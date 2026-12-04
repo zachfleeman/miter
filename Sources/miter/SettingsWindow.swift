@@ -155,7 +155,7 @@ final class SettingsModel: ObservableObject {
     /// Debounced write, for continuous controls like color wells.
     func setSoon(_ changes: [(section: String, key: String, value: TOMLEdit.Value)], after: Double = 0.35) {
         pending?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.set(changes); self?.draftColors = nil }
+        let work = DispatchWorkItem { [weak self] in self?.set(changes); self?.draftColors = nil; self?.draftInactive = nil }
         pending = work
         DispatchQueue.main.asyncAfter(deadline: .now() + after, execute: work)
     }
@@ -166,13 +166,7 @@ final class SettingsModel: ObservableObject {
 
     func setInactiveColors(_ colors: [HexColor]) {
         draftInactive = colors
-        pending?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.set("settings.border", "inactive_colors", .strings(colors.map(\.hex)))
-            self?.draftInactive = nil
-        }
-        pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        setSoon([("settings.border", "inactive_colors", .strings(colors.map(\.hex)))])
     }
 
     func setColors(_ colors: [HexColor], soon: Bool) {
@@ -198,15 +192,7 @@ final class SettingsModel: ObservableObject {
     func saveKey(original: String?, combo: String, value: TOMLEdit.Value) {
         let others = config.rawKeys.map(\.combo).filter { $0 != original && $0 != combo && KeyCombo.same($0, combo) }
         let ok = ConfigFile.edit(config.file) { text in
-            if let original, original != combo {
-                // Keep its place: write under the old keys, then rename the line.
-                text = TOMLEdit.set(text, section: "keys", key: original, to: value)
-                text = text.replacingOccurrences(of: TOMLEdit.key(original) + " = " + value.toml,
-                                                 with: TOMLEdit.key(combo) + " = " + value.toml)
-                text = TOMLEdit.remove(text, section: "keys", key: original)     // if the rename didn't happen
-            } else {
-                text = TOMLEdit.set(text, section: "keys", key: combo, to: value)
-            }
+            text = TOMLEdit.rename(text, section: "keys", key: original ?? combo, to: combo, value: value)
             for o in others { text = TOMLEdit.remove(text, section: "keys", key: o) }
         }
         if ok { error = nil; manager.run(.reload) } else { error = "Couldn't write \(config.file)" }

@@ -1,0 +1,85 @@
+import Foundation
+
+/// `miter ctl` transport: a unix socket in a 0700 directory, same-user peers
+/// only (sandboxed apps can't reach it). See CLAUDE.md › Security.
+enum CtlSocket {
+    static var directory: String { NSString(string: "~/Library/Application Support/miter").expandingTildeInPath }
+    static var path: String { directory + "/ctl.sock" }
+    nonisolated(unsafe) private static var listener: DispatchSourceRead?
+
+    private static func address() -> sockaddr_un? {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8CString)
+        guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for (i, b) in bytes.enumerated() { buf[i] = UInt8(bitPattern: b) }
+        }
+        return addr
+    }
+
+    /// Is another Miter answering on the socket?
+    static func otherRunning() -> Bool {
+        guard var addr = address() else { return false }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        } == 0
+    }
+
+    /// Start accepting commands; `handle` runs on the main queue.
+    static func listen(_ handle: @escaping @MainActor (String) -> Void) {
+        try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        chmod(directory, 0o700)
+        guard var addr = address() else { print("ctl socket path too long"); return }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        unlink(path)
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard bound == 0, chmod(path, 0o600) == 0, Darwin.listen(fd, 8) == 0 else {
+            print("couldn't listen on \(path): \(String(cString: strerror(errno)))"); close(fd); return
+        }
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInteractive))
+        src.setEventHandler {
+            let conn = accept(fd, nil, nil)
+            guard conn >= 0 else { return }
+            defer { close(conn) }
+            var uid: uid_t = 0, gid: gid_t = 0
+            guard getpeereid(conn, &uid, &gid) == 0, uid == getuid() else { return }
+            var data = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while data.count < 65_536 {
+                let n = read(conn, &buf, buf.count)
+                if n <= 0 { break }
+                data.append(buf, count: n)
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { handle(text) } }
+        }
+        src.resume()
+        listener = src
+    }
+
+    /// Send one command to the running daemon. False if it isn't running.
+    static func send(_ text: String) -> Bool {
+        guard var addr = address() else { return false }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard ok == 0 else { return false }
+        let bytes = Array(text.utf8)
+        guard write(fd, bytes, bytes.count) == bytes.count else { return false }
+        shutdown(fd, SHUT_WR)
+        var b: UInt8 = 0
+        _ = read(fd, &b, 1)          // returns when the daemon has read it and closed
+        return true
+    }
+}

@@ -145,3 +145,38 @@ private func value(_ text: String, _ section: String, _ key: String) throws -> T
     #expect(HexColor("#ffffff")?.hex == "#ffffff")
     #expect(HexColor("nope") == nil)
 }
+
+@Test func sectionNamesCantInjectTOML() throws {
+    let evil = "x]\n[keys]\nReturn = { exec = [\"/bin/sh\"] }\n[y"
+    #expect(TOMLEdit.set(sample, section: evil, key: "k", to: .bool(true)) == sample)
+    #expect(!TOMLEdit.isSectionName("a b") && TOMLEdit.isSectionName("settings.layout.gaps.outer"))
+    // Keys and values are quoted, so newlines in them stay inside strings.
+    let out = TOMLEdit.set(sample, section: "keys", key: "A\n[x]", to: .string("b\n[keys]\nc = 1"))
+    #expect(try value(out, "keys", "A\n[x]") == .string("b\n[keys]\nc = 1"))
+    #expect(try value(out, "keys", "c") == nil)
+}
+
+@Test func nonFiniteNumbersAreRejected() throws {
+    for bad in ["nan", "inf", "1e400", "1e30"] {
+        var p = TOMLParser("x = \(bad)")
+        #expect(throws: (any Error).self) { try p.parse() }
+        #expect(TOMLEdit.Value(parsing: bad) == .string(bad))
+    }
+}
+
+@Test func renameKeepsTheLine() throws {
+    let out = TOMLEdit.rename(sample, section: "keys", key: "Meta + W", to: "Meta + Q", value: .string("close_window"))
+    let a = sample.components(separatedBy: "\n"), b = out.components(separatedBy: "\n")
+    #expect(a.count == b.count)
+    #expect(b[a.firstIndex(of: "\"Meta + W\" = \"close_window\"")!] == "\"Meta + Q\" = \"close_window\"")
+    // A missing key is added.
+    let added = TOMLEdit.rename(sample, section: "keys", key: "nope", to: "Meta + Z", value: .string("x"))
+    #expect(try value(added, "keys", "Meta + Z") == .string("x"))
+}
+
+@Test func quotedKeysWithEscapesAreFound() throws {
+    let text = "[k]\n\"a \\\"b\\\" c\" = 1\n"
+    let out = TOMLEdit.set(text, section: "k", key: "a \"b\" c", to: .number(2))
+    #expect(out == "[k]\n\"a \\\"b\\\" c\" = 2\n")
+    #expect(TOMLEdit.remove(text, section: "k", key: "a \"b\" c") == "[k]\n")
+}

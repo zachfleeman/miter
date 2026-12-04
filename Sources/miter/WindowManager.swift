@@ -551,7 +551,7 @@ final class WindowManager {
                 // It was in the scratchpad: still there, still hidden.
                 windows[w.wid] = Managed(pid: pid, display: home.id, floating: true, workspace: WindowManager.scratchpad)
                 hide(w.wid)
-                log("+ window \(w.wid) \(worker.name) “\(w.title)” back in the scratchpad")
+                log("+ window \(w.wid) \(worker.name) back in the scratchpad")
                 continue
             }
             windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
@@ -562,7 +562,7 @@ final class WindowManager {
                 }
                 hide(w.wid)
                 if let rule {
-                    log("+ window \(w.wid) \(worker.name) “\(w.title)” opened on workspace \(workspace + 1) (rule)")
+                    log("+ window \(w.wid) \(worker.name) opened on workspace \(workspace + 1) (rule)")
                     if rule.focus {
                         let (d, ws, wid) = (home.id, workspace, w.wid)
                         DispatchQueue.main.async { [weak self] in
@@ -571,7 +571,7 @@ final class WindowManager {
                         }
                     }
                 } else {
-                    log("+ window \(w.wid) \(worker.name) “\(w.title)” back on hidden workspace \(workspace + 1)")
+                    log("+ window \(w.wid) \(worker.name) back on hidden workspace \(workspace + 1)")
                 }
                 continue
             }
@@ -610,7 +610,7 @@ final class WindowManager {
                 // Left off-screen (e.g. after a crash): bring it back.
                 recenter(w.wid, pid: pid, frame: w.frame)
             }
-            log("+ window \(w.wid) \(worker.name) “\(w.title)” \(floating ? (ruled ? "floating (rule)" : "floating") : "tiled")")
+            log("+ window \(w.wid) \(worker.name) \(floating ? (ruled ? "floating (rule)" : "floating") : "tiled")")
         }
         let gone = current.subtracting(found.map(\.wid)).subtracting(keep)
         for wid in gone { if let d = windows[wid]?.display { touched.insert(d) } }
@@ -1098,8 +1098,7 @@ final class WindowManager {
             }
             if layer == 0 { return (w[kCGWindowNumber as String] as? WindowID, nil) }
             let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
-            let name = w[kCGWindowName as String] as? String ?? ""
-            return (nil, "\(owner) “\(name)” layer \(layer) at \(Int(rect.minX)),\(Int(rect.minY)) \(Int(rect.width))x\(Int(rect.height))")
+            return (nil, "\(owner) layer \(layer) at \(Int(rect.minX)),\(Int(rect.minY)) \(Int(rect.width))x\(Int(rect.height))")
         }
         return (nil, "nothing under the pointer")
     }
@@ -1767,6 +1766,7 @@ final class WindowManager {
     /// `default_browser`, a bundle id or an app name. Cached until reload (the
     /// lookup is slow).
     private func resolveApp(_ spec: String) -> (url: URL, bundleID: String)? {
+        guard !spec.contains("/"), !spec.contains("..") else { return nil }
         if let hit = resolvedApps[spec] { return hit }
         let ws = NSWorkspace.shared
         var url: URL?
@@ -1805,8 +1805,8 @@ final class WindowManager {
                 self.updateInactiveBorders()
                 return
             }
-            let frame = self.lastFrames[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
-                ?? self.shown[f].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+            let frame = self.lastFrames[f]?.cg
+                ?? self.shown[f]?.cg
                 ?? SkyLight.bounds(f)
             self.borderDrawnAt = frame
             let holes = frame.map { self.borderHoles(for: f, around: $0) } ?? []
@@ -1960,19 +1960,25 @@ final class WindowManager {
         return false
     }
 
-    /// Frames of floating windows over the focused window's border and in front of it.
+    /// Floating windows over the focused window's border and in front of it.
     private func borderHoles(for f: WindowID, around frame: CGRect) -> [CGRect] {
-        guard let m = windows[f] else { return [] }
-        let reach = frame.insetBy(dx: -20, dy: -20)
-        let floating = windows.compactMap { wid, w -> (WindowID, CGRect)? in
-            guard wid != f, w.floating, w.display == m.display, isShowing(w), let b = SkyLight.bounds(wid),
-                  b.intersects(reach) else { return nil }
-            return (wid, b)
+        framesInFront(of: f, overlapping: frame.insetBy(dx: -20, dy: -20), floatingOnly: true, order: WindowManager.onScreenOrder())
+    }
+
+    /// A showing window's frame: its tile, or where the WindowServer shows it (floating).
+    private func shownFrame(_ wid: WindowID, _ m: Managed) -> CGRect? {
+        m.floating ? SkyLight.bounds(wid) : lastFrames[wid]?.cg
+    }
+
+    /// Frames of showing windows on `wid`'s display that are in front of it and overlap `area`.
+    private func framesInFront(of wid: WindowID, overlapping area: CGRect, floatingOnly: Bool, order: [WindowID]) -> [CGRect] {
+        guard let me = windows[wid], let mine = order.firstIndex(of: wid) else { return [] }
+        return windows.compactMap { other, m in
+            guard other != wid, m.display == me.display, isShowing(m), !floatingOnly || m.floating,
+                  let r = shownFrame(other, m), r.intersects(area),
+                  let i = order.firstIndex(of: other), i < mine else { return nil }
+            return r
         }
-        guard !floating.isEmpty else { return [] }
-        let order = WindowManager.onScreenOrder()
-        guard let mine = order.firstIndex(of: f) else { return [] }
-        return floating.filter { order.firstIndex(of: $0.0).map { $0 < mine } ?? false }.map(\.1)
     }
 
     /// Recuts the border now and 50 and 200 ms later: frames and order lag
@@ -2010,8 +2016,7 @@ final class WindowManager {
         var frames: [WindowID: CGRect] = [:]
         if enabled {
             for (wid, m) in windows where wid != focused && isShowing(m) {
-                let r = m.floating ? SkyLight.bounds(wid) : lastFrames[wid].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
-                if let r { frames[wid] = r }
+                if let r = shownFrame(wid, m) { frames[wid] = r }
             }
         }
         for (wid, b) in inactiveBorders where frames[wid] == nil {
@@ -2020,15 +2025,9 @@ final class WindowManager {
         }
         guard !frames.isEmpty else { return }
         let order = WindowManager.onScreenOrder()
-        let all = windows.compactMap { wid, m -> (WindowID, CGRect)? in
-            guard isShowing(m) else { return nil }
-            return (m.floating ? SkyLight.bounds(wid) : lastFrames[wid].map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }).map { (wid, $0) }
-        }
         for (wid, frame) in frames {
-            // Cut out whatever is in front of its outline.
             let band = frame.insetBy(dx: -config.borderWidth, dy: -config.borderWidth)
-            let mine = order.firstIndex(of: wid) ?? .max
-            let holes = all.filter { $0.0 != wid && $0.1.intersects(band) && (order.firstIndex(of: $0.0) ?? .max) < mine }.map(\.1)
+            let holes = framesInFront(of: wid, overlapping: band, floatingOnly: false, order: order)
             let b = inactiveBorders[wid] ?? Border(width: config.borderWidth, radius: config.borderRadius,
                                                      colors: config.inactiveColors, angle: config.borderAngle)
             inactiveBorders[wid] = b
@@ -2221,4 +2220,8 @@ private let axCallback: AXObserverCallback = { _, element, notification, refcon 
     let name = notification as String
     nonisolated(unsafe) let el = element
     MainActor.assumeIsolated { manager.handle(name, element: el, worker: worker) }
+}
+
+extension Rect {
+    var cg: CGRect { CGRect(x: x, y: y, width: width, height: height) }
 }

@@ -112,7 +112,7 @@ struct Config {
             case ("settings", "keep_floating_on_top"):
                 c.keepFloatingOnTop = value.bool ?? c.keepFloatingOnTop
             case ("virtual_workspaces", "default_workspace_count"):
-                c.workspaceCount = Int(value.number ?? 10)
+                c.workspaceCount = clamp(value.number, 1...20) ?? c.workspaceCount
             case ("virtual_workspaces", "workspace_auto_back_and_forth"):
                 c.backAndForth = value.bool ?? c.backAndForth
             case ("virtual_workspaces", "prevent_wrapping"):
@@ -178,7 +178,7 @@ struct Config {
         // Rules may name workspaces, so they're read last.
         func workspaceIndex(_ v: TOMLValue?) -> Int?? {
             guard let v else { return .some(nil) }
-            if let n = v.number { return .some(Int(n)) }
+            if let n = v.number { return .some(clamp(n, 0...99) ?? 0) }
             if let name = v.string {
                 if let i = c.workspaceNames.firstIndex(of: name) { return .some(i) }
                 if let n = Int(name), n >= 1 { return .some(n - 1) }
@@ -260,11 +260,11 @@ struct Config {
         case "resize_window_grow": return .resize(pixels: 50, axis: arg.string == "vertical" ? .vertical : .horizontal, window: nil)
         case "resize_window_shrink": return .resize(pixels: -50, axis: arg.string == "vertical" ? .vertical : .horizontal, window: nil)
         case "switch_to_workspace":
-            return arg.number.map { .switchWorkspace(Int($0)) }
+            return clamp(arg.number, 0...99).map { .switchWorkspace($0) }
         case "move_window_to_workspace":
-            if let n = arg.number { return .moveToWorkspace(Int(n), follow: true) }
+            if let n = clamp(arg.number, 0...99) { return .moveToWorkspace(n, follow: true) }
             guard let t = arg.table, let n = t["workspace"]?.number else { return nil }
-            return .moveToWorkspace(Int(n), follow: t["follow"]?.bool ?? true)
+            return .moveToWorkspace(clamp(n, 0...99) ?? 0, follow: t["follow"]?.bool ?? true)
         case "next_workspace":   // { next_workspace = true } skips empty workspaces
             return .stepWorkspace(forward: true, skipEmpty: arg.bool ?? false)
         case "prev_workspace":
@@ -390,15 +390,32 @@ enum ConfigFile {
     /// Applies `change` to the file's text and writes it in place.
     @discardableResult
     static func edit(_ path: String, _ change: (inout String) -> Void) -> Bool {
-        var text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        // A missing file starts empty; any other read failure aborts (never blank the config).
+        let target = (path as NSString).resolvingSymlinksInPath
+        var text = ""
+        if FileManager.default.fileExists(atPath: target) {
+            guard let t = try? String(contentsOfFile: target, encoding: .utf8) else {
+                print("couldn't read \(target); not changing it"); return false
+            }
+            text = t
+        }
         change(&text)
         do {
-            try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            try text.write(toFile: path, atomically: false, encoding: .utf8)
+            // Temp file beside the real one, then rename: atomic, and a symlink stays a symlink.
+            try FileManager.default.createDirectory(atPath: (target as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            let tmp = target + ".miter-tmp"
+            try text.write(toFile: tmp, atomically: false, encoding: .utf8)
+            guard rename(tmp, target) == 0 else { unlink(tmp); throw CocoaError(.fileWriteUnknown) }
             return true
         } catch {
             print("couldn't write \(path): \(error.localizedDescription)")
             return false
         }
     }
+}
+
+/// A whole number from the config, within `range` (nil if absent or not finite).
+func clamp(_ v: Double?, _ range: ClosedRange<Int>) -> Int? {
+    guard let v, v.isFinite else { return nil }
+    return min(max(Int(max(min(v, 1e6), -1e6)), range.lowerBound), range.upperBound)
 }

@@ -141,7 +141,7 @@ Accessibility permission); `exec` bindings in the config are unaffected.
 Also in `probes/`: `bordercheck`, `closecheck`, `dialogcheck`, `displaycheck`
 (two displays), `dropcheck` (guided display unplug), `floatcheck`,
 `fullscreencheck`, `holecheck`, `launchcheck`, `restartcheck`, `rulecheck`,
-`samefocuscheck`, `floatkeycheck`, `holeoffcheck`, `newfloatcheck`, `settingscheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
+`samefocuscheck`, `floatkeycheck`, `holeoffcheck`, `newfloatcheck`, `settingscheck`, `inactivecheck`, `securitycheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
 build/Miter.app on empty workspaces (9; regress uses 8–10), so the user's
 windows are never moved, and put the login item back when done. Input is
 posted through the app (`probes/daemon.py`; Claude Code's own process isn't

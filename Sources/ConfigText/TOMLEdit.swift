@@ -24,6 +24,7 @@ public enum TOMLEdit {
             switch self {
             case .bool(let b): return b ? "true" : "false"
             case .number(let n):
+                guard n.isFinite else { return "0" }
                 if n == n.rounded(), abs(n) < 1e15 { return String(Int(n)) }
                 var s = String(format: "%.3f", n)
                 while s.hasSuffix("0") { s.removeLast() }
@@ -61,7 +62,7 @@ public enum TOMLEdit {
         public init(parsing s: String) {
             if s == "true" { self = .bool(true) }
             else if s == "false" { self = .bool(false) }
-            else if let n = Double(s) { self = .number(n) }
+            else if let n = Double(s), n.isFinite, abs(n) < 1e9 { self = .number(n) }
             else { self = .string(s) }
         }
     }
@@ -69,8 +70,19 @@ public enum TOMLEdit {
     /// `text` with `[section]` `key` set to `value`, in place; missing keys and
     /// sections are appended.
     public static func set(_ text: String, section: String, key: String, to value: Value) -> String {
+        replace(text, section: section, key: key, with: key, value)
+    }
+
+    /// `text` with `[section]` `old` renamed to `new` and set to `value`, on the
+    /// same line; added if `old` isn't there.
+    public static func rename(_ text: String, section: String, key old: String, to new: String, value: Value) -> String {
+        replace(text, section: section, key: old, with: new, value)
+    }
+
+    private static func replace(_ text: String, section: String, key: String, with newKey: String, _ value: Value) -> String {
+        guard isSectionName(section) else { return text }
         var lines = text.components(separatedBy: "\n")
-        let entry = Self.key(key) + " = " + value.toml
+        let entry = Self.key(newKey) + " = " + value.toml
         guard let header = lines.firstIndex(where: { headerName($0) == section }) else {
             while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
             if !lines.isEmpty { lines.append("") }
@@ -95,6 +107,11 @@ public enum TOMLEdit {
         while at > header + 1, lines[at - 1].trimmingCharacters(in: .whitespaces).isEmpty { at -= 1 }
         lines.insert(entry, at: at)
         return lines.joined(separator: "\n")
+    }
+
+    /// Dotted bare names only ("settings.border"): anything else could inject TOML.
+    public static func isSectionName(_ s: String) -> Bool {
+        !s.isEmpty && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_-.".contains($0)) }
     }
 
     /// A key as TOML writes it: bare if it can be, else quoted.
@@ -128,26 +145,45 @@ public enum TOMLEdit {
     }
 
     /// The key a `key = value` line sets (bare or quoted), else nil.
-    static func keyName(_ line: String) -> String? {
-        let t = line.trimmingCharacters(in: .whitespaces)
+    static func keyName(_ line: String) -> String? { keyAndValue(line)?.key }
+
+    /// A `key = value` line's key (unescaped) and the text after its `=`.
+    static func keyAndValue(_ line: String) -> (key: String, value: Substring)? {
+        let t = line.drop { $0 == " " || $0 == "\t" }
         guard let first = t.first, first != "#", first != "[" else { return nil }
+        var key = ""
+        var i = t.startIndex
         if first == "\"" || first == "'" {
-            let rest = t.dropFirst()
-            guard let close = rest.firstIndex(of: first) else { return nil }
-            let after = rest[rest.index(after: close)...].trimmingCharacters(in: .whitespaces)
-            return after.hasPrefix("=") ? String(rest[..<close]) : nil
+            i = t.index(after: i)
+            var closed = false
+            while i < t.endIndex {
+                let c = t[i]
+                if first == "\"", c == "\\", t.index(after: i) < t.endIndex {
+                    i = t.index(after: i)
+                    switch t[i] { case "n": key.append("\n"); case "t": key.append("\t"); default: key.append(t[i]) }
+                } else if c == first {
+                    closed = true; i = t.index(after: i); break
+                } else {
+                    key.append(c)
+                }
+                i = t.index(after: i)
+            }
+            guard closed else { return nil }
+            let rest = t[i...].drop { $0 == " " || $0 == "\t" }
+            guard rest.first == "=" else { return nil }
+            return (key, rest.dropFirst())
         }
         guard let eq = t.firstIndex(of: "=") else { return nil }
-        let k = t[..<eq].trimmingCharacters(in: .whitespaces)
-        return k.isEmpty ? nil : k
+        key = t[..<eq].trimmingCharacters(in: .whitespaces)
+        return key.isEmpty ? nil : (key, t[t.index(after: eq)...])
     }
 
     /// How many lines the entry starting at line `i` takes.
     static func valueSpan(_ lines: [String], from i: Int) -> Int {
-        guard keyName(lines[i]) != nil, let eq = lines[i].firstIndex(of: "=") else { return 1 }
+        guard let kv = keyAndValue(lines[i]) else { return 1 }
         var depth = 0
         var j = i
-        var s = String(lines[i][lines[i].index(after: eq)...])
+        var s = String(kv.value)
         while true {
             depth += bracketDelta(stripComment(s))
             if depth <= 0 || j + 1 >= lines.count { return j - i + 1 }
