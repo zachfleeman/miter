@@ -183,6 +183,16 @@ func startCommandPoller() {
                     case "freeze":   // block the main thread: AX requests to the app time out
                         guard parts.count == 2, let secs = Double(parts[1]) else { return }
                         emit("FREEZE t=\(nowNS())"); usleep(useconds_t(secs * 1e6)); emit("THAWED t=\(nowNS())")
+                    case "openbusy":   // openbusy <s>: open a window, then stay busy (as Xcode opening a project)
+                        guard parts.count == 2, let secs = Double(parts[1]) else { return }
+                        let w = NSWindow(contentRect: NSRect(x: 300, y: 300, width: 600, height: 400),
+                                         styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+                        w.title = "busy"; w.isReleasedWhenClosed = false
+                        w.makeKeyAndOrderFront(nil); windows.append(w)
+                        emit("OPENED wid=\(w.windowNumber) t=\(nowNS())")
+                        DispatchQueue.main.async {
+                            usleep(useconds_t(secs * 1e6)); emit("AWAKE t=\(nowNS())")
+                        }
                     case "openpanel":   // a real Open panel (the file picker apps use)
                         let panel = NSOpenPanel()
                         panel.canChooseFiles = true

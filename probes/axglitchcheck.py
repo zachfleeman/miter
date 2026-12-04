@@ -81,6 +81,26 @@ try:
     time.sleep(4)
     daemon.ctl("close", a)
     check("a window that really closes is dropped", wait(lambda: re.search(rf"- window {a}\b", log()) is not None, 3))
+    # An app that opens a window and is then busy (Xcode opening a project): the window
+    # is tiled soon after it answers again (the first retry comes after 0.25 s).
+    mark = len(log()) if "log" in dir() else 0
+    open(cmd, "a").write("openbusy 2\n")
+    t_end = time.time() + 6
+    while time.time() < t_end and "AWAKE" not in open(f"{TMP}/h.log").read(): time.sleep(0.05)
+    out = open(f"{TMP}/h.log").read()
+    m_open = re.search(r"OPENED wid=(\d+)", out); m_awake = re.search(r"AWAKE t=(\d+)", out)
+    nw = int(m_open[1]) if m_open else None
+    awake_ns = int(m_awake[1]) if m_awake else None
+    got = None
+    t_end = time.time() + 4
+    while time.time() < t_end and nw and got is None:
+        m = re.search(rf"\[([0-9.]+)\] [0-9:.]+ \+ window {nw} ", open(LOG).read())
+        if m: got = float(m[1])
+        time.sleep(0.05)
+    lag = (got - awake_ns / 1e6) if got and awake_ns else None
+    check("busy app: its new window is tiled within 0.6 s of the app answering again",
+          lag is not None and lag < 600, f"{lag:.0f} ms after it woke" if lag is not None else "not tiled")
+    if nw: daemon.ctl("close", nw)
 finally:
     for w in (a, b): daemon.ctl("close", w)
     time.sleep(0.8); open(cmd, "a").write("stop\n"); time.sleep(0.8)

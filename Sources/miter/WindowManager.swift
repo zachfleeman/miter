@@ -477,11 +477,11 @@ final class WindowManager {
         m.workspace == WindowManager.scratchpad ? scratchVisible : m.workspace == spaces[m.display]?.active
     }
 
-    /// Schedules one rescan per app, backing off 1 → 16 s; logs once per episode.
+    /// Schedules one rescan per app, backing off 0.25 → 16 s; logs once per episode.
     private func retry(_ pid: pid_t, _ reason: String) {
         guard !retryPending.contains(pid) else { return }
         if axRetry[pid] == nil { log("  \(reason), retrying") }
-        let delay = min(16, (axRetry[pid] ?? 0.5) * 2)
+        let delay = axRetry[pid].map { min(16, $0 * 2) } ?? 0.25   // a briefly busy app is back soon
         axRetry[pid] = delay
         retryPending.insert(pid)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in

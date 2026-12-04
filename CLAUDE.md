@@ -63,7 +63,7 @@ symbol and a 0 return don't mean the call worked.
   ones, silently (Bear): rescans at 1, 2.5 and 5 s after launch.
 - **AX glitches**: AX can return junk lists for every app for a while, or
   after the permission changes. Windows still on screen but missing from
-  AX are kept, with retries backing off 1→16 s; observers are re-created
+  AX are kept, with retries backing off 0.25→16 s; observers are re-created
   when AX recovers.
 - **Sleep, lock, display changes**: the on-screen list empties and apps may
   not answer. Nothing is removed for being off screen while asleep/locked
