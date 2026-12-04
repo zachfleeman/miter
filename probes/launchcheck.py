@@ -30,6 +30,20 @@ try:
     hl = open(f"{TMP}/h.log").read()
     check("window skipped while it isn't an ordinary window yet", "not tiling window" in open(LOG).read())
     check("tiled within ~1 s of becoming ordinary (no AX event)", wid is not None and "NORMAL" in hl)
+    # Apps that become regular apps only after launching (Shapr3D): adopted anyway.
+    for late, how in [(1, "by the launch re-checks"), (6, "when it activates")]:
+        c2, l2 = f"{TMP}/late{late}.cmd", f"{TMP}/late{late}.log"; open(c2, "w").close()
+        subprocess.Popen([f"{HERE}/helper", "1", c2, "--late-regular", str(late)], stdout=open(l2, "w"), stderr=subprocess.STDOUT)
+        t0 = time.time()
+        ok = False
+        while time.time() - t0 < late + 4:
+            found = re.findall(r"WIN idx=\d+ wid=(\d+)", open(l2).read())
+            if found and re.search(rf"\+ window {found[0]} ", open(LOG).read()):
+                ok = True; break
+            time.sleep(0.1)
+        check(f"app that becomes regular {late} s after launch: its window is tiled ({how})", ok, f"after {time.time() - t0:.1f} s")
+        for w in re.findall(r"WIN idx=\d+ wid=(\d+)", open(l2).read()): daemon.ctl("close", w)
+        time.sleep(0.5); open(c2, "a").write("stop\n")
 finally:
     for w in re.findall(r"WIN idx=\d+ wid=(\d+)", open(f"{TMP}/h.log").read()): daemon.ctl("close", w)
     time.sleep(0.6); open(cmd, "a").write("stop\n"); time.sleep(0.6)

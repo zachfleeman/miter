@@ -270,7 +270,7 @@ final class WindowManager {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let p = WindowManager.pid(n) else { return }
-            MainActor.assumeIsolated { if let a = NSRunningApplication(processIdentifier: p) { self?.addApp(a) } }
+            MainActor.assumeIsolated { if let a = NSRunningApplication(processIdentifier: p) { self?.addApp(a, launching: true) } }
         }
         nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let p = WindowManager.pid(n) else { return }
@@ -278,7 +278,11 @@ final class WindowManager {
         }
         nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let p = WindowManager.pid(n) else { return }
-            MainActor.assumeIsolated { self?.refreshFocus(pid: p); self?.checkOnScreen(); self?.refreshBorderHoles() }
+            MainActor.assumeIsolated {
+                // An app missed at launch (not a regular app yet then) is adopted when it activates.
+                if self?.workers[p] == nil, let a = NSRunningApplication(processIdentifier: p) { self?.addApp(a) }
+                self?.refreshFocus(pid: p); self?.checkOnScreen(); self?.refreshBorderHoles()
+            }
         }
         for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
             nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
@@ -324,9 +328,19 @@ final class WindowManager {
 
     // MARK: Apps & windows
 
-    private func addApp(_ app: NSRunningApplication) {
+    private func addApp(_ app: NSRunningApplication, launching: Bool = false) {
         let pid = app.processIdentifier
-        guard app.activationPolicy == .regular, pid != getpid(), workers[pid] == nil else { return }
+        guard pid != getpid(), workers[pid] == nil, !app.isTerminated else { return }
+        guard app.activationPolicy == .regular else {
+            // Some apps (Shapr3D) become regular a moment after launch: look again.
+            if launching {
+                for delay in [0.5, 1.5, 4.0] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.addApp(app) }
+                }
+            }
+            return
+        }
+        if nowNS() - startedAt > 2_000_000_000 { log("+ app \(app.localizedName ?? "?") (\(pid))") }
         let worker = AppWorker(app: app)
         // Launching apps can make windows ordinary late, with no event: rescan.
         if nowNS() - startedAt > 2_000_000_000 {          // launched while miter runs
@@ -666,8 +680,9 @@ final class WindowManager {
             let showing = m.workspace == WindowManager.scratchpad ? scratchVisible : m.workspace == spaces[m.display]?.active
             if showing { apps.insert(m.pid) }
         }
-        for (wid, pid) in onScreen where windows[wid] == nil && !lastOnScreen.contains(wid) && workers[pid] != nil {
-            apps.insert(pid)
+        for (wid, pid) in onScreen where windows[wid] == nil && !lastOnScreen.contains(wid) {
+            if workers[pid] == nil, let a = NSRunningApplication(processIdentifier: pid) { addApp(a) }   // missed at launch
+            if workers[pid] != nil { apps.insert(pid) }
         }
         lastOnScreen = Set(onScreen.keys)
         for pid in apps { scheduleRescan(pid) }

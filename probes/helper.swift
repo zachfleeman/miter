@@ -80,7 +80,16 @@ final class HelperApp: NSApplication {
     }
 }
 let app = HelperApp.shared as! HelperApp
-app.setActivationPolicy(quiet ? .accessory : .regular)
+// --late-regular <s>: launch as a background (accessory) app, become a regular one later (Shapr3D).
+let lateRegular = args.firstIndex(of: "--late-regular").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil }
+app.setActivationPolicy(quiet || lateRegular != nil ? .accessory : .regular)
+if let lateRegular {
+    DispatchQueue.main.asyncAfter(deadline: .now() + lateRegular) {
+        app.setActivationPolicy(.regular)
+        app.activate(ignoringOtherApps: true)
+        print("REGULAR t=\(DispatchTime.now().uptimeNanoseconds)"); fflush(stdout)
+    }
+}
 var windows: [NSWindow] = []
 var openPanel: NSOpenPanel?
 
