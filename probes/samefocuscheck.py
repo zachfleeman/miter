@@ -45,8 +45,11 @@ try:
     fy = frames()[y]
     H = int(daemon.wmtool("displays").split()[3])
     open(bcmd, "a").write(f"move 0 {fy[0] + 60} {H - (fy[1] + 60) - 352}\n"); time.sleep(0.6)   # F over Y
-    daemon.ctl("focus", x); time.sleep(0.8)
-    o = order()
+    for attempt in range(4):                       # windows can settle in any order after launch
+        daemon.ctl("focus", f); time.sleep(0.5)
+        daemon.ctl("focus", x); time.sleep(0.8)
+        o = order()
+        if o.index(f) < o.index(y) and front(apid) == [apid, x]: break
     check("setup: F (floating, another app) in front of Y; X focused", o.index(f) < o.index(y) and front(apid) == [apid, x],
           f"order {o[:4]}, front {front(apid)}")
     for target, other, label in [(y, x, "X → Y"), (x, y, "Y → X"), (y, x, "X → Y again")]:

@@ -8,7 +8,16 @@ struct DiscoveredWindow: Sendable {
     let frame: Rect          // AX global coordinates (top-left origin)
     let resizable: Bool
     let title: String
+    var dialog = false       // AXDialog/AXSystemDialog: managed, always floating
 }
+
+/// Dialogs (file pickers, alerts) are managed as floating windows, as in
+/// Hyprland (and rift's `ax_subrole = "AXDialog", floating = true` rules):
+/// kept in front of the tiles, focusable, never tiled.
+let dialogSubroles: Set<String> = ["AXDialog", "AXSystemDialog"]
+/// File pickers report themselves as standard (resizable) windows, but say
+/// what they are in AXIdentifier.
+let dialogIdentifiers: Set<String> = ["open-panel", "save-panel"]
 
 /// One per application. Every AX call for that app runs on its private serial
 /// queue, so a slow or hung app only ever blocks itself — never the main
@@ -73,8 +82,11 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                         stuck.insert(wid); seen.insert(wid)   // keep its element; ask again later
                         continue
                     }
+                    let subrole = string(w, kAXSubroleAttribute) ?? ""
+                    let dialog = dialogSubroles.contains(subrole)
+                        || dialogIdentifiers.contains(string(w, "AXIdentifier") ?? "")
                     guard string(w, kAXRoleAttribute) == (kAXWindowRole as String),
-                          string(w, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String),
+                          subrole == (kAXStandardWindowSubrole as String) || dialog,
                           bool(w, kAXMinimizedAttribute) != true,
                           bool(w, "AXFullScreen") != true,
                           let frame = frame(of: w) else {
@@ -89,7 +101,7 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
                     elements[wid] = w
                     seen.insert(wid)
                     found.append(DiscoveredWindow(wid: wid, frame: frame, resizable: settable.boolValue,
-                                                  title: string(w, kAXTitleAttribute) ?? ""))
+                                                  title: string(w, kAXTitleAttribute) ?? "", dialog: dialog))
                 }
             }
             for gone in Set(elements.keys).subtracting(seen) {

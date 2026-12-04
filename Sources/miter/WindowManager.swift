@@ -293,6 +293,13 @@ final class WindowManager {
         worker.discover { [weak self] found, appFocused, skipped, stuck in
             guard let self, self.workers[pid] != nil else { return }
             let onScreen = WindowManager.onScreenWindowIDs()
+            // Dialogs only while on screen: some apps keep closed windows around
+            // as hidden dialogs (Shapr3D), and those mustn't be raised into view.
+            var skipped = skipped
+            let found = found?.filter { w in
+                if w.dialog, !onScreen.contains(w.wid) { skipped[w.wid] = "hidden dialog"; return false }
+                return true
+            }
             let mine = self.windows.filter { $0.value.pid == pid }
             // Should be visible (its workspace is showing) but isn't on screen:
             // closed or hidden by the app, whatever AX says.
@@ -412,7 +419,7 @@ final class WindowManager {
             let ruled = config.appRules.contains {
                 $0.floating && $0.matches(bundleID: worker.bundleID, appName: worker.name, title: w.title)
             }
-            let floating = !w.resizable || ruled
+            let floating = !w.resizable || ruled || w.dialog
             // Seen before this restart? Put it back on its workspace.
             var home = display
             var workspace = spaces[display.id]?.active ?? 0

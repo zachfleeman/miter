@@ -44,6 +44,12 @@ if let i = args.firstIndex(of: "--min"), i + 1 < args.count {
     if p.count == 2 { minSize = NSSize(width: p[0], height: p[1]) }
 }
 
+/// A window that reports itself to Accessibility as a dialog (like Xcode's
+/// file picker does).
+final class DialogWindow: NSWindow {
+    override func accessibilitySubrole() -> NSAccessibility.Subrole? { .dialog }
+}
+
 /// Logs each key typed into its window, so tests can tell which window has
 /// the keyboard.
 final class KeyView: NSView {
@@ -76,6 +82,7 @@ final class HelperApp: NSApplication {
 let app = HelperApp.shared as! HelperApp
 app.setActivationPolicy(quiet ? .accessory : .regular)
 var windows: [NSWindow] = []
+var openPanel: NSOpenPanel?
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -167,6 +174,21 @@ func startCommandPoller() {
                     case "freeze":   // block the main thread: AX requests to the app time out
                         guard parts.count == 2, let secs = Double(parts[1]) else { return }
                         emit("FREEZE t=\(nowNS())"); usleep(useconds_t(secs * 1e6)); emit("THAWED t=\(nowNS())")
+                    case "openpanel":   // a real Open panel (the file picker apps use)
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = true
+                        openPanel = panel
+                        panel.begin { _ in emit("PANEL ended t=\(nowNS())") }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { emit("PANEL wid=\(panel.windowNumber) t=\(nowNS())") }
+                    case "dialog":
+                        let d = DialogWindow(contentRect: NSRect(x: 500, y: 400, width: 480, height: 300),
+                                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                        d.title = "dialog"; d.isReleasedWhenClosed = false
+                        d.backgroundColor = .systemPurple
+                        d.makeKeyAndOrderFront(nil); windows.append(d)
+                        emit("DIALOG wid=\(d.windowNumber) t=\(nowNS())")
+                    case "closepanel":
+                        openPanel?.cancel(nil); openPanel = nil
                     case "close":
                         guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
                         windows[i].close(); emit("CLOSED idx=\(i) t=\(nowNS())")
