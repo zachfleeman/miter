@@ -11,8 +11,9 @@
 #   - MITER_REPO=<github-user>/miter (for the download URL in the cask)
 # MITER_SKIP_NOTARIZE=1 builds and zips without notarizing (to try the script).
 #
-# Then: tag v<version>, push, create the GitHub release with dist/Miter-<version>.zip,
-# and copy dist/miter.rb to Casks/miter.rb in the homebrew-miter tap.
+# Then: commit Casks/miter.rb, tag v<version>, push, and create the GitHub release with
+# dist/Miter-<version>.zip. The repo is its own tap:
+#   brew tap zachfleeman/miter https://github.com/zachfleeman/miter && brew install --cask miter
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=${1:?usage: scripts/release.sh <version, e.g. 0.1.0>}
@@ -46,9 +47,9 @@ if [ "${MITER_SKIP_NOTARIZE:-0}" != 1 ]; then
 fi
 
 SHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
-sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256@/$SHA/" -e "s#@REPO@#$REPO#g" packaging/homebrew/miter.rb > dist/miter.rb
+mkdir -p Casks
+sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256@/$SHA/" -e "s#@REPO@#$REPO#g" packaging/homebrew/miter.rb > Casks/miter.rb
 echo
 echo "built $ZIP ($SHA)"
-echo "next: git tag v$VERSION && git push --tags,"
-echo "      gh release create v$VERSION $ZIP --title \"Miter $VERSION\","
-echo "      then copy dist/miter.rb to Casks/miter.rb in $(dirname "$REPO")/homebrew-miter"
+echo "next: git commit Casks/miter.rb, git tag v$VERSION, git push --tags,"
+echo "      gh release create v$VERSION $ZIP --title \"Miter $VERSION\""

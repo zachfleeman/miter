@@ -6,7 +6,8 @@ allows and what things cost: `research/01-findings.md`.
 
 ## Install
 
-    brew install --cask zachfleeman/miter/miter
+    brew tap zachfleeman/miter https://github.com/zachfleeman/miter
+    brew install --cask miter
 
 Then grant Accessibility (System Settings › Privacy & Security › Accessibility ›
 Miter) and start it at login: `miter service install && miter service start`.
@@ -14,12 +15,11 @@ Miter) and start it at login: `miter service install && miter service start`.
 ## Release
 `scripts/release.sh <version>` builds a universal app signed with the Developer
 ID (hardened runtime), notarizes and staples it, zips it into `dist/`, and writes
-the cask (`dist/miter.rb`, from `packaging/homebrew/miter.rb`). Once per Mac:
+the cask (`Casks/miter.rb`, from `packaging/homebrew/miter.rb`; this repo is its own tap). Once per Mac:
 a "Developer ID Application" certificate in the keychain, and
 `xcrun notarytool store-credentials miter-notary --apple-id <you> --team-id <TEAM>`.
 Set `MITER_REPO=zachfleeman/miter`. Then tag `v<version>`, push, `gh release
-create v<version> dist/Miter-<version>.zip`, and copy `dist/miter.rb` to
-`Casks/miter.rb` in `zachfleeman/homebrew-miter`.
+create v<version> dist/Miter-<version>.zip`, after committing `Casks/miter.rb`.
 
 ## Run from source
 As an app (menu bar only), started at login:
