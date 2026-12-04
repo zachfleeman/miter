@@ -388,11 +388,18 @@ final class AppWorker: @unchecked Sendable {   // state is guarded by `queue` an
 
     /// Bring `wid` in front (by focusing it: macOS has no other way to put a
     /// window above another app's), then call `done` on main.
-    func bringForward(_ wid: WindowID, done: @escaping @MainActor @Sendable () -> Void) {
+    /// Calls `done` as soon as `wid` is in front of `over` (polled every
+    /// 1 ms, up to 150 ms), so the tile's app gets the keyboard back as early
+    /// as possible: measured, this app is frontmost ~20 ms instead of ~110.
+    /// (Activation alone, or the make-key records without AXMain and AXRaise,
+    /// don't bring the window forward.)
+    func bringForward(_ wid: WindowID, over: WindowID, done: @escaping @MainActor @Sendable () -> Void) {
         urgent { [self] in
             if let el = elements[wid] { AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue) }
             SkyLight.makeKeyWindow(pid: pid, wid: wid)
             if let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
+            let t0 = nowNS()
+            while !WindowManager.isInFront(wid, of: over), nowNS() - t0 < 150_000_000 { usleep(1000) }
             DispatchQueue.main.async { done() }
         }
     }

@@ -89,7 +89,7 @@ def post(*args, timeout=5):
 
 # wmtool subcommands that need the Accessibility grant (AX reads or posted
 # events) run through the daemon; the rest (window lists) run directly.
-NEEDS_GRANT = {"axlist", "raise", "focusexp", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
+NEEDS_GRANT = {"click", "axlist", "raise", "focusexp", "hopexp", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
 
 
 def wmtool(*args, timeout=15):

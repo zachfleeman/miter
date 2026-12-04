@@ -115,6 +115,11 @@ case "move":
         usleep(8000)
     }
 
+case "click":   // click <x> <y>: a real left click there (macOS raises the window under it)
+    let p = CGPoint(x: n[0], y: n[1])
+    post(.mouseMoved, p); usleep(30000)
+    post(.leftMouseDown, p); usleep(40000); post(.leftMouseUp, p)
+
 case "drag":
     let p1 = CGPoint(x: n[0], y: n[1]), p2 = CGPoint(x: n[2], y: n[3])
     post(.mouseMoved, p1); usleep(60000)
@@ -188,6 +193,76 @@ case "focusexp":   // focusexp <pid> <fromWid> <toWid> <method> <gapMs>: one way
         print("unknown method \(method)")
     }
     print("done \(method)")
+
+case "hopexp":   // hopexp <tilePid> <tileWid> <floatPid> <floatWid> <variant>: put a floating
+    // window back in front of a tile that just got raised, keeping the keyboard on the tile.
+    //   current : make F main + key (0x200 + records) + AX raise, 100 ms, tile back with 0x400 + records
+    //   bare    : SetFront(F, 0x200) only, tile back with 0x400 + records at once
+    //   bareWait: SetFront(F, 0x200) only, tile back as soon as F is in front (polled 1 ms, ≤ 150 ms)
+    let tpid = pid_t(args[1])!, tw = CGWindowID(args[2])!, fpid = pid_t(args[3])!, fw = CGWindowID(args[4])!
+    let variant = args[5]
+    let sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    typealias SetFrontFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UInt32, UInt32) -> Int32
+    typealias PostFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>) -> Int32
+    let setFront = unsafeBitCast(dlsym(sl, "_SLPSSetFrontProcessWithOptions")!, to: SetFrontFn.self)
+    let postRecord = unsafeBitCast(dlsym(sl, "SLPSPostEventRecordTo")!, to: PostFn.self)
+    var tpsn = ProcessSerialNumber(), fpsn = ProcessSerialNumber()
+    _ = wmGetProcessForPID(tpid, &tpsn); _ = wmGetProcessForPID(fpid, &fpsn)
+    func keyRecords(_ psn: inout ProcessSerialNumber, _ wid: CGWindowID) {
+        for type: UInt8 in [0x01, 0x02] {
+            var e = [UInt8](repeating: 0, count: 0xf8)
+            e[0x04] = 0xf8; e[0x08] = type; e[0x3a] = 0x10
+            withUnsafeBytes(of: wid.littleEndian) { for (i, b) in $0.enumerated() { e[0x3c + i] = b } }
+            for i in 0x20..<0x30 { e[i] = 0xff }
+            _ = postRecord(&psn, &e)
+        }
+    }
+    func fInFront() -> Bool {
+        let ids = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]])
+            .compactMap { ($0[kCGWindowLayer as String] as? Int) == 0 ? $0[kCGWindowNumber as String] as? CGWindowID : nil }
+        guard let i = ids.firstIndex(of: fw), let j = ids.firstIndex(of: tw) else { return false }
+        return i < j
+    }
+    func tileBack() { _ = setFront(&tpsn, tw, 0x400); keyRecords(&tpsn, tw) }
+    switch variant {
+    case "current":
+        let app = AXUIElementCreateApplication(fpid); var v: CFTypeRef?
+        AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
+        let el = ((v as? [AXUIElement]) ?? []).first { var w: CGWindowID = 0; _ = _AXUIElementGetWindow($0, &w); return w == fw }
+        if let el { AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue) }
+        _ = setFront(&fpsn, fw, 0x200); keyRecords(&fpsn, fw)
+        if let el { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
+        usleep(100_000); tileBack()
+    case "bare":
+        _ = setFront(&fpsn, fw, 0x200); tileBack()
+    case "bareWait":
+        _ = setFront(&fpsn, fw, 0x200)
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        while !fInFront() && DispatchTime.now().uptimeNanoseconds - t0 < 150_000_000 { usleep(1000) }
+        print("F in front after \(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6) ms")
+        tileBack()
+    case "currentWait":
+        let app = AXUIElementCreateApplication(fpid); var v: CFTypeRef?
+        AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
+        let el = ((v as? [AXUIElement]) ?? []).first { var w: CGWindowID = 0; _ = _AXUIElementGetWindow($0, &w); return w == fw }
+        if let el { AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue) }
+        _ = setFront(&fpsn, fw, 0x200); keyRecords(&fpsn, fw)
+        if let el { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        while !fInFront() && DispatchTime.now().uptimeNanoseconds - t0 < 150_000_000 { usleep(1000) }
+        print("F in front after \(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6) ms")
+        tileBack()
+    case "keyNow":
+        _ = setFront(&fpsn, fw, 0x200); keyRecords(&fpsn, fw); tileBack()
+    case "keyWait":
+        _ = setFront(&fpsn, fw, 0x200); keyRecords(&fpsn, fw)
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        while !fInFront() && DispatchTime.now().uptimeNanoseconds - t0 < 150_000_000 { usleep(1000) }
+        print("F in front after \(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6) ms")
+        tileBack()
+    default: print("unknown variant")
+    }
+    print("done \(variant)")
 
 case "raise":   // raise <pid> <wid>: AX raise one window, report the result
     let app = AXUIElementCreateApplication(pid_t(args[1])!)

@@ -1727,9 +1727,28 @@ final class WindowManager {
     /// raising its windows. Floating windows of the tile's own app can't stay
     /// in front of it (macOS keeps an app's key window above its others).
     private func raiseFloating(on display: CGDirectDisplayID) {
-        // The WindowServer applies the tile's own raise a moment after the
-        // focus call returns; look at the order once it has.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.raiseFloatingNow(on: display) }
+        // The tile's own raise lands a moment after the focus call returns
+        // (a click or Cmd+Tab raises it by itself). Watch the order off the
+        // main thread and act the moment a floating window is behind it,
+        // rather than after a fixed wait; give up after 120 ms.
+        guard let f = focused, let fm = windows[f], !fm.floating else { return }
+        let candidates = windows.filter { $0.value.floating && $0.value.display == display && $0.value.pid != fm.pid && isShowing($0.value) }.map(\.key)
+        guard !candidates.isEmpty else { return }
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            let t0 = nowNS()
+            while nowNS() - t0 < 120_000_000 {
+                if candidates.contains(where: { WindowManager.isInFront(f, of: $0) }) { break }
+                usleep(3000)
+            }
+            DispatchQueue.main.async { self?.raiseFloatingNow(on: display) }
+        }
+    }
+
+    /// Is `a` in front of `b` (WindowServer order)? Safe off the main thread.
+    nonisolated static func isInFront(_ a: WindowID, of b: WindowID) -> Bool {
+        let order = onScreenOrder()
+        guard let i = order.firstIndex(of: a), let j = order.firstIndex(of: b) else { return false }
+        return i < j
     }
 
     private func raiseFloatingNow(on display: CGDirectDisplayID) {
@@ -1754,9 +1773,9 @@ final class WindowManager {
         func next(_ rest: ArraySlice<(WindowID, pid_t)>) {
             guard focused == f else { return abandon() }
             guard let (wid, pid) = rest.first else {
-                // Once the floating windows' raise has landed, give the tile's app
-                // the keyboard back without bringing its windows forward.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                // The floating windows are in front now (bringForward waits for
+                // that): give the tile's app the keyboard back without raising.
+                DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     guard self.focused == f else { return abandon() }
                     self.workers[fm.pid]?.refocusWithoutRaising(f)
@@ -1774,7 +1793,7 @@ final class WindowManager {
                 }
                 return
             }
-            workers[pid]?.bringForward(wid) { [weak self] in
+            workers[pid]?.bringForward(wid, over: f) { [weak self] in
                 guard self != nil else { return }
                 next(rest.dropFirst())
             }
