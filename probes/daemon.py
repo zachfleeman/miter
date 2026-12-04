@@ -55,10 +55,21 @@ def stop(timeout=5):
     return not running()
 
 
+AGENT = os.path.expanduser("~/Library/LaunchAgents/dev.macwm.plist")
+
+
 def restore_user_daemon():
-    """Leave one quiet daemon running, as the user runs it."""
+    """Leave one quiet daemon running, as the user runs it: the login item
+    (launchd) if it's installed, else the app started directly."""
     stop()
-    start(USER_LOG, verbose=False, allow_wmtool=False)
+    if os.path.exists(AGENT):
+        subprocess.run([BIN, "service", "start"], capture_output=True)
+        end = time.time() + 6
+        while time.time() < end and not running():
+            time.sleep(0.1)
+        time.sleep(1)
+    else:
+        start(USER_LOG, verbose=False, allow_wmtool=False)
 
 
 def post(*args, timeout=5):

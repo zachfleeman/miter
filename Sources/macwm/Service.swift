@@ -27,7 +27,13 @@ enum Service {
             }
             return launchctl("kickstart", "\(domain)/\(label)")
         case "stop": return launchctl("bootout", "\(domain)/\(label)")
-        case "status": return launchctl("print", "\(domain)/\(label)")
+        case "status":
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = ["print", "\(domain)/\(label)"]
+            do { try p.run() } catch { return 1 }
+            p.waitUntilExit()
+            return p.terminationStatus
         default:
             print("usage: macwm service install|uninstall|start|stop|status")
             return 2
@@ -68,6 +74,10 @@ enum Service {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         p.arguments = args
+        if args.first == "print", args.count == 2 {          // just asking whether it's loaded
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+        }
         do { try p.run() } catch { return 1 }
         p.waitUntilExit()
         return p.terminationStatus
