@@ -48,8 +48,9 @@ try:
     open(bcmd, "a").write(f"move 0 {tf[0] + 100} {H - (tf[1] + 150) - 352}\n"); time.sleep(0.6)   # F over T
     mark = len(log())
     daemon.ctl("focus", t); time.sleep(0.8)
+    daemon.wmtool("click", tf[0] + tf[2] - 120, tf[1] + tf[3] // 2); time.sleep(0.8)   # into T, clear of F
     o = order()
-    check("off: focusing the tile puts it in front of the floating window", o.index(t) < o.index(f), f"order {o[:4]}")
+    check("off: clicking into the tile puts it over the floating window (left there)", o.index(t) < o.index(f), f"order {o[:4]}")
     check("off: no floating-window hop", "back in front of" not in log()[mark:])
     check("off: the tile has the keyboard", front(apid)[0] == apid and focused() == t, f"front {front(apid)}")
     daemon.ctl("focusfloat"); time.sleep(0.8)

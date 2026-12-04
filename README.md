@@ -81,7 +81,7 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
   that window animates, or is dragged with the mouse, it fades out (20 ms) and
   fades back in around where the window ends up (180 ms): a border drawn by
   another process can't keep pace with it. Floating windows in front of the
-  focused window cover it, as in Hyprland (they're cut out of the outline).
+  focused window cover it, as in Hyprland (they're cut out of the outline, with or without `keep_floating_on_top`, following the window order as it changes).
 - **Master-stack layout** per workspace (`cycle_layout`): one master on the
   left, the rest stacked on the right; resize changes the master width.
 - **Scratchpad:** `move_to_scratchpad` hides a window there; `toggle_scratchpad`
@@ -131,7 +131,7 @@ Accessibility permission); `exec` bindings in the config are unaffected.
 Also in `probes/`: `bordercheck`, `closecheck`, `dialogcheck`, `displaycheck`
 (two displays), `dropcheck` (guided display unplug), `floatcheck`,
 `fullscreencheck`, `holecheck`, `launchcheck`, `restartcheck`, `rulecheck`,
-`samefocuscheck`, `floatkeycheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
+`samefocuscheck`, `floatkeycheck`, `holeoffcheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
 build/Miter.app on empty workspaces (9; regress uses 8–10), so the user's
 windows are never moved, and put the login item back when done. Input is
 posted through the app (`probes/daemon.py`; Claude Code's own process isn't

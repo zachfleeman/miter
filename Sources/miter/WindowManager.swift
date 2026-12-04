@@ -244,7 +244,7 @@ final class WindowManager {
         }
         nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let p = WindowManager.pid(n) else { return }
-            MainActor.assumeIsolated { self?.refreshFocus(pid: p); self?.checkOnScreen() }
+            MainActor.assumeIsolated { self?.refreshFocus(pid: p); self?.checkOnScreen(); self?.refreshBorderHoles() }
         }
         for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
             nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
@@ -582,6 +582,7 @@ final class WindowManager {
         let gone = current.subtracting(found.map(\.wid)).subtracting(keep)
         for wid in gone { if let d = windows[wid]?.display { touched.insert(d) } }
         removeWindows(Array(gone), relayout: false, why: "not in \(worker.name)'s window list")
+        if found.contains(where: { !current.contains($0.wid) }) || !gone.isEmpty { refreshBorderHoles() }   // a window came or went
         layout(touched)
         if !found.isEmpty || !gone.isEmpty { stateChanged() }
     }
@@ -1010,6 +1011,7 @@ final class WindowManager {
         // (clicking into the window that already has it), which sends no
         // notification: put floating windows it covered back in front.
         if dragging.isEmpty, let f = focused, let m = windows[f], !m.floating { raiseFloating(on: m.display) }
+        if dragging.isEmpty { refreshBorderHoles() }      // the click may have reordered windows
         // Once the drop is handled (a tiled window animates into place first,
         // and the border comes back when it lands), fade the border back in.
         let released = borderDragHold != nil
@@ -1783,6 +1785,7 @@ final class WindowManager {
                 border.show(around: frame, holes: holes)
             }
             self.borderFadedFor = nil
+            self.refreshBorderHoles()          // follow the order as the focus change lands
         }
     }
 
@@ -1961,21 +1964,48 @@ final class WindowManager {
     }
 
     /// A floating window moved, resized or changed places: recut the border,
-    /// now and once more 50 ms after the last change (the app reports a move
-    /// before the WindowServer has the new frame).
+    /// now and again 50 and 200 ms after the last change: the app reports a
+    /// move before the WindowServer has the new frame, and a focus change or
+    /// click reorders the windows a moment after it's made. (Each recut is one
+    /// window-list read, ~1 ms, and redraws only if the cut changed.)
+    /// Whatever keep_floating_on_top says, the border never shows over a
+    /// floating window that's in front of the focused one.
     private func refreshBorderHoles() {
         recutBorder()
-        holesSettle?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.recutBorder() }
-        holesSettle = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        for w in holesSettle { w.cancel() }
+        holesSettle = [0.05, 0.2].map { delay in
+            let work = DispatchWorkItem { [weak self] in self?.recutBorder() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            return work
+        }
     }
-    private var holesSettle: DispatchWorkItem?
+    private var holesSettle: [DispatchWorkItem] = []
 
     private func recutBorder() {
         guard let border, let f = focused, borderFadedFor == nil, let drawn = borderDrawnAt else { return }
         border.setHoles(borderHoles(for: f, around: drawn))
+        watchHoles()
     }
+
+    /// Some reorderings send no event at all (an app bringing its window
+    /// forward on its own). While a floating window overlaps the focused
+    /// window's border, recheck the cut every 250 ms; otherwise nothing runs.
+    private func watchHoles() {
+        guard holesWatch == nil, let f = focused, let m = windows[f], let drawn = borderDrawnAt else { return }
+        let reach = drawn.insetBy(dx: -20, dy: -20)
+        let near = windows.contains { wid, w in
+            wid != f && w.floating && w.display == m.display && isShowing(w) && (SkyLight.bounds(wid)?.intersects(reach) ?? false)
+        }
+        guard near else { return }
+        holesWatch = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.holesWatch = nil
+                self.recutBorder()
+            }
+        }
+    }
+    private var holesWatch: Timer?
 
     /// Another app's floating window showing on `display`? Then a tile is
     /// focused without being raised (tiles don't overlap; raising one would

@@ -192,6 +192,9 @@ func startCommandPoller() {
                     case "close":
                         guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
                         windows[i].close(); emit("CLOSED idx=\(i) t=\(nowNS())")
+                    case "front":   // bring a window forward on its own, without activating (no event to Miter)
+                        guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
+                        windows[i].orderFrontRegardless(); emit("FRONT idx=\(i) t=\(nowNS())")
                     case "axhide":
                         app.hideFromAX = true; emit("AXHIDDEN t=\(nowNS())")
                     case "axshow":
