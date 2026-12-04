@@ -4,7 +4,7 @@ import CoreGraphics; import Foundation
 func list() -> [[String: Any]] { CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]] }
 func b(_ w: [String: Any]) -> CGRect { CGRect(dictionaryRepresentation: w[kCGWindowBounds as String] as! CFDictionary)! }
 func border(_ l: [[String: Any]]) -> ([String: Any])? {
-    l.first { ($0[kCGWindowOwnerName as String] as? String) == "miter" && ($0[kCGWindowLayer as String] as? Int) == 1 }
+    l.first { (($0[kCGWindowOwnerName as String] as? String)?.lowercased() == "miter") && ($0[kCGWindowLayer as String] as? Int) == 1 }
 }
 let a = CommandLine.arguments
 if a[1] == "snap" {

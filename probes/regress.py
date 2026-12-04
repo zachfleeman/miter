@@ -41,7 +41,7 @@ def frames():
     out = {}
     for line in wm("list").splitlines():
         wid, pid, owner, x, y, w, h = line.split()
-        if owner == "miter": continue          # the border and covers are ours
+        if owner.lower() == "miter": continue          # the border and covers are ours
         out[int(wid)] = (int(x), int(y), int(w), int(h))
     return out
 
@@ -189,7 +189,7 @@ def main():
     def border_frame():
         own = os.getpid()
         out = run("swift", "-e", "import CoreGraphics; for w in (CGWindowListCopyWindowInfo([.optionOnScreenOnly], "
-                  "kCGNullWindowID) as! [[String:Any]]) where (w[kCGWindowOwnerName as String] as? String) == \"miter\" "
+                  "kCGNullWindowID) as! [[String:Any]]) where (w[kCGWindowOwnerName as String] as? String)?.lowercased() == \"miter\" "
                   "&& (w[kCGWindowLayer as String] as? Int) == 1 { let b = w[kCGWindowBounds as String] as! [String:Any]; "
                   "print(b[\"X\"]!, b[\"Y\"]!, b[\"Width\"]!, b[\"Height\"]!) }")
         rows = [tuple(int(float(v)) for v in l.split()) for l in out.splitlines() if l.strip()]
