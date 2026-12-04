@@ -55,6 +55,8 @@ struct Config {
     var animationCurve = CubicBezier.easeOutQuint
     /// Initial master width for master-stack.
     var masterRatio = 0.55
+    /// Menu bar: workspaces 1…N always shown (0: only those with windows).
+    var menuBarPersistent = 0
     /// [keys] and rules as written, so editors keep fields Miter doesn't use.
     var rawKeys: [(combo: String, value: TOMLValue)] = []
     var rawAppRules: [TOMLValue] = []
@@ -138,6 +140,8 @@ struct Config {
                 } else {
                     c.unsupported.append("animation_curve = \(describe(value))")
                 }
+            case ("settings.ui.menu_bar", "persistent_workspaces"):
+                c.menuBarPersistent = clamp(value.number, 0...20) ?? c.menuBarPersistent
             case ("settings.layout", "master_ratio"):
                 c.masterRatio = min(0.9, max(0.1, value.number ?? c.masterRatio))
             case ("settings.layout.stack", "stack_offset"):

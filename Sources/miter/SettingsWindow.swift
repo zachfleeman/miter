@@ -449,6 +449,11 @@ private struct WorkspacesPane: View {
                     Text("Switching to the workspace that's showing goes back to the previous one.")
                 }
                 Toggle("Next and previous wrap around", isOn: model.bool("virtual_workspaces", "prevent_wrapping", \.wrapWorkspaces, inverted: true))
+                Stepper(value: Binding(get: { c.menuBarPersistent },
+                                       set: { model.set("settings.ui.menu_bar", "persistent_workspaces", .number(Double($0))) }), in: 0...10) {
+                    Text(c.menuBarPersistent == 0 ? "Menu bar: workspaces with windows" : "Menu bar: always show 1–\(c.menuBarPersistent)")
+                    Text("Plus any other workspace with windows. Empty ones are dimmed.")
+                }
             }
             Section {
                 ForEach(0..<c.workspaceCount, id: \.self) { i in

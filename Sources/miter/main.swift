@@ -121,10 +121,11 @@ let bar = statusBar ?? StatusBar()
 statusBar = bar
 bar.setTiling(true)
 manager.onTilingChanged = { bar.setTiling($0) }
+bar.persistent = config.menuBarPersistent
 manager.onWorkspacesChanged = { bar.show(active: $0, occupied: $1) }
 let keys = Hotkeys(bindings: config.bindings)
 hotkeys = keys
-manager.onConfigReload = { keys.update($0.bindings); SettingsWindow.shared.refresh($0) }
+manager.onConfigReload = { keys.update($0.bindings); bar.persistent = $0.menuBarPersistent; SettingsWindow.shared.refresh($0) }
 manager.onOpenSettings = { SettingsWindow.shared.show(config: manager.config) }
 manager.onCloseSettings = { SettingsWindow.shared.close() }
 manager.onKey = { args in

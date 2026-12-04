@@ -52,7 +52,8 @@ the file is watched, so edits made in an editor apply as soon as they're
 saved (`hot_reload`). `miter ctl set <section> <key> <value>` does the same
 from a shell. Key bindings and rules are edited in the file.
 
-Settings: `focus_follows_mouse` (default false),
+Settings: `focus_follows_mouse` (default false), `[settings.ui.menu_bar] persistent_workspaces = N`
+(miter: workspaces 1–N always in the menu bar; default 0, only those with windows),
 `animate`, `animation_duration`, inner/outer
 gaps, `stack_offset`, `[settings.border]` (`enabled`, `width`, `radius`),
 `default_workspace_count`, `workspace_names`, `workspace_auto_back_and_forth`,

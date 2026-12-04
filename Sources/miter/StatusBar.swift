@@ -5,6 +5,8 @@ import AppKit
 final class StatusBar: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var last: (active: Int, occupied: [Int])?
+    /// Workspaces 1…N always shown, empty or not.
+    var persistent = 0 { didSet { if persistent != oldValue, let l = last { last = nil; show(active: l.active, occupied: l.occupied) } } }
 
     /// Starts showing the glyph (not tiling yet); `setTiling(true)` switches to the numbers.
     override init() {
@@ -43,14 +45,15 @@ final class StatusBar: NSObject {
         guard item.button?.image == nil else { return }       // not tiling: the glyph stays
         if let last, last.active == active, last.occupied == occupied { return }
         last = (active, occupied)
-        let shown = Set(occupied).union([active]).sorted()
+        let shown = Set(occupied).union([active]).union(0..<persistent).sorted()
+        let full = Set(occupied)
         let title = NSMutableAttributedString()
         for (n, i) in shown.enumerated() {
             if n > 0 { title.append(NSAttributedString(string: " ")) }
             let isActive = i == active
             title.append(NSAttributedString(string: "\(i + 1)", attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: isActive ? .bold : .regular),
-                .foregroundColor: isActive ? NSColor.labelColor : NSColor.secondaryLabelColor,
+                .foregroundColor: isActive ? NSColor.labelColor : full.contains(i) ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
             ]))
         }
         item.button?.attributedTitle = title
