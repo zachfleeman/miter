@@ -20,6 +20,7 @@ APP=build/Miter.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # scripts/make-icon.swift draws it
+cp Resources/default-config.toml "$APP/Contents/Resources/default-config.toml"   # written on first run
 cp "$BIN" "$APP/Contents/MacOS/miter"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

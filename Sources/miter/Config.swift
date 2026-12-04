@@ -82,7 +82,17 @@ struct Config {
         return !FileManager.default.fileExists(atPath: new) && FileManager.default.fileExists(atPath: old) ? old : new
     }()
 
+    /// The default config shipped in Miter.app (Resources/default-config.toml).
+    static var bundledDefault: String? {
+        Bundle.main.url(forResource: "default-config", withExtension: "toml").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+    }
+
     static func load(path: String = defaultPath, fallbackMod: CGEventFlags) -> Config {
+        // First run: start from the shipped defaults, as a file, so Settings and edits see them.
+        if !FileManager.default.fileExists(atPath: path), let text = bundledDefault {
+            try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            if (try? text.write(toFile: path, atomically: true, encoding: .utf8)) != nil { print("wrote the default config to \(path)") }
+        }
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
             var c = Config()
             c.file = path

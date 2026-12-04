@@ -1,0 +1,183 @@
+# Miter config (rift's format; a rift config works here too).
+# Written on first run; edit it, or use the menu bar › Settings… (it edits this file,
+# keeping your comments). "Meta" is Cmd, "Alt" is Option. Workspace numbers are 0-based.
+
+[settings]
+animate = true
+animation_duration = 0.303
+focus_follows_mouse = false
+hot_reload = true
+
+[settings.border]
+# Omarchy's active-window border (cyan → green).
+enabled = true
+width = 2
+radius = 12
+
+[settings.layout.stack]
+stack_offset = 30.0
+
+[settings.layout.gaps.outer]
+top = 8
+left = 8
+bottom = 8
+right = 8
+
+[settings.layout.gaps.inner]
+horizontal = 8
+vertical = 8
+
+[settings.ui.menu_bar]
+# Workspaces 1-5 always shown in the menu bar (click one to switch there).
+persistent_workspaces = 5
+
+[virtual_workspaces]
+default_workspace_count = 10
+workspace_auto_back_and_forth = false
+prevent_wrapping = false
+workspace_names = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+workspace_rules = []
+app_rules = [
+  { app_id = "com.apple.finder", title_regex = "^Copy$", floating = true },
+  { app_id = "com.apple.systempreferences", floating = true },
+  { app_name = "System Settings", floating = true },
+  { app_id = "com.apple.calculator", floating = true },
+  { ax_role = "AXDialog", floating = true },
+  { ax_subrole = "AXDialog", floating = true },
+  { ax_subrole = "AXSystemDialog", floating = true },
+]
+
+[keys]
+# Focus windows (Option + Vim directions).
+"Alt + H" = { move_focus = "left" }
+"Alt + J" = { move_focus = "down" }
+"Alt + K" = { move_focus = "up" }
+"Alt + L" = { move_focus = "right" }
+
+# Move windows (Option + Shift + Vim directions or arrows).
+"Alt + Shift + H" = { move_node = "left" }
+"Alt + Shift + J" = { move_node = "down" }
+"Alt + Shift + K" = { move_node = "up" }
+"Alt + Shift + L" = { move_node = "right" }
+"Alt + Shift + Left" = { move_node = "left" }
+"Alt + Shift + Down" = { move_node = "down" }
+"Alt + Shift + Up" = { move_node = "up" }
+"Alt + Shift + Right" = { move_node = "right" }
+
+# Close and layout.
+"Meta + W" = "close_window"
+"Meta + J" = "toggle_orientation"
+"Meta + Ctrl + F" = "toggle_fullscreen_within_gaps"
+"Meta + G" = "toggle_stack"
+"Meta + Alt + G" = "unjoin_windows"
+"Meta + Alt + Shift + F" = "toggle_fullscreen"
+"Meta + Alt + L" = "toggle_stack"
+
+# Resize.
+"Alt + Minus" = { resize_window_by = { amount = -50.0 } }
+"Alt + Equal" = { resize_window_by = { amount = 50.0 } }
+"Meta + Minus" = { resize_window_grow = "horizontal" }
+"Meta + Equal" = { resize_window_shrink = "horizontal" }
+"Meta + Shift + Minus" = { resize_window_shrink = "vertical" }
+"Meta + Shift + Equal" = { resize_window_grow = "vertical" }
+"Meta + Alt + Minus" = { resize_window_by = { amount = 25.0 } }
+"Meta + Alt + Equal" = { resize_window_by = { amount = -25.0 } }
+"Meta + Ctrl + Minus" = { resize_window_by = { amount = 100.0 } }
+"Meta + Ctrl + Equal" = { resize_window_by = { amount = -100.0 } }
+
+# Switch workspaces.
+"Meta + 1" = { switch_to_workspace = 0 }
+"Meta + 2" = { switch_to_workspace = 1 }
+"Meta + 3" = { switch_to_workspace = 2 }
+"Meta + 4" = { switch_to_workspace = 3 }
+"Meta + 5" = { switch_to_workspace = 4 }
+"Meta + 6" = { switch_to_workspace = 5 }
+"Meta + 7" = { switch_to_workspace = 6 }
+"Meta + 8" = { switch_to_workspace = 7 }
+"Meta + 9" = { switch_to_workspace = 8 }
+"Meta + 0" = { switch_to_workspace = 9 }
+
+# Move the focused window to a workspace and follow it.
+"Meta + Shift + 1" = { move_window_to_workspace = { workspace = 0, follow = true } }
+"Meta + Shift + 2" = { move_window_to_workspace = { workspace = 1, follow = true } }
+"Meta + Shift + 3" = { move_window_to_workspace = { workspace = 2, follow = true } }
+"Meta + Shift + 4" = { move_window_to_workspace = { workspace = 3, follow = true } }
+"Meta + Shift + 5" = { move_window_to_workspace = { workspace = 4, follow = true } }
+"Meta + Shift + 6" = { move_window_to_workspace = { workspace = 5, follow = true } }
+"Meta + Shift + 7" = { move_window_to_workspace = { workspace = 6, follow = true } }
+"Meta + Shift + 8" = { move_window_to_workspace = { workspace = 7, follow = true } }
+"Meta + Shift + 9" = { move_window_to_workspace = { workspace = 8, follow = true } }
+"Meta + Shift + 0" = { move_window_to_workspace = { workspace = 9, follow = true } }
+
+# Move to a workspace without following it.
+"Meta + Shift + Alt + 1" = { move_window_to_workspace = { workspace = 0, follow = false } }
+"Meta + Shift + Alt + 2" = { move_window_to_workspace = { workspace = 1, follow = false } }
+"Meta + Shift + Alt + 3" = { move_window_to_workspace = { workspace = 2, follow = false } }
+"Meta + Shift + Alt + 4" = { move_window_to_workspace = { workspace = 3, follow = false } }
+"Meta + Shift + Alt + 5" = { move_window_to_workspace = { workspace = 4, follow = false } }
+"Meta + Shift + Alt + 6" = { move_window_to_workspace = { workspace = 5, follow = false } }
+"Meta + Shift + Alt + 7" = { move_window_to_workspace = { workspace = 6, follow = false } }
+"Meta + Shift + Alt + 8" = { move_window_to_workspace = { workspace = 7, follow = false } }
+"Meta + Shift + Alt + 9" = { move_window_to_workspace = { workspace = 8, follow = false } }
+"Meta + Shift + Alt + 0" = { move_window_to_workspace = { workspace = 9, follow = false } }
+
+# Workspace navigation.
+"Meta + BracketLeft" = "prev_workspace"
+"Meta + BracketRight" = "next_workspace"
+"Meta + Tab" = { next_workspace = true }
+"Meta + Shift + Tab" = { prev_workspace = true }
+"Meta + Ctrl + Tab" = "switch_to_last_workspace"
+"Alt + Tab" = "next_window"
+"Alt + Shift + Tab" = "prev_window"
+
+# Directional focus and swapping (Omarchy).
+"Meta + Left" = { move_focus = "left" }
+"Meta + Down" = { move_focus = "down" }
+"Meta + Up" = { move_focus = "up" }
+"Meta + Right" = { move_focus = "right" }
+"Meta + Shift + Left" = { move_node = "left" }
+"Meta + Shift + Down" = { move_node = "down" }
+"Meta + Shift + Up" = { move_node = "up" }
+"Meta + Shift + Right" = { move_node = "right" }
+
+# Grouping (stacks) and moving within them.
+"Meta + Alt + Left" = { join_window = "left" }
+"Meta + Alt + Down" = { join_window = "down" }
+"Meta + Alt + Up" = { join_window = "up" }
+"Meta + Alt + Right" = { join_window = "right" }
+"Meta + Alt + Tab" = "next_window"
+"Meta + Alt + Shift + Tab" = "prev_window"
+"Meta + Ctrl + Left" = "prev_window"
+"Meta + Ctrl + Right" = "next_window"
+
+# Displays.
+"Ctrl + Alt + Tab" = { focus_display = "right" }
+"Ctrl + Alt + Shift + Tab" = { focus_display = "left" }
+
+# New windows: Miter presses the app's File › New Window (launching it if needed).
+# For Ghostty: "Meta + Enter" = { new_window = { app = "com.mitchellh.ghostty" } }
+"Meta + Enter" = { new_window = { app = "com.apple.Terminal" } }
+"Meta + Shift + B" = { new_window = "default_browser" }
+"Meta + Shift + F" = { new_window = { app = "com.apple.finder", item = "New Finder Window" } }
+"Meta + Shift + M" = { new_window = { app = "com.apple.Music" } }
+
+# More.
+"Alt + Ctrl + Escape" = "reload_config"
+"Alt + Ctrl + R" = "unjoin_windows"
+"Alt + Ctrl + F" = "toggle_fullscreen"
+"Alt + Ctrl + T" = "toggle_window_floating"
+"Meta + Shift + Space" = "toggle_focus_floating"   # tiles ↔ floating windows
+"Alt + Ctrl + Shift + H" = { join_window = "left" }
+"Alt + Ctrl + Shift + J" = { join_window = "down" }
+"Alt + Ctrl + Shift + K" = { join_window = "up" }
+"Alt + Ctrl + Shift + L" = { join_window = "right" }
+
+# Swallow macOS's Hide (Cmd+H, Cmd+Option+H): hidden windows leave the tiling.
+"Meta + H" = { exec = ["/usr/bin/true"] }
+"Meta + Alt + H" = { exec = ["/usr/bin/true"] }
+
+# Scratchpad and layout cycling. Off by default: Omarchy's keys (Super+S, Super+Alt+S,
+# Super+L) would take Save and the browser's address bar. Pick keys you don't use.
+# "Meta + Alt + S" = "toggle_scratchpad"
+# "Meta + Ctrl + S" = "move_to_scratchpad"
+# "Meta + Ctrl + L" = "cycle_layout"
