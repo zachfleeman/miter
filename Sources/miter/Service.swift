@@ -48,7 +48,7 @@ enum Service {
     }
 
     private static func install() -> Int32 {
-        guard let exe = Bundle.main.executablePath, exe.contains(".app/Contents/MacOS/") else {
+        guard let exe = realExecutablePath(), exe.contains(".app/Contents/MacOS/") else {
             print("run this from the app bundle (build it with scripts/bundle.sh), so the "
                 + "Accessibility permission belongs to Miter.app")
             return 1
@@ -89,4 +89,15 @@ enum Service {
         p.waitUntilExit()
         return p.terminationStatus
     }
+}
+
+/// This process's executable with links resolved (Homebrew runs `miter` through a link
+/// in its bin directory; the login item must point inside Miter.app).
+func realExecutablePath() -> String? {
+    var size: UInt32 = 0
+    _NSGetExecutablePath(nil, &size)
+    var buf = [CChar](repeating: 0, count: Int(size))
+    guard _NSGetExecutablePath(&buf, &size) == 0, let real = realpath(buf, nil) else { return nil }
+    defer { free(real) }
+    return String(cString: real)
 }
