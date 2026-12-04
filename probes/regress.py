@@ -59,7 +59,7 @@ def parked(f):
         if vw > 45 and vh > 40: return False
     return True
 
-def start_daemon(): return daemon.start(LOG)
+def start_daemon(): return daemon.start(LOG, workspace=None)   # uses its own workspaces (W1-W3)
 def stop_daemon(): daemon.stop()
 
 def helper(count, cmdfile, logfile, extra=()):
