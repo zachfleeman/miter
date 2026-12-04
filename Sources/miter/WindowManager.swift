@@ -1942,6 +1942,7 @@ final class WindowManager {
     private func dump() {
         print("focused: \(focused.map(String.init) ?? "none")")
         if let border { print(border.debugSummary) }
+        print(Hotkeys.deliverySummary)
         for d in displays {
             let set = spaces[d.id]
             print("display \(d.id) \(fmt(d.visible))  workspace \((set?.active ?? 0) + 1)\(zoomed[d.id].map { "  zoomed: \($0)" } ?? "")")

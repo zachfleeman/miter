@@ -110,8 +110,17 @@ observer sees the result. miter animation off; rift's config has
 | Idle CPU / wakeups (20 s) | 0 % / 1 | 0 % / 0 | 0 % / 6 |
 | Idle memory (top footprint) | **11 MB** (15 MB with the border on) | 18 MB | 23 MB |
 
-- ~14 ms of every number is macOS delivering a posted key to *any* event tap
-  (session or HID level alike), so it applies equally to all three.
+- (Corrected 2026-12-03.) An earlier note said ~14 ms of every number was
+  macOS delivering a posted key to the event tap. Measured from the key
+  event's own timestamp (uptime ns) to its arrival in Miter's tap, posted
+  keys arrive in 0.1 ms median (p90 0.3). The time is in the focus work and
+  the app's response. `miter ctl dump` keeps the same numbers for hardware
+  keys.
+- Focus key-to-focus is ~13 ms (2026-12-03). On the app's queue, making the
+  target its app's main window (AXMain) costs ~0.8 ms and the make-key call
+  ~6.9 ms. The no-raise route for switching within one app (key-change
+  events with an 8 ms gap) measured ~35 ms, so it's only used when another
+  app's floating window is on the display.
 - Workspace switching is a tie with rift. It got there by running the focus
   call after the windows' moves (it blocks ~17 ms on the app's queue) and by
   reading each app's AXEnhancedUserInterface once instead of every batch.

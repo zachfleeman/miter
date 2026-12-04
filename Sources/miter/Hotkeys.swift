@@ -47,6 +47,29 @@ final class Hotkeys {
     }
 
     /// Returns true to swallow the event.
+    /// How late bound keys reach the tap: from the event's own timestamp
+    /// (uptime nanoseconds, when the key happened) to now. Hardware and posted
+    /// (synthetic) keys kept apart; `miter ctl dump` shows both.
+    nonisolated(unsafe) static var delivery: (hardware: [Double], posted: [Double]) = ([], [])
+
+    static func recordDelivery(_ stamp: CGEventTimestamp, posted: Bool) {
+        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        guard now >= stamp else { return }
+        let ms = Double(now - stamp) / 1e6
+        guard ms < 1000 else { return }
+        if posted { delivery.posted = Array((delivery.posted + [ms]).suffix(200)) }
+        else { delivery.hardware = Array((delivery.hardware + [ms]).suffix(200)) }
+    }
+
+    static var deliverySummary: String {
+        func stats(_ xs: [Double]) -> String {
+            guard !xs.isEmpty else { return "none yet" }
+            let s = xs.sorted()
+            return String(format: "median %.1f ms, p90 %.1f ms (n=%d)", s[s.count / 2], s[min(s.count - 1, s.count * 9 / 10)], s.count)
+        }
+        return "key delivery to the tap: hardware \(stats(delivery.hardware)); posted \(stats(delivery.posted))"
+    }
+
     fileprivate func handleKey(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let keyTap { CGEvent.tapEnable(tap: keyTap, enable: true) }
@@ -57,6 +80,7 @@ final class Hotkeys {
         let mods = event.flags.intersection(Hotkeys.relevant)
         guard let b = bindings.first(where: { $0.key == key && $0.mods == mods }) else { return false }
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if !isRepeat { Hotkeys.recordDelivery(event.timestamp, posted: event.getIntegerValueField(.eventSourceUnixProcessID) != 0) }
         if !isRepeat || b.repeats { manager.run(b.command) }
         return true
     }
