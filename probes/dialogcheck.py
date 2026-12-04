@@ -45,6 +45,16 @@ try:
         o = order()
         check(f"focus another app's tile (#{i + 1}): the panel stays in front of it, and open",
               p in o and t in o and o.index(p) < o.index(t), f"order {o[:4]}")
+    # Clicking into the tile that already has focus raises it with no focus
+    # change (no notification): the panel must still come back in front.
+    tf = {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in daemon.wmtool("list").splitlines()}[t]
+    pf = {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in daemon.wmtool("list").splitlines()}[p]
+    spot = next(((x, y) for x in range(tf[0] + 200, tf[0] + tf[2] - 40, 60) for y in range(tf[1] + 80, tf[1] + tf[3] - 40, 60)   # clear of the title-bar buttons
+                 if not (pf[0] - 10 <= x <= pf[0] + pf[2] + 10 and pf[1] - 10 <= y <= pf[1] + pf[3] + 10)), None)
+    for i in range(3):
+        daemon.wmtool("click", *spot); time.sleep(0.6)
+        o = order()
+        check(f"click into the focused tile (#{i + 1}): the panel comes back in front", o.index(p) < o.index(t), f"order {o[:4]}")
     open(bcmd, "a").write("closepanel\n")
     check("closing the panel removes it", wait(lambda: re.search(rf"- window {p}\b", log()) is not None, 3))
     # A window with the AXDialog subrole (what Xcode's file picker reports)

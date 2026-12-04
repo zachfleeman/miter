@@ -936,6 +936,10 @@ final class WindowManager {
     }
 
     func mouseUp(at p: CGPoint) {
+        // A click raises the window under it even when focus doesn't change
+        // (clicking into the window that already has it), which sends no
+        // notification: put floating windows it covered back in front.
+        if dragging.isEmpty, let f = focused, let m = windows[f], !m.floating { raiseFloating(on: m.display) }
         // Once the drop is handled (a tiled window animates into place first,
         // and the border comes back when it lands), fade the border back in.
         let released = borderDragHold != nil
