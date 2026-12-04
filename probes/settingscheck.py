@@ -104,13 +104,15 @@ try:
     check("border back on: one border window, around the focused window",
           len(border_windows()) == 1 and border.startswith("border: around"), border)
 
-    def menubar():
+    def menubar():                   # the shown title, e.g. "1 2 3 4 5 7"
         daemon.ctl("dump"); time.sleep(0.3)
-        return [l for l in log().splitlines() if l.startswith("menu bar:")][-1]
+        line = [l for l in log().splitlines() if l.startswith("menu bar:")][-1]
+        m = re.search(r'"([^"]*)"', line)
+        return m[1] if m else line
     daemon.ctl("set", "settings.ui.menu_bar", "persistent_workspaces", "5"); time.sleep(0.8)
-    check("menu bar: workspaces 1-5 always shown, plus the active one (7)", menubar().endswith('"1 2 3 4 5 7"'), menubar())
+    check("menu bar: workspaces 1-5 always shown, plus the active one (7)", menubar() == "1 2 3 4 5 7", menubar())
     daemon.ctl("set", "settings.ui.menu_bar", "persistent_workspaces", "0"); time.sleep(0.8)
-    check("...0: back to workspaces with windows only", "1 2 3 4 5" not in menubar() and "7" in menubar(), menubar())
+    check("...0: back to workspaces with windows only", not menubar().startswith("1 2 3 4 5 ") and menubar().endswith("7"), menubar())
 
     # App rules, through the rules editor's save/delete (ctl rule).
     def rules():

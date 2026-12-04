@@ -36,6 +36,24 @@ TEST_WORKSPACE = 9
 USER_CONFIG = os.path.expanduser("~/.config/miter/config.toml")
 # Settings the tests rely on, whatever the user's config says.
 TEST_SETTINGS = {}
+# The same, in other sections: (section, key) -> value. The border checks need it on.
+TEST_SECTION_SETTINGS = {("settings.border", "enabled"): "true"}
+
+
+def set_in_section(text, section, key, value):
+    """`text` with `key = value` in [section] (replaced, or added at the section's top)."""
+    lines = text.split("\n")
+    try:
+        start = next(i for i, l in enumerate(lines) if l.strip() == f"[{section}]")
+    except StopIteration:
+        return text.rstrip("\n") + f"\n\n[{section}]\n{key} = {value}\n"
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
+    for i in range(start + 1, end):
+        if re.match(rf"\s*{re.escape(key)}\s*=", lines[i]):
+            lines[i] = f"{key} = {value}"
+            return "\n".join(lines)
+    lines.insert(start + 1, f"{key} = {value}")
+    return "\n".join(lines)
 
 
 def test_config(log, settings):
@@ -48,6 +66,8 @@ def test_config(log, settings):
         text, n = re.subn(rf"(?m)^{re.escape(k)}\s*=.*$", line, text)
         if not n:
             text = text.replace("[settings]\n", f"[settings]\n{line}\n", 1)
+    for (section, k), v in TEST_SECTION_SETTINGS.items():
+        text = set_in_section(text, section, k, v)
     path = os.path.join(os.path.dirname(os.path.abspath(log)), "test-config.toml")
     open(path, "w").write(text)
     return path
