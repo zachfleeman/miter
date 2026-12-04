@@ -1,0 +1,105 @@
+import Testing
+@testable import ConfigText
+
+private let sample = """
+# Miter config — a rift config, with comments to keep.
+
+[settings]
+animate = true
+focus_follows_mouse = false   # pointer doesn't move focus
+# Miter only
+keep_floating_on_top = false
+mouse_follows_focus = false
+run_on_start = [
+  "one",   # a comment in an array
+  "two",
+]
+hot_reload = true
+
+[settings.border]
+enabled = true
+width = 2
+
+[settings.layout.gaps.outer]
+top = 8
+left = 8
+
+[keys]
+"Meta + W" = "close_window"
+"Meta + Shift + Space" = "toggle_focus_floating"   # tiles ↔ floating
+"""
+
+private func value(_ text: String, _ section: String, _ key: String) throws -> TOMLValue? {
+    var p = TOMLParser(text)
+    return try p.parse().last { $0.section == section && $0.key == key }?.value
+}
+
+@Test func replacesInPlaceKeepingEverythingElse() throws {
+    let out = TOMLEdit.set(sample, section: "settings", key: "focus_follows_mouse", to: .bool(true))
+    #expect(try value(out, "settings", "focus_follows_mouse") == .bool(true))
+    #expect(out.contains("focus_follows_mouse = true # pointer doesn't move focus"))
+    // Only that line changed.
+    let a = sample.components(separatedBy: "\n"), b = out.components(separatedBy: "\n")
+    #expect(a.count == b.count)
+    #expect(zip(a, b).filter { $0 != $1 }.count == 1)
+}
+
+@Test func sameKeyInAnotherSectionIsLeftAlone() throws {
+    let out = TOMLEdit.set(sample, section: "settings.border", key: "enabled", to: .bool(false))
+    #expect(try value(out, "settings.border", "enabled") == .bool(false))
+    #expect(try value(out, "settings", "animate") == .bool(true))
+}
+
+@Test func numbersAreWrittenAsTheFileWritesThem() throws {
+    var out = TOMLEdit.set(sample, section: "settings.border", key: "width", to: .number(4))
+    #expect(out.contains("\nwidth = 4\n"))
+    out = TOMLEdit.set(out, section: "settings", key: "animation_duration", to: .number(0.25))
+    #expect(out.contains("animation_duration = 0.25"))
+    #expect(try value(out, "settings", "animation_duration") == .number(0.25))
+}
+
+@Test func missingKeyGoesAtTheEndOfItsSection() throws {
+    let out = TOMLEdit.set(sample, section: "settings.layout.gaps.outer", key: "bottom", to: .number(12))
+    #expect(try value(out, "settings.layout.gaps.outer", "bottom") == .number(12))
+    #expect(out.contains("left = 8\nbottom = 12\n\n[keys]"))
+}
+
+@Test func missingSectionIsAddedAtTheEnd() throws {
+    let out = TOMLEdit.set(sample, section: "virtual_workspaces", key: "default_workspace_count", to: .number(6))
+    #expect(try value(out, "virtual_workspaces", "default_workspace_count") == .number(6))
+    #expect(out.hasPrefix(sample))
+    #expect(try value(out, "keys", "Meta + W") == .string("close_window"))
+}
+
+@Test func multiLineArrayIsReplacedWhole() throws {
+    let out = TOMLEdit.set(sample, section: "settings", key: "run_on_start", to: .strings(["a \"quoted\" name"]))
+    #expect(try value(out, "settings", "run_on_start") == .array([.string("a \"quoted\" name")]))
+    #expect(!out.contains("\"two\""))
+    #expect(try value(out, "settings", "hot_reload") == .bool(true))      // the next key survived
+}
+
+@Test func keysInsideAMultiLineArrayAreNotMatched() throws {
+    let text = "[s]\nlist = [\n  \"x = 1\",\n]\nx = 2\n"
+    let out = TOMLEdit.set(text, section: "s", key: "x", to: .number(3))
+    #expect(try value(out, "s", "x") == .number(3))
+    #expect(try value(out, "s", "list") == .array([.string("x = 1")]))
+}
+
+@Test func quotedKeysAndHashesInStrings() throws {
+    let out = TOMLEdit.set(sample, section: "keys", key: "Meta + Shift + Space", to: .string("toggle_window_floating"))
+    #expect(try value(out, "keys", "Meta + Shift + Space") == .string("toggle_window_floating"))
+    #expect(out.contains("# tiles ↔ floating"))
+    let hashy = TOMLEdit.set("[s]\nname = \"a # b\"  # real\n", section: "s", key: "name", to: .string("c"))
+    #expect(hashy == "[s]\nname = \"c\" # real\n")
+}
+
+@Test func emptyFile() throws {
+    let out = TOMLEdit.set("", section: "settings", key: "animate", to: .bool(false))
+    #expect(try value(out, "settings", "animate") == .bool(false))
+}
+
+@Test func valueFromCommandLine() {
+    #expect(TOMLEdit.Value(parsing: "true") == .bool(true))
+    #expect(TOMLEdit.Value(parsing: "12") == .number(12))
+    #expect(TOMLEdit.Value(parsing: "bsp") == .string("bsp"))
+}

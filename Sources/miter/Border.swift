@@ -42,12 +42,19 @@ final class Border {
         v.layer?.addSublayer(gradient)
     }
 
+    /// Take the border window away for good (the border settings changed).
+    func close() {
+        window.orderOut(nil)
+        window.close()
+    }
+
     /// Outline `frame` (AX coordinates) at once, minus `holes` (AX frames of
     /// windows in front of it); nil hides at once.
     func show(around frame: CGRect?, holes: [CGRect] = []) {
-        guard let frame else { setAlpha(0, over: 0); return }
+        guard let frame else { setAlpha(0, over: 0); hidden = true; return }
         place(frame, holes: holes)
         setAlpha(1, over: 0)
+        hidden = false
     }
 
     /// New holes for the outline where it is (a floating window moved).
@@ -65,12 +72,14 @@ final class Border {
         setAlpha(0, over: 0)
         place(frame, holes: holes)
         setAlpha(1, over: seconds)
+        hidden = false
     }
 
     /// For `miter ctl dump`: the holes, and a self-check of the cut outline:
     /// points sampled along the ring every 3 px must be drawn outside the
     /// holes and cut inside them (well inside, past their rounded corners).
     var debugSummary: String {
+        if hidden { return "border: hidden" }
         guard let frame = placed, let path = mask.path else { return "border: not placed" }
         let outer = frame.insetBy(dx: -width, dy: -width)
         let b = CGRect(origin: .zero, size: outer.size)
@@ -93,6 +102,7 @@ final class Border {
     }
 
     private var placed: CGRect?
+    private var hidden = false
     private var placedHoles: [CGRect] = []
     /// macOS windows' corner radius (Tahoe), for the cut-outs.
     private static let windowCorner: CGFloat = 12

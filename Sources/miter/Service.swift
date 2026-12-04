@@ -10,6 +10,16 @@ enum Service {
     static var logPath: String { NSString(string: "~/Library/Logs/miter.log").expandingTildeInPath }
     static var domain: String { "gui/\(getuid())" }
 
+    /// Is the login item set up (Settings › Start Miter at login)?
+    static var installed: Bool { FileManager.default.fileExists(atPath: plistPath) }
+
+    /// The settings window's switch. Turning it off removes the login item but
+    /// leaves this Miter running (no bootout, which would stop it now).
+    @MainActor static func setStartAtLogin(_ on: Bool) -> Bool {
+        if on { return installed || install() == 0 }
+        do { if installed { try FileManager.default.removeItem(atPath: plistPath) }; return true } catch { return false }
+    }
+
     static func run(_ args: [String]) -> Int32 {
         switch args.first {
         case "install": return install()

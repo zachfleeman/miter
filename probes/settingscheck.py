@@ -1,0 +1,109 @@
+"""Settings, through the window and through the file. On the harness's copy
+of the config only (never the user's file):
+- `ctl set` (the settings window's write path) rewrites just that line,
+  keeping comments, and the change applies;
+- an edit to the file by hand applies within a second (the watcher);
+- border settings rebuild the border, leaving exactly one border window;
+- the settings window opens unmanaged, the border steps aside while it's up
+  and comes back when it closes.
+Test windows only. Run under `caffeinate -di`.
+"""
+import os, re, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import daemon
+
+TMP = tempfile.mkdtemp(); LOG = f"{TMP}/daemon.log"
+CONF = f"{TMP}/test-config.toml"
+results = []
+def check(name, ok, detail=""):
+    results.append((name, bool(ok))); print(f"  {'PASS' if ok else 'FAIL'}  {name}  {detail}", flush=True)
+def log(): return open(LOG).read()
+def wait(cond, secs=3.0):
+    end = time.time() + secs
+    while time.time() < end:
+        if cond(): return True
+        time.sleep(0.1)
+    return bool(cond())
+def dump():
+    daemon.ctl("dump"); time.sleep(0.3)
+    lines = log().splitlines()
+    cfg = [l for l in lines if l.startswith("config: ")][-1]
+    border = [l for l in lines if l.startswith("border:")][-1]
+    return cfg, border
+def miter_pid():
+    return int(subprocess.run(["pgrep", "-f", re.escape(daemon.BIN)], capture_output=True, text=True).stdout.split()[0])
+def owned():
+    return [tuple(l.split()) for l in daemon.wmtool("owned", miter_pid()).splitlines()]
+def border_windows(): return [w for w in owned() if w[1] == "1"]
+
+daemon.build()
+daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
+assert os.path.exists(CONF), "the harness didn't write its config copy"
+cmd = f"{TMP}/a.cmd"; open(cmd, "w").close()
+ids = []
+try:
+    daemon.ctl("ffm", "off"); daemon.ctl("workspace", 7); time.sleep(0.5)
+    subprocess.Popen([f"{HERE}/helper", "1", cmd], stdout=open(f"{TMP}/a.log", "w"), stderr=subprocess.STDOUT)
+    wait(lambda: "READY" in open(f"{TMP}/a.log").read(), 5)
+    (t,) = [int(w) for w in re.findall(r"WIN idx=\d+ wid=(\d+)", open(f"{TMP}/a.log").read())]; ids.append(t)
+    wait(lambda: re.search(rf"\+ window {t} ", log()) is not None, 5)
+    daemon.ctl("focus", t); time.sleep(0.8)
+    cfg, border = dump()
+    check("dump reports the config in use (the harness copy)", CONF in cfg, cfg)
+
+    before = open(CONF).read()
+    daemon.ctl("set", "settings.border", "width", "5"); time.sleep(0.8)
+    after = open(CONF).read()
+    a, b = before.split("\n"), after.split("\n")
+    changed = [(x, y) for x, y in zip(a, b) if x != y]
+    check("ctl set: one line of the file changed, everything else (comments too) kept",
+          len(a) == len(b) and len(changed) == 1 and re.match(r"width = 5\b", changed[0][1]), f"{changed}")
+    cfg, border = dump()
+    check("...and it applied (border 5 px)", "border 5.0/" in cfg, cfg)
+    check("...with exactly one border window", len(border_windows()) == 1, f"{owned()}")
+
+    daemon.ctl("set", "settings.layout.gaps.inner", "horizontal", "20"); time.sleep(0.8)
+    cfg, _ = dump()
+    check("ctl set gaps: applied", "gaps 20.0/" in cfg, cfg)
+
+    mark = len(log())
+    text = open(CONF).read()
+    text = re.sub(r"(?m)^radius = \d+", "radius = 6", text, count=1)
+    open(CONF, "w").write(text)                     # an edit made in an editor
+    check("an edit to the file applies by itself (watcher)", wait(lambda: "config file changed: reloading" in log()[mark:], 2.5))
+    time.sleep(0.3)
+    cfg, _ = dump()
+    check("...border radius 6", "border 5.0/6.0" in cfg, cfg)
+    check("...still exactly one border window", len(border_windows()) == 1, f"{owned()}")
+
+    daemon.ctl("set", "settings.border", "enabled", "false"); time.sleep(0.8)
+    check("border off: no border window", len(border_windows()) == 0, f"{owned()}")
+    daemon.ctl("set", "settings.border", "enabled", "true"); time.sleep(0.8)
+    daemon.ctl("focus", t); time.sleep(0.6)
+    _, border = dump()
+    check("border back on: one border window, around the focused window",
+          len(border_windows()) == 1 and border.startswith("border: around"), border)
+
+    mark = len(log())
+    daemon.ctl("settings"); time.sleep(1.2)
+    layer0 = [w for w in owned() if w[1] == "0" and float(w[2]) > 0]
+    check("the settings window opens", len(layer0) >= 1, f"{owned()}")
+    check("...and isn't managed (no tile for it)", "+ window" not in log()[mark:])
+    _, border = dump()
+    check("...the border steps aside while Miter is active", border == "border: hidden", border)
+    daemon.ctl("settings", "close"); time.sleep(1.2)        # hands the keyboard back by itself
+    _, border = dump()
+    check("closed: the border is back around the focused window", border.startswith("border: around"), border)
+finally:
+    for w in ids: daemon.ctl("close", w)
+    time.sleep(0.8)
+    open(cmd, "a").write("stop\n"); time.sleep(0.6)
+    daemon.ctl("settings", "close")
+    daemon.ctl("workspace", 1)
+    daemon.restore_user_daemon()
+
+failed = [n for n, ok in results if not ok]
+print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))
+print(f"daemon log: {LOG}")

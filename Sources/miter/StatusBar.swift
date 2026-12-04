@@ -10,7 +10,9 @@ final class StatusBar: NSObject {
     override init() {
         super.init()
         let menu = NSMenu()
-        menu.addItem(withTitle: "Reload config", action: #selector(reload), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Settings…", action: #selector(settings), keyEquivalent: ",").target = self
+        menu.addItem(withTitle: "Open Config File", action: #selector(openConfig), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Reload Config", action: #selector(reload), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Retile", action: #selector(retile), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Miter", action: #selector(quit), keyEquivalent: "").target = self
@@ -36,6 +38,8 @@ final class StatusBar: NSObject {
     }
 
     @objc private func reload() { manager.run(.reload) }
+    @objc private func settings() { manager.run(.openSettings) }
+    @objc private func openConfig() { SettingsWindow.openInEditor(manager.config.file) }
     @objc private func retile() { manager.run(.retile) }
     @objc private func quit() { manager.run(.quit) }
 }

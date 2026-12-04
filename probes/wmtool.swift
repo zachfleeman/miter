@@ -89,6 +89,13 @@ case "list":
               Int(b.minX), Int(b.minY), Int(b.width), Int(b.height))
     }
 
+case "owned":   // owned <pid>: that app's on-screen windows on every layer: wid layer alpha x y w h
+    for w in windowList([.optionOnScreenOnly]) where (w[kCGWindowOwnerPID as String] as? Int) == Int(args[1])! {
+        let b = bounds(w)
+        print(w[kCGWindowNumber as String]!, w[kCGWindowLayer as String]!, String(format: "%.2f", w[kCGWindowAlpha as String] as? Double ?? 1),
+              Int(b.minX), Int(b.minY), Int(b.width), Int(b.height))
+    }
+
 case "press":
     let key = CGKeyCode(args[1])!
     var flags: CGEventFlags = []

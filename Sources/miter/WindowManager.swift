@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import LayoutCore
+import ConfigText
 
 enum Command {
     case focus(Direction)
@@ -35,6 +36,9 @@ enum Command {
     case retile
     case reload
     case dump
+    case openSettings
+    case closeSettings
+    case setConfig(section: String, key: String, value: String)   // through the file, as the settings window does
     case simulateScreen(Bool)    // tests: pretend the screen slept / woke
     case quit
 
@@ -101,6 +105,10 @@ enum Command {
         case "retile": self = .retile
         case "reload": self = .reload
         case "dump": self = .dump
+        case "settings": self = p.count > 1 && p[1] == "close" ? .closeSettings : .openSettings
+        case "set":         // set <section> <key> <value...>, e.g. set settings.border width 4
+            guard p.count > 3 else { return nil }
+            self = .setConfig(section: p[1], key: p[2], value: p[3...].joined(separator: " "))
         case "simulate-sleep": self = .simulateScreen(true)
         case "simulate-wake": self = .simulateScreen(false)
         case "quit": self = .quit
@@ -199,6 +207,28 @@ final class WindowManager {
     private var slots: [String: [Slot]] = [:]
     private var nextPlaceholder: WindowID = 0xFFFF_0000
     var onConfigReload: ((Config) -> Void)?
+    var onOpenSettings: (() -> Void)?
+    var onCloseSettings: (() -> Void)?
+    /// The config file as last loaded (modification time and size): the
+    /// watcher reloads when it changes, whoever changed it.
+    private var configStamp: Config.Stamp?
+    private var configWatch: Timer?
+
+    /// Check the config file twice a second (a stat call; editors that save by
+    /// replacing the file, or a symlinked dotfile, are all seen this way).
+    private func watchConfig() {
+        configStamp = Config.stamp(config.file)
+        configWatch = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.config.hotReload else { return }
+                let now = Config.stamp(self.config.file)
+                guard now != self.configStamp else { return }
+                self.configStamp = now
+                self.log("config file changed: reloading")
+                self.run(.reload)
+            }
+        }
+    }
     /// Called (just after a change, off the hot path) with the focused
     /// display's active workspace and the workspaces that have windows.
     var onWorkspacesChanged: ((Int, [Int]) -> Void)?
@@ -279,6 +309,14 @@ final class WindowManager {
         }
 
         for a in NSWorkspace.shared.runningApplications { addApp(a) }
+        watchConfig()
+        // Miter's own windows (Settings) aren't managed: while Miter is the
+        // active app the border steps aside rather than drawing across them.
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateBorder() }
+            }
+        }
         // Floating windows (dialogs) may be behind the tiles when Miter starts;
         // once the apps have reported their windows, put them in front.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -1387,12 +1425,33 @@ final class WindowManager {
             what = "retile"
 
         case .reload:
-            config = Config.load(path: config.path ?? Config.defaultPath, fallbackMod: .maskCommand)
+            let old = config
+            config = Config.load(path: config.file, fallbackMod: .maskCommand)
+            configStamp = Config.stamp(config.file)
             resolvedApps = [:]
+            if (old.border, old.borderWidth, old.borderRadius) != (config.border, config.borderWidth, config.borderRadius) {
+                border?.close()                          // one border window, never two
+                border = config.border ? Border(width: config.borderWidth, radius: config.borderRadius) : nil
+                borderFadedFor = nil
+                updateBorder()
+            }
             onConfigReload?(config)
             for set in spaces.values { applyWorkspaceLayouts(set) }
             layoutAll()
             what = "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
+
+        case .openSettings:
+            onOpenSettings?()
+            what = "settings window"
+
+        case .closeSettings:
+            onCloseSettings?()
+            what = "settings window closed"
+
+        case .setConfig(let section, let key, let value):
+            let ok = ConfigFile.set([(section, key, TOMLEdit.Value(parsing: value))], in: config.file)
+            what = ok ? "set [\(section)] \(key) = \(TOMLEdit.Value(parsing: value).toml) in \(config.file)" : "couldn't write \(config.file)"
+            if ok { run(.reload) }
 
         case .simulateScreen(let asleep):
             WindowManager.simulatedDark = asleep
@@ -1778,7 +1837,7 @@ final class WindowManager {
         guard let border else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            guard let f = self.focused, self.borderShows(f) else {
+            guard let f = self.focused, self.borderShows(f), !NSApp.isActive else {
                 self.borderFadedFor = nil; border.show(around: nil); return
             }
             if self.anims[f] != nil || self.borderDragHold == f {
@@ -2078,6 +2137,10 @@ final class WindowManager {
 
     private func dump() {
         print("focused: \(focused.map(String.init) ?? "none")")
+        let c = config
+        print("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), keep floating on top \(c.keepFloatingOnTop), "
+            + "animate \(c.animate) \(c.animationDuration) s, border \(c.border ? "\(c.borderWidth)/\(c.borderRadius)" : "off"), "
+            + "gaps \(c.innerGap)/\(c.outerGap), stack offset \(c.stackOffset), workspaces \(c.workspaceCount), hot reload \(c.hotReload)")
         if let border { print(border.debugSummary) }
         print(Hotkeys.deliverySummary)
         for d in displays {

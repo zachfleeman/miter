@@ -44,6 +44,14 @@ floating windows, bringing those forward), `toggle_fullscreen_within_gaps`, `tog
 `new_window` (miter: press File › New Window in an app, e.g.
 `{ new_window = "default_browser" }`), `exec`, `swallow`, `reload_config`.
 
+**Settings window** (menu bar › Settings…, or `miter ctl settings`): focus,
+animation, border, gaps, workspaces, start at login, and the config file's
+key-binding and rule counts and anything unsupported. It edits the config
+file itself, one line per change, keeping comments and everything else; and
+the file is watched, so edits made in an editor apply as soon as they're
+saved (`hot_reload`). `miter ctl set <section> <key> <value>` does the same
+from a shell. Key bindings and rules are edited in the file.
+
 Settings: `focus_follows_mouse` (default false), `keep_floating_on_top` (miter, default false),
 `animate`, `animation_duration`, inner/outer
 gaps, `stack_offset`, `[settings.border]` (`enabled`, `width`, `radius`),
@@ -133,7 +141,7 @@ Accessibility permission); `exec` bindings in the config are unaffected.
 Also in `probes/`: `bordercheck`, `closecheck`, `dialogcheck`, `displaycheck`
 (two displays), `dropcheck` (guided display unplug), `floatcheck`,
 `fullscreencheck`, `holecheck`, `launchcheck`, `restartcheck`, `rulecheck`,
-`samefocuscheck`, `floatkeycheck`, `holeoffcheck`, `newfloatcheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
+`samefocuscheck`, `floatkeycheck`, `holeoffcheck`, `newfloatcheck`, `settingscheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
 build/Miter.app on empty workspaces (9; regress uses 8–10), so the user's
 windows are never moved, and put the login item back when done. Input is
 posted through the app (`probes/daemon.py`; Claude Code's own process isn't

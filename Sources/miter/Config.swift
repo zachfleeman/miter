@@ -2,145 +2,12 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 import LayoutCore
+import ConfigText
 
 // Reads ~/.config/miter/config.toml, which uses rift's config format, so a
 // rift config can be copied over as-is. Only the parts miter implements are
 // used; unsupported key actions are reported and left unbound so those keys
 // keep reaching apps.
-
-indirect enum TOMLValue {
-    case string(String)
-    case number(Double)
-    case bool(Bool)
-    case array([TOMLValue])
-    case table([String: TOMLValue])
-
-    var string: String? { if case .string(let s) = self { return s }; return nil }
-    var number: Double? { if case .number(let n) = self { return n }; return nil }
-    var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
-    var array: [TOMLValue]? { if case .array(let a) = self { return a }; return nil }
-    var table: [String: TOMLValue]? { if case .table(let t) = self { return t }; return nil }
-}
-
-/// Parser for the TOML subset rift configs use: [section] headers, quoted or
-/// bare keys, strings, numbers, booleans, (multi-line) arrays, inline tables.
-struct TOMLParser {
-    private let c: [Character]
-    private var i = 0
-    private(set) var entries: [(section: String, key: String, value: TOMLValue)] = []
-
-    init(_ text: String) { c = Array(text) }
-
-    struct ParseError: Error, CustomStringConvertible {
-        let message: String
-        var description: String { message }
-    }
-
-    mutating func parse() throws -> [(section: String, key: String, value: TOMLValue)] {
-        var section = ""
-        while true {
-            skipBlank(newlines: true)
-            guard i < c.count else { break }
-            if c[i] == "[" {
-                i += 1
-                var name = ""
-                while i < c.count, c[i] != "]" { name.append(c[i]); i += 1 }
-                i += 1
-                section = name.trimmingCharacters(in: .whitespaces)
-                continue
-            }
-            let key = try parseKey()
-            skipBlank(newlines: false)
-            guard i < c.count, c[i] == "=" else { throw err("expected '=' after \(key)") }
-            i += 1
-            skipBlank(newlines: false)
-            entries.append((section, key, try parseValue()))
-        }
-        return entries
-    }
-
-    private func err(_ m: String) -> ParseError {
-        let line = c[0..<min(i, c.count)].filter { $0 == "\n" || $0 == "\r\n" }.count + 1
-        return ParseError(message: "config line \(line): \(m)")
-    }
-
-    private mutating func skipBlank(newlines: Bool) {
-        while i < c.count {
-            if c[i] == "#" { while i < c.count, c[i] != "\n" { i += 1 } }
-            else if c[i] == " " || c[i] == "\t" || c[i] == "\r" || (newlines && (c[i] == "\n" || c[i] == "\r\n")) { i += 1 }
-            else { break }
-        }
-    }
-
-    private mutating func parseKey() throws -> String {
-        if c[i] == "\"" || c[i] == "'" { return try parseString() }
-        var k = ""
-        while i < c.count, c[i].isLetter || c[i].isNumber || "_-.".contains(c[i]) { k.append(c[i]); i += 1 }
-        if k.isEmpty { throw err("bad key") }
-        return k
-    }
-
-    private mutating func parseString() throws -> String {
-        let quote = c[i]
-        i += 1
-        var s = ""
-        while i < c.count, c[i] != quote {
-            if quote == "\"", c[i] == "\\", i + 1 < c.count {
-                i += 1
-                switch c[i] { case "n": s.append("\n"); case "t": s.append("\t"); default: s.append(c[i]) }
-            } else { s.append(c[i]) }
-            i += 1
-        }
-        guard i < c.count else { throw err("unterminated string") }
-        i += 1
-        return s
-    }
-
-    private mutating func parseValue() throws -> TOMLValue {
-        guard i < c.count else { throw err("missing value") }
-        switch c[i] {
-        case "\"", "'":
-            return .string(try parseString())
-        case "[":
-            i += 1
-            var items: [TOMLValue] = []
-            while true {
-                skipBlank(newlines: true)
-                guard i < c.count else { throw err("unterminated array") }
-                if c[i] == "]" { i += 1; break }
-                items.append(try parseValue())
-                skipBlank(newlines: true)
-                if i < c.count, c[i] == "," { i += 1 }
-            }
-            return .array(items)
-        case "{":
-            i += 1
-            var t: [String: TOMLValue] = [:]
-            while true {
-                skipBlank(newlines: false)
-                guard i < c.count else { throw err("unterminated table") }
-                if c[i] == "}" { i += 1; break }
-                let k = try parseKey()
-                skipBlank(newlines: false)
-                guard i < c.count, c[i] == "=" else { throw err("expected '=' in table") }
-                i += 1
-                skipBlank(newlines: false)
-                t[k] = try parseValue()
-                skipBlank(newlines: false)
-                if i < c.count, c[i] == "," { i += 1 }
-            }
-            return .table(t)
-        default:
-            var w = ""
-            let stops: Set<Character> = [" ", "\t", "\r", "\n", "\r\n", ",", "}", "]", "#"]
-            while i < c.count, !stops.contains(c[i]) { w.append(c[i]); i += 1 }
-            if w == "true" { return .bool(true) }
-            if w == "false" { return .bool(false) }
-            if let n = Double(w) { return .number(n) }
-            throw err("bad value '\(w)'")
-        }
-    }
-}
 
 /// rift's app_rules: match an app (and optionally a window title); make its
 /// windows float and/or open on a workspace, optionally switching there.
@@ -191,6 +58,9 @@ struct Config {
     var workspaceLayouts: [Int: LayoutMode] = [:]
     var unsupported: [String] = []
     var path: String?
+    /// The file this config is (or would be) read from; settings are written there.
+    var file = Config.defaultPath
+    var hotReload = true          // apply edits to the file as soon as they're saved
 
     /// ~/.config/miter/config.toml, or the old ~/.config/macwm one if that's
     /// the only one there (from before the rename).
@@ -203,6 +73,7 @@ struct Config {
     static func load(path: String = defaultPath, fallbackMod: CGEventFlags) -> Config {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
             var c = Config()
+            c.file = path
             c.bindings = omarchyDefaults(mod: fallbackMod)
             return c
         }
@@ -211,17 +82,22 @@ struct Config {
         do { entries = try parser.parse() } catch {
             print("⚠️  \(error) — using built-in Omarchy keys")
             var c = Config()
+            c.file = path
+            c.unsupported.append("\(error) (the whole file was ignored)")
             c.bindings = omarchyDefaults(mod: fallbackMod)
             return c
         }
 
         var c = Config()
         c.path = path
+        c.file = path
         var rawAppRules: [TOMLValue] = [], rawWorkspaceRules: [TOMLValue] = []
         for (section, key, value) in entries {
             switch (section, key) {
             case ("settings", "focus_follows_mouse"):
                 c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
+            case ("settings", "hot_reload"):
+                c.hotReload = value.bool ?? c.hotReload
             case ("settings", "keep_floating_on_top"):
                 c.keepFloatingOnTop = value.bool ?? c.keepFloatingOnTop
             case ("virtual_workspaces", "default_workspace_count"):
@@ -448,5 +324,36 @@ struct Config {
             KeyBinding(key: Int64(kVK_ANSI_R), mods: shift, command: .retile, repeats: false, label: "Super+Shift+R"),
         ]
         return b
+    }
+}
+
+extension Config {
+    /// What the config watcher compares: modification time and size (after
+    /// following a symlink); nil if the file isn't there.
+    struct Stamp: Equatable { let modified: Date; let size: Int }
+
+    static func stamp(_ path: String) -> Stamp? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: (path as NSString).resolvingSymlinksInPath),
+              let m = a[.modificationDate] as? Date, let s = a[.size] as? Int else { return nil }
+        return Stamp(modified: m, size: s)
+    }
+}
+
+/// Writing settings into the config file (the settings window, `ctl set`):
+/// only the changed lines change; comments and everything else stay. Written
+/// in place, so a symlinked dotfile stays a symlink.
+enum ConfigFile {
+    @discardableResult
+    static func set(_ changes: [(section: String, key: String, value: TOMLEdit.Value)], in path: String) -> Bool {
+        var text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        for c in changes { text = TOMLEdit.set(text, section: c.section, key: c.key, to: c.value) }
+        do {
+            try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            try text.write(toFile: path, atomically: false, encoding: .utf8)
+            return true
+        } catch {
+            print("couldn't write \(path): \(error.localizedDescription)")
+            return false
+        }
     }
 }
