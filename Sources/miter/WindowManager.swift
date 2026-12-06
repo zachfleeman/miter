@@ -462,6 +462,7 @@ final class WindowManager {
             let glitched = Set(unlisted).intersection(self.screenUnreliable ? WindowManager.existingWindowIDs() : onScreen)
             let keep = glitched.union(stuck.subtracting(vanished))
             self.sync(worker: worker, found: hidden ? [] : found, keep: keep)
+            self.scannedSinceStart.insert(pid)
             if !glitched.isEmpty {
                 if !AXIsProcessTrusted() { self.onTilingChanged?(false) }
                 self.retry(pid, "\(worker.name): AX didn't list \(glitched.count) window(s) that are still on screen; keeping them"
@@ -492,9 +493,15 @@ final class WindowManager {
     private var leftThisRun = Set<WindowID>()
     private static let startupGrace: UInt64 = 15_000_000_000
     private var starting: Bool { nowNS() - startedAt < WindowManager.startupGrace }
+    /// Apps whose windows have been listed since start. One that's busy at start (Xcode
+    /// opening a project) keeps its saved places until it answers, up to a minute.
+    private var scannedSinceStart = Set<pid_t>()
+    private func stillRestoring(_ pid: pid_t) -> Bool {
+        starting || (!scannedSinceStart.contains(pid) && nowNS() - startedAt < 60_000_000_000)
+    }
 
     private func savedPlace(_ wid: WindowID, pid: pid_t) -> SavedState.Place? {
-        guard starting, !leftThisRun.contains(wid) else { return nil }
+        guard stillRestoring(pid), !leftThisRun.contains(wid) else { return nil }
         return restored.place(of: wid, pid: pid)
     }
     private let startedAt = nowNS()
@@ -1214,7 +1221,11 @@ final class WindowManager {
 
     private func handleNewWindow(_ spec: String, _ menu: String, _ item: String) -> String {
         var what = ""
-        guard let target = resolveApp(spec) else { what = "new window: can't find app \(spec)"; return what }
+        // Ghostty is the default terminal; without it, Terminal.
+        let fallbacks = ["com.mitchellh.ghostty": "com.apple.Terminal"]
+        guard let target = resolveApp(spec) ?? fallbacks[spec].flatMap({ resolveApp($0) }) else {
+            what = "new window: can't find app \(spec)"; return what
+        }
         let isRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).isEmpty
         reserveSlot(for: target.bundleID, timeout: isRunning ? 1.5 : 6)
         if let running = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).first,
@@ -1895,8 +1906,8 @@ final class WindowManager {
     private func currentState() -> SavedState {
         var s = SavedState()
         // While starting, keep saved places of windows not reported yet.
-        if starting {
-            for (key, place) in restored.windows where workers[place.pid] != nil || NSRunningApplication(processIdentifier: place.pid) != nil {
+        if nowNS() - startedAt < 60_000_000_000 {   // (stillRestoring filters per app)
+            for (key, place) in restored.windows where stillRestoring(place.pid) && (workers[place.pid] != nil || NSRunningApplication(processIdentifier: place.pid) != nil) {
                 s.windows[key] = place
             }
         }
@@ -1913,8 +1924,9 @@ final class WindowManager {
         s.layouts = layouts
         s.minSizes = Dictionary(uniqueKeysWithValues: minSizes.map { (String($0.key), $0.value) })
         var parked = Dictionary(uniqueKeysWithValues: parkedFrames.filter { windows[$0.key] != nil }.map { (String($0.key), $0.value) })
-        if starting {     // windows whose apps haven't answered yet keep their entries
-            for (key, p) in restored.parked ?? [:] where parked[key] == nil && NSRunningApplication(processIdentifier: p.pid) != nil { parked[key] = p }
+        for (key, p) in restored.parked ?? [:] where parked[key] == nil && stillRestoring(p.pid)
+            && NSRunningApplication(processIdentifier: p.pid) != nil {   // apps that haven't answered yet keep theirs
+            parked[key] = p
         }
         s.parked = parked
         return s

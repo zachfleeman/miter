@@ -1,6 +1,15 @@
 # Miter config (rift's format; a rift config works here too).
 # Written on first run; edit it, or use the menu bar › Settings… (it edits this file,
 # keeping your comments). "Meta" is Cmd, "Alt" is Option. Workspace numbers are 0-based.
+#
+# With Cmd as Super, these take over Mac shortcuts (change or delete the lines below):
+#   Cmd+W         closes the whole window (in a browser: not just the tab)
+#   Cmd+1…0       workspaces (browsers use them for tabs)
+#   Cmd+arrows    focus (text fields use them to jump to line/document ends)
+#   Cmd+- / Cmd+= resize (apps use them for zoom)
+#   Cmd+G         stack (find next)        Cmd+H   swallowed (Hide)
+#   Cmd+Tab       next workspace with windows (replaces the app switcher)
+#   Cmd+Return    new terminal (some apps send a message with it)
 
 [settings]
 animate = true
