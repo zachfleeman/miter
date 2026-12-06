@@ -29,7 +29,8 @@ var signalSources: [DispatchSourceSignal] = []
 let args = Array(CommandLine.arguments.dropFirst())
 
 if args.first == "service" { exit(Service.run(Array(args.dropFirst()))) }
-if args.first != "ctl" { Service.repairIfStale(args) }
+// Only when starting as the window manager (no command): `miter doctor` mustn't change the login item.
+if args.first?.hasPrefix("-") ?? true { Service.repairIfStale(args) }
 
 if args.first == "ctl" {
     let text = args.dropFirst().joined(separator: " ")
