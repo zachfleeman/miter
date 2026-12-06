@@ -174,13 +174,6 @@ case "rightclick":   // rightclick <x> <y>
     usleep(40000)
     CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: p, mouseButton: .right)!.post(tap: .cghidEventTap)
 
-case "mousedown", "mouseup":   // mousedown|mouseup <x> <y>: half a left click (to look at state mid-click)
-    let pt = CGPoint(x: Double(args[1])!, y: Double(args[2])!)
-    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-    usleep(30_000)
-    CGEvent(mouseEventSource: nil, mouseType: args[0] == "mousedown" ? .leftMouseDown : .leftMouseUp,
-            mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-
 case "click":   // click <x> <y>: a real left click there (macOS raises the window under it)
     let p = CGPoint(x: n[0], y: n[1])
     post(.mouseMoved, p); usleep(30000)
