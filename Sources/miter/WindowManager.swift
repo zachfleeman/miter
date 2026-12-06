@@ -1437,7 +1437,7 @@ final class WindowManager {
             what = "simulate \(on ? "lock" : "unlock")"
 
         case .simulateScreen(let asleep):
-            WindowManager.simulatedDark = asleep
+            WindowManager.simulatedDark = asleep || WindowManager.simulatedLocked   // the lock screen hides windows until unlock
             screenChanged(asleep ? "simulated sleep" : "simulated wake", asleep: asleep)
             what = "simulate \(asleep ? "sleep" : "wake")"
 
