@@ -28,6 +28,7 @@ var signalSources: [DispatchSourceSignal] = []
 let args = Array(CommandLine.arguments.dropFirst())
 
 if args.first == "service" { exit(Service.run(Array(args.dropFirst()))) }
+if args.first != "ctl" { Service.repairIfStale(args) }
 
 if args.first == "ctl" {
     let text = args.dropFirst().joined(separator: " ")
@@ -68,6 +69,16 @@ if !config.unsupported.isEmpty {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+
+/// A Quit request (Homebrew upgrading, logout, `osascript … quit`) brings parked windows back first.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated { if manager != nil { manager.restoreAndExit() } }
+        return .terminateNow
+    }
+}
+let appDelegate = AppDelegate()
+app.delegate = appDelegate
 var hotkeys: Hotkeys?
 var statusBar: StatusBar?
 

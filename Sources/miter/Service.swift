@@ -4,9 +4,28 @@ import Foundation
 /// Runs from Miter.app so the Accessibility grant belongs to it.
 enum Service {
     static let label = "dev.miter"
-    static var plistPath: String { NSString(string: "~/Library/LaunchAgents/\(label).plist").expandingTildeInPath }
+    static var plistPath: String {
+        ProcessInfo.processInfo.environment["MITER_LAUNCHAGENT"]   // tests: a throwaway copy
+            ?? NSString(string: "~/Library/LaunchAgents/\(label).plist").expandingTildeInPath
+    }
     static var logPath: String { NSString(string: "~/Library/Logs/miter.log").expandingTildeInPath }
     static var domain: String { "gui/\(getuid())" }
+
+    /// A login item that starts another copy of Miter (an older install, a dev build) is
+    /// pointed at this one. Skipped for test instances (--config / --test).
+    static func repairIfStale(_ args: [String]) {
+        guard installed, !args.contains("--config"), !args.contains("--test"),
+              let exe = realExecutablePath(), exe.contains(".app/Contents/MacOS/"),
+              let data = FileManager.default.contents(atPath: plistPath),
+              var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              var argv = plist["ProgramArguments"] as? [String], let first = argv.first,
+              (first as NSString).resolvingSymlinksInPath != exe else { return }
+        argv[0] = exe
+        plist["ProgramArguments"] = argv
+        guard let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
+              (try? out.write(to: URL(fileURLWithPath: plistPath))) != nil else { return }
+        print("login item now starts \(exe) (was \(first))")
+    }
 
     /// Is the login item set up (Settings › Start Miter at login)?
     static var installed: Bool { FileManager.default.fileExists(atPath: plistPath) }

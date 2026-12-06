@@ -12,8 +12,16 @@ cask "miter" do
   app "Miter.app"
   binary "#{appdir}/Miter.app/Contents/MacOS/miter"
 
-  uninstall launchctl: "dev.miter",
-            quit:      "dev.miter"
+  # After an install or upgrade, start the login item again if there is one.
+  postflight_steps do
+    if_path_exists "Library/LaunchAgents/dev.miter.plist", base: :home do
+      run "Miter.app/Contents/MacOS/miter", base: :appdir, args: ["service", "start"], must_succeed: false
+    end
+  end
+
+  # Quit (Miter brings parked windows back first). Not `launchctl:`: Homebrew runs
+  # uninstall steps on upgrade too, and that would delete the login item.
+  uninstall quit: "dev.miter"
 
   zap trash: [
     "~/.config/miter",
