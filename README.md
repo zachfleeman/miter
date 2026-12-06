@@ -13,7 +13,7 @@ allows and what things cost: `research/01-findings.md`.
 Then grant Accessibility (System Settings › Privacy & Security › Accessibility ›
 Miter) and start it at login: `miter service install && miter service start`.
 On first run Miter writes its default config, `~/.config/miter/config.toml`
-(Omarchy-style keys: Cmd+1–9 workspaces, Option+H/J/K/L focus, Cmd+W close, …;
+(Omarchy-style keys: Cmd+1–9 workspaces, Option+H/J/K/L focus, Cmd+W close, Cmd+Return a new Ghostty window, …;
 see `Resources/default-config.toml`). Edit it, or use the menu bar › Settings….
 
 ## Release

@@ -155,8 +155,8 @@ app_rules = [
 "Ctrl + Alt + Shift + Tab" = { focus_display = "left" }
 
 # New windows: Miter presses the app's File › New Window (launching it if needed).
-# For Ghostty: "Meta + Enter" = { new_window = { app = "com.mitchellh.ghostty" } }
-"Meta + Enter" = { new_window = { app = "com.apple.Terminal" } }
+# Ghostty (ghostty.org). For Terminal: "Meta + Enter" = { new_window = { app = "com.apple.Terminal" } }
+"Meta + Enter" = { new_window = { app = "com.mitchellh.ghostty" } }
 "Meta + Shift + B" = { new_window = "default_browser" }
 "Meta + Shift + F" = { new_window = { app = "com.apple.finder", item = "New Finder Window" } }
 "Meta + Shift + M" = { new_window = { app = "com.apple.Music" } }
