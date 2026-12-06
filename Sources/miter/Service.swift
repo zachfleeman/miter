@@ -27,6 +27,14 @@ enum Service {
         print("login item now starts \(exe) (was \(first))")
     }
 
+    /// The program the login item starts (symlinks resolved), or nil without one.
+    static func loginItemTarget() -> String? {
+        guard let data = FileManager.default.contents(atPath: plistPath),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let first = (plist["ProgramArguments"] as? [String])?.first else { return nil }
+        return (first as NSString).resolvingSymlinksInPath
+    }
+
     /// Is the login item set up (Settings › Start Miter at login)?
     static var installed: Bool { FileManager.default.fileExists(atPath: plistPath) }
 

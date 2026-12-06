@@ -36,6 +36,7 @@ enum Command {
     case retile
     case reload
     case dump
+    case doctor
     case openSettings
     case closeSettings
     case rule([String])
@@ -109,6 +110,7 @@ enum Command {
         case "retile": self = .retile
         case "reload": self = .reload
         case "dump": self = .dump
+        case "doctor": self = .doctor
         case "rule": self = .rule(Array(p.dropFirst()))
         case "key": self = .key(Array(p.dropFirst()))
         case "settings":
@@ -1333,7 +1335,9 @@ final class WindowManager {
     /// When the last command started (for timing the work it causes).
     private(set) var commandAt: UInt64 = 0
 
-    func run(_ command: Command) {
+    /// Runs a command; returns what it did (one line), as logged.
+    @discardableResult
+    func run(_ command: Command) -> String {
         floatingCache = nil
         let t0 = nowNS()
         commandAt = t0
@@ -1426,7 +1430,7 @@ final class WindowManager {
             what = handleNewWindow(spec, menu, item)
 
         case .swallow:
-            return
+            return "swallowed a key"
 
         case .focusDisplay(let dir):
             what = handleFocusDisplay(dir)
@@ -1504,13 +1508,15 @@ final class WindowManager {
             what = "simulate \(asleep ? "sleep" : "wake")"
 
         case .dump:
-            dump()
-            return
+            return dump()
+        case .doctor:
+            return doctor()
 
         case .quit:
             restoreAndExit()
         }
         log(String(format: "%@  [%.0f µs hot path]", what, Double(nowNS() - t0) / 1e3))
+        return what
     }
 
     // MARK: Commands
@@ -1760,8 +1766,8 @@ final class WindowManager {
         lastFrames[wid] = nil
         if m.floating {
             let pid = m.pid
-            workers[m.pid]?.park(wid, display: d.frame, others: displays.filter { $0.id != d.id }.map(\.frame)) { r in
-                DispatchQueue.main.async { [weak self] in
+            workers[m.pid]?.park(wid, display: d.frame, others: displays.filter { $0.id != d.id }.map(\.frame)) { [weak self] r in
+                DispatchQueue.main.async {
                     guard let self else { return }
                     self.parkedFrames[wid] = .init(x: r.x, y: r.y, width: r.width, height: r.height, pid: pid)
                     self.currentState().save()                       // now, not 0.5 s later
@@ -1950,8 +1956,8 @@ final class WindowManager {
 
     /// Back from parking; centred if where it was isn't known (and it's off screen).
     private func unpark(_ wid: WindowID, _ m: Managed) {
-        workers[m.pid]?.unpark(wid) { restored in
-            DispatchQueue.main.async { [weak self] in
+        workers[m.pid]?.unpark(wid) { [weak self] restored in
+            DispatchQueue.main.async {
                 guard let self else { return }
                 self.parkedFrames[wid] = nil
                 if !restored, let b = SkyLight.bounds(wid),
@@ -2247,37 +2253,69 @@ final class WindowManager {
         return lastFrames.filter { !behind.contains($0.key) }
     }
 
-    private func dump() {
-        print("focused: \(focused.map(String.init) ?? "none")")
+    /// Health checks for `miter doctor`, each line "ok …" or "!! …" (what to do).
+    func doctor() -> String {
+        var out: [String] = []
+        func ok(_ s: String) { out.append("ok  " + s) }
+        func bad(_ s: String) { out.append("!!  " + s) }
+        let exe = realExecutablePath() ?? CommandLine.arguments[0]
+        ok("Miter \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev") running: \(exe)")
+        if AXIsProcessTrusted() { ok("Accessibility allowed") }
+        else { bad("Accessibility not allowed: System Settings › Privacy & Security › Accessibility › Miter") }
+        if config.path == nil { bad("config \(config.file) unreadable: using built-in keys") }
+        else if config.unsupported.isEmpty { ok("config \(config.file)") }
+        else { for u in config.unsupported { bad("config \(config.file): ignored \(u)") } }
+        switch Service.loginItemTarget() {
+        case nil: bad("no login item: run `miter service install` to start Miter at login")
+        case let t? where t == exe: ok("login item starts this Miter")
+        case let t?: bad("login item starts \(t), not this Miter: run `miter service install`")
+        }
+        let stuck = workers.values.filter { axRetry[$0.pid] != nil }.map(\.name)
+        if stuck.isEmpty { ok("\(windows.count) windows managed in \(workers.count) apps") }
+        else { bad("not answering Accessibility (retrying): \(stuck.sorted().joined(separator: ", "))") }
+        let saved = SavedState.load()
+        let gone = (saved.parked ?? [:]).keys.filter { windows[WindowID($0) ?? 0] == nil }
+        if gone.isEmpty { ok("saved state \(SavedState.path)") }
+        else { bad("saved state lists \(gone.count) parked window(s) not found: they'll be dropped at the next save") }
+        return out.joined(separator: "\n")
+    }
+
+    /// The state, printed to the log and returned (`ctl dump` prints it in the terminal).
+    @discardableResult
+    func dump() -> String {
+        var out: [String] = []
+        func p(_ line: String) { print(line); out.append(line) }
+        p("focused: \(focused.map(String.init) ?? "none")")
         let c = config
-        print("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), "
+        p("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), "
             + "animate \(c.animate) \(c.animationDuration) s, border \(c.border ? "\(c.borderWidth)/\(c.borderRadius)" : "off"), "
             + "gaps \(c.innerGap)/\(c.outerGap), stack offset \(c.stackOffset), workspaces \(c.workspaceCount), hot reload \(c.hotReload), "
             + "colors \(c.borderColors.map(\.hex).joined(separator: ",")) at \(c.borderAngle)°, curve \(c.animationCurveName), master \(c.masterRatio), "
             + "layouts \(c.workspaceLayouts.keys.sorted().map { "\($0 + 1):\(c.workspaceLayouts[$0]!)" }.joined(separator: ","))")
-        if let border { print(border.debugSummary) }
+        if let border { p(border.debugSummary) }
         if !inactiveBorders.isEmpty {
-            print("inactive borders: " + inactiveBorders.keys.sorted().map { "\($0) \(inactiveBorders[$0]!.debugSummary.replacingOccurrences(of: "border: ", with: ""))" }.joined(separator: " | "))
+            p("inactive borders: " + inactiveBorders.keys.sorted().map { "\($0) \(inactiveBorders[$0]!.debugSummary.replacingOccurrences(of: "border: ", with: ""))" }.joined(separator: " | "))
         }
-        print(Hotkeys.deliverySummary)
-        if let statusBar { print("menu bar: \(statusBar.summary)") }
+        p(Hotkeys.deliverySummary)
+        if let statusBar { p("menu bar: \(statusBar.summary)") }
         for d in displays {
             let set = spaces[d.id]
-            print("display \(d.id) \(fmt(d.visible))  workspace \((set?.active ?? 0) + 1)\(zoomed[d.id].map { "  zoomed: \($0)" } ?? "")")
+            p("display \(d.id) \(fmt(d.visible))  workspace \((set?.active ?? 0) + 1)\(zoomed[d.id].map { "  zoomed: \($0)" } ?? "")")
             for wid in trees[d.id]?.windowIDs ?? [] {
-                print("  \(wid) \(name(wid)) \(lastFrames[wid].map(fmt) ?? "-")\(wid == focused ? "  ← focused" : "")")
+                p("  \(wid) \(name(wid)) \(lastFrames[wid].map(fmt) ?? "-")\(wid == focused ? "  ← focused" : "")")
             }
             if let set {
                 for i in 0..<set.count where i != set.active && !set.isEmpty(i) {
-                    print("  workspace \(i + 1) (hidden): " + set.trees[i].windowIDs.map { "\($0) \(name($0))" }.joined(separator: ", "))
+                    p("  workspace \(i + 1) (hidden): " + set.trees[i].windowIDs.map { "\($0) \(name($0))" }.joined(separator: ", "))
                 }
             }
         }
         let floating = windows.filter { $0.value.floating }
         if !floating.isEmpty {
-            print("floating: " + floating.keys.map { "\($0) \(name($0))" }.joined(separator: ", "))
+            p("floating: " + floating.keys.map { "\($0) \(name($0))" }.joined(separator: ", "))
         }
         fflush(stdout)
+        return out.joined(separator: "\n")
     }
 
     // MARK: AX observers

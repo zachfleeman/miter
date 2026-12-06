@@ -36,11 +36,25 @@ if args.first == "ctl" {
         FileHandle.standardError.write("unknown command: \(text)\n".data(using: .utf8)!)
         exit(2)
     }
-    guard CtlSocket.send(text) else {
+    guard let reply = CtlSocket.send(text) else {
         FileHandle.standardError.write("Miter isn't running\n".data(using: .utf8)!)
         exit(1)
     }
-    exit(0)
+    print(reply, terminator: "")
+    exit(reply.hasPrefix("refused") ? 1 : 0)
+}
+
+if args.first == "doctor" {
+    if let reply = CtlSocket.send("doctor") {
+        print(reply, terminator: "")
+        exit(reply.contains("!!  ") ? 1 : 0)
+    }
+    print("!!  Miter isn't running: open Miter.app, or `miter service start`")
+    switch Service.loginItemTarget() {
+    case nil: print("!!  no login item: run `miter service install` to start Miter at login")
+    case let t?: print(FileManager.default.isExecutableFile(atPath: t) ? "ok  login item starts \(t)" : "!!  login item starts \(t), which is missing: run `miter service install`")
+    }
+    exit(1)
 }
 
 var fallbackMod: CGEventFlags = .maskCommand
@@ -101,10 +115,11 @@ if CtlSocket.otherRunning() {
 
 CtlSocket.listen { text in
     do {
-        guard let cmd = Command(text) else { return }
+        guard let cmd = Command(text) else { return "refused '\(text)': unknown command" }
         if !testMode {
             switch cmd {
-            case .snapshotSettings, .simulateScreen, .simulateLock: print("refused '\(text)': test-only (start with --test)"); return
+            case .snapshotSettings, .simulateScreen, .simulateLock:
+                print("refused '\(text)': test-only (start with --test)"); return "refused '\(text)': test-only (start with --test)"
             default: break
             }
         }
@@ -115,14 +130,15 @@ CtlSocket.listen { text in
                 p.executableURL = URL(fileURLWithPath: argv[0])
                 p.arguments = Array(argv.dropFirst())
                 try? p.run()
+                return "exec \(argv[0])"
             }
-            return
+            return manager == nil && !execHost ? "Miter is waiting for Accessibility permission" : ""
         }
         if case .exec(let argv) = cmd, !allowedExec.contains(argv[0]) {
             print("refused 'ctl exec \(argv[0])': not allowed (start with --allow-exec <path>)")
-            return
+            return "refused 'ctl exec \(argv[0])': not allowed (start with --allow-exec <path>)"
         }
-        manager.run(cmd)
+        return manager.run(cmd)
     }
 }
 
