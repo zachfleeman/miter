@@ -550,7 +550,20 @@ final class WindowManager {
         let current = Set(windows.filter { $0.value.pid == pid }.map(\.key))
         var touched = Set<CGDirectDisplayID>()
 
-        for w in found where !current.contains(w.wid) {
+        // Native tabs (Ghostty, Safari, Finder…): AX lists only the selected tab's window, so a
+        // tab switch, new tab or tab close looks like one window leaving and another arriving
+        // at the same frame, in the same app: keep the tile and swap the window in it.
+        var tabbedOld = Set<WindowID>(), tabbedNew = Set<WindowID>()
+        let leaving = current.subtracting(found.map(\.wid)).subtracting(keep)
+        if !leaving.isEmpty, found.contains(where: { !current.contains($0.wid) }) {
+            for w in found where !current.contains(w.wid) {
+                guard let old = leaving.first(where: { g in !tabbedOld.contains(g) && sameFrame(g, w.frame) }) else { continue }
+                replaceWindow(old, with: w.wid, worker: worker)
+                tabbedOld.insert(old); tabbedNew.insert(w.wid)
+            }
+        }
+
+        for w in found where !current.contains(w.wid) && !tabbedNew.contains(w.wid) {
             let display = displayFor(w.frame)
             let ruled = config.appRules.contains {
                 $0.floating && $0.matches(bundleID: worker.bundleID, appName: worker.name, title: w.title)
@@ -660,12 +673,41 @@ final class WindowManager {
             }
             log("+ window \(w.wid) \(worker.name) \(floating ? (ruled ? "floating (rule)" : "floating") : "tiled")")
         }
-        let gone = current.subtracting(found.map(\.wid)).subtracting(keep)
+        let gone = current.subtracting(found.map(\.wid)).subtracting(keep).subtracting(tabbedOld)
         for wid in gone { if let d = windows[wid]?.display { touched.insert(d) } }
         removeWindows(Array(gone), relayout: false, why: "not in \(worker.name)'s window list")
         if found.contains(where: { !current.contains($0.wid) }) || !gone.isEmpty { refreshBorderHoles() }   // a window came or went
         layout(touched)
         if !found.isEmpty || !gone.isEmpty { stateChanged() }
+    }
+
+    /// Whether `wid` was last at `frame` (a new tab window takes its tab group's frame).
+    private func sameFrame(_ wid: WindowID, _ frame: Rect) -> Bool {
+        let r = lastFrames[wid] ?? shown[wid] ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+        guard let r else { return false }
+        return abs(r.x - frame.x) <= 6 && abs(r.y - frame.y) <= 6 && abs(r.width - frame.width) <= 6 && abs(r.height - frame.height) <= 6
+    }
+
+    /// `new` takes `old`'s place everywhere: tile, workspace, zoom, focus, learned size.
+    private func replaceWindow(_ old: WindowID, with new: WindowID, worker: AppWorker) {
+        guard let m = windows.removeValue(forKey: old) else { return }
+        windows[new] = m
+        if let set = spaces[m.display] {
+            for i in 0..<set.count {
+                set.trees[i].swap(old, new)
+                if set.lastFocused[i] == old { set.lastFocused[i] = new }
+            }
+        }
+        if zoomed[m.display] == old { zoomed[m.display] = new }
+        if let r = lastFrames.removeValue(forKey: old) { lastFrames[new] = r }
+        if let r = shown.removeValue(forKey: old) { shown[new] = r }
+        if let r = minSizes.removeValue(forKey: old) { minSizes[new] = r }
+        openedAt[old] = nil
+        anims[old] = nil
+        inactiveBorders.removeValue(forKey: old)?.close()
+        worker.adopt(old, as: new)
+        if focused == old { focused = new }
+        log("~ window \(old) → \(new) \(worker.name) (tab)")
     }
 
     /// Tiles windows just left (for a window that turns out to have gone fullscreen).
@@ -728,7 +770,9 @@ final class WindowManager {
 
     private func refreshFocus(pid: pid_t) {
         workers[pid]?.readFocused { [weak self] wid in
-            guard let self, let wid, let m = self.windows[wid] else { return }
+            guard let self, let wid else { return }
+            // Focus moved to a window we don't know yet (a tab switch, a new tab): rescan the app.
+            guard let m = self.windows[wid] else { self.scheduleRescan(pid); return }
             self.focused = wid
             self.updateBorder()
             // An app activated a window on a hidden workspace: show that workspace,
@@ -2196,7 +2240,7 @@ final class WindowManager {
         var obs: AXObserver?
         guard AXObserverCreate(worker.pid, axCallback, &obs) == .success, let obs else { return }
         let ref = Unmanaged.passUnretained(worker).toOpaque()
-        for n in [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification,
+        for n in [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
                   kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification,
                   kAXWindowDeminiaturizedNotification,
                   kAXWindowMovedNotification, kAXWindowResizedNotification] {
@@ -2228,9 +2272,14 @@ final class WindowManager {
                 anims[wid] = nil
                 log("drag started: \(wid) \(name(wid))")
             }
-        case kAXFocusedWindowChangedNotification:
+        case kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification:   // a tab switch sends only MainWindowChanged
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == worker.pid {
                 refreshFocus(pid: worker.pid)
+            } else {
+                // A background app switched windows (a tab): look at its list.
+                worker.readFocused { [weak self] wid in
+                    if let wid, self?.windows[wid] == nil { self?.scheduleRescan(worker.pid) }
+                }
             }
             checkOnScreen()
         case kAXWindowCreatedNotification:

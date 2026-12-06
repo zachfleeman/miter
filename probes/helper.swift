@@ -199,6 +199,19 @@ func startCommandPoller() {
                         DispatchQueue.main.async {
                             usleep(useconds_t(secs * 1e6)); emit("AWAKE t=\(nowNS())")
                         }
+                    case "tab":   // a new window as a native tab of window 0 (as Ghostty/Safari/Finder tabs)
+                        let base = windows[0]
+                        let w = NSWindow(contentRect: base.frame, styleMask: base.styleMask, backing: .buffered, defer: false)
+                        w.title = "tab \(windows.count)"; w.isReleasedWhenClosed = false
+                        w.tabbingMode = .preferred
+                        base.addTabbedWindow(w, ordered: .above)
+                        w.makeKeyAndOrderFront(nil); windows.append(w)
+                        emit("TAB idx=\(windows.count - 1) wid=\(w.windowNumber) t=\(nowNS())")
+                    case "selecttab":   // selecttab <idx>: switch to that tab
+                        guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
+                        windows[i].tabGroup?.selectedWindow = windows[i]
+                        windows[i].makeKeyAndOrderFront(nil)
+                        emit("SELECTED idx=\(i) t=\(nowNS())")
                     case "openpanel":   // a real Open panel (the file picker apps use)
                         let panel = NSOpenPanel()
                         panel.canChooseFiles = true

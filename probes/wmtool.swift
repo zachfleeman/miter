@@ -96,6 +96,23 @@ case "owned":   // owned <pid>: that app's on-screen windows on every layer: wid
               Int(b.minX), Int(b.minY), Int(b.width), Int(b.height))
     }
 
+case "axwatch":   // axwatch <pid> <secs>: print the app's AX window notifications as they arrive
+    let pid = pid_t(args[1])!, secs = Double(args[2])!
+    let app = AXUIElementCreateApplication(pid)
+    var obs: AXObserver?
+    AXObserverCreate(pid, { _, el, note, _ in
+        var wid: CGWindowID = 0; _ = _AXUIElementGetWindow(el, &wid)
+        print(String(format: "%.1f", nowMS()), note as String, wid); fflush(stdout)
+    }, &obs)
+    for n in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXWindowCreatedNotification,
+              kAXUIElementDestroyedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification,
+              kAXWindowMiniaturizedNotification, kAXApplicationShownNotification, kAXTitleChangedNotification,
+              kAXFocusedUIElementChangedNotification] {
+        AXObserverAddNotification(obs!, app, n as CFString, nil)
+    }
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs!), .defaultMode)
+    CFRunLoopRunInMode(.defaultMode, secs, false)
+
 case "greenbutton":   // greenbutton <pid> [wid]: press a window's green (fullscreen) button; no wid: the fullscreen one's
     let app = AXUIElementCreateApplication(pid_t(args[1])!)
     var v: CFTypeRef?

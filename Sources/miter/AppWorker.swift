@@ -352,6 +352,15 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         if schedule { queue.async { [self] in drain() } }
     }
 
+    /// A tab replaced `old`: `new` is where `old` was, so nothing needs writing.
+    func adopt(_ old: WindowID, as new: WindowID) {
+        urgent { [self] in
+            if let r = lastApplied.removeValue(forKey: old) { lastApplied[new] = r }
+            if let r = parkedFrom.removeValue(forKey: old) { parkedFrom[new] = r }
+            generation[new] = (generation.removeValue(forKey: old) ?? 0) + 1
+        }
+    }
+
     func raise(_ wid: WindowID) {
         urgent { [self] in
             if let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
