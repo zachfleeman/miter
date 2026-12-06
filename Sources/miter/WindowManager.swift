@@ -416,7 +416,7 @@ final class WindowManager {
             // Dialogs count only while on screen (some apps keep closed windows as hidden dialogs).
             var skipped = skipped
             let found = found?.filter { w in
-                if w.dialog, !onScreen.contains(w.wid) { skipped[w.wid] = "hidden dialog"; return false }
+                if w.dialog, !onScreen.contains(w.wid) { skipped[w.wid] = "hidden dialog (\(WindowManager.serverState(w.wid)))"; return false }
                 return true
             }
             let mine = self.windows.filter { $0.value.pid == pid }
@@ -548,13 +548,20 @@ final class WindowManager {
     nonisolated(unsafe) static var simulatedDark = false
 
     /// Normal-layer windows on screen (works when AX doesn't).
-    nonisolated static func onScreenWindowIDs() -> Set<WindowID> {
-        if simulatedDark { return [] }
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        return Set(list.compactMap { w in
-            (w[kCGWindowLayer as String] as? Int) == 0 ? (w[kCGWindowNumber as String] as? WindowID) : nil
-        })
+    /// What the WindowServer says about a window, for the log: on screen or not, level, alpha.
+    nonisolated static func serverState(_ wid: WindowID) -> String {
+        guard let w = (CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]])?.first else { return "WindowServer: no such window" }
+        let on = (w[kCGWindowIsOnscreen as String] as? Bool) == true
+        return "WindowServer: \(on ? "on screen" : "off screen"), layer \(w[kCGWindowLayer as String] as? Int ?? -1), alpha \(w[kCGWindowAlpha as String] as? Double ?? -1)"
     }
+
+    nonisolated static func onScreenWindowIDs() -> Set<WindowID> {
+        Set(onScreenWindows().keys)          // (empty while simulated dark)
+    }
+
+    /// App window levels: normal, floating, modal panel (wxWidgets apps like Bambu Studio
+    /// show dialogs at the modal panel level).
+    nonisolated private static let appLayers: Set<Int> = [0, 3, 8]
 
     private func sync(worker: AppWorker, found: [DiscoveredWindow], keep: Set<WindowID> = []) {
         let pid = worker.pid
@@ -774,13 +781,14 @@ final class WindowManager {
     }
     private var lastOnScreen = Set<WindowID>()
 
-    /// Normal-layer windows on screen, with their owners.
+    /// App windows on screen (see `appLayers`), with their owners.
     nonisolated static func onScreenWindows() -> [WindowID: pid_t] {
         if simulatedDark { return [:] }
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var out: [WindowID: pid_t] = [:]
-        for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
-            if let wid = w[kCGWindowNumber as String] as? WindowID, let pid = w[kCGWindowOwnerPID as String] as? pid_t { out[wid] = pid }
+        let me = getpid()                     // not our own (parking covers are at the floating level)
+        for w in list where appLayers.contains(w[kCGWindowLayer as String] as? Int ?? -1) {
+            if let wid = w[kCGWindowNumber as String] as? WindowID, let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != me { out[wid] = pid }
         }
         return out
     }

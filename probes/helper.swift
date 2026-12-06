@@ -225,6 +225,24 @@ func startCommandPoller() {
                         d.backgroundColor = .systemPurple
                         d.makeKeyAndOrderFront(nil); windows.append(d)
                         emit("DIALOG wid=\(d.windowNumber) t=\(nowNS())")
+                    case "hiddendialog":   // a dialog made but not shown (as wxWidgets apps like Bambu Studio make them)
+                        let d = DialogWindow(contentRect: NSRect(x: 500, y: 400, width: 480, height: 300),
+                                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                        d.title = "dialog"; d.isReleasedWhenClosed = false
+                        d.backgroundColor = .systemPurple
+                        windows.append(d)
+                        emit("HIDDENDIALOG idx=\(windows.count - 1) wid=\(d.windowNumber) t=\(nowNS())")
+                    case "leveldialog":   // leveldialog <level>: a dialog shown at that window level (8 = modal panel)
+                        guard parts.count == 2, let lv = Int(parts[1]) else { return }
+                        let d = DialogWindow(contentRect: NSRect(x: 500, y: 400, width: 480, height: 300),
+                                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                        d.title = "dialog"; d.isReleasedWhenClosed = false
+                        d.backgroundColor = .systemPurple; d.level = NSWindow.Level(rawValue: lv)
+                        d.makeKeyAndOrderFront(nil); windows.append(d)
+                        emit("DIALOG idx=\(windows.count - 1) wid=\(d.windowNumber) t=\(nowNS())")
+                    case "showquiet":   // showquiet <idx>: show a window without activating the app
+                        guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
+                        windows[i].makeKeyAndOrderFront(nil); emit("SHOWNQUIET idx=\(i) t=\(nowNS())")
                     case "closepanel":
                         openPanel?.cancel(nil); openPanel = nil
                     case "close":

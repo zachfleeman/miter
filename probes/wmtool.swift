@@ -209,7 +209,8 @@ case "axlist":   // axlist <pid>: the app's AX windows, as miter's discovery see
         var wid: CGWindowID = 0
         _ = _AXUIElementGetWindow(w, &wid)
         print(wid, attr(w, "AXRole"), attr(w, "AXSubrole"), "min", attr(w, "AXMinimized"), "fs", attr(w, "AXFullScreen"),
-              "main", attr(w, "AXMain"), "modal", attr(w, "AXModal"), "id", attr(w, "AXIdentifier"), "title", attr(w, "AXTitle"))
+              "main", attr(w, "AXMain"), "modal", attr(w, "AXModal"), "id", attr(w, "AXIdentifier"), "titlelen", String(describing: attr(w, "AXTitle")).count,
+              "size", attr(w, "AXSize"), "pos", attr(w, "AXPosition"))   // no titles (privacy)
     }
 
 case "raise":   // raise <pid> <wid>: AX raise one window, report the result
