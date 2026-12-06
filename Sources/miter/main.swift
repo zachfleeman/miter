@@ -231,7 +231,8 @@ if execHost {
     statusBar = StatusBar()                      // the glyph, saying why nothing's tiling
     // Poll for permission without blocking main (exiting would make launchd restart us in a loop).
     print("Miter needs Accessibility permission (System Settings → Privacy & Security → "
-        + "Accessibility). Waiting for it…")
+        + "Accessibility). Waiting for it… (Listed and on already? That grant is an older build's: "
+        + "`tccutil reset Accessibility \(Bundle.main.bundleIdentifier ?? "dev.miter")`, then restart Miter.)")
     let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
     _ = AXIsProcessTrustedWithOptions(prompt)
     Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in

@@ -2285,7 +2285,11 @@ final class WindowManager {
         let exe = realExecutablePath() ?? CommandLine.arguments[0]
         ok("Miter \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev") running: \(exe)")
         if AXIsProcessTrusted() { ok("Accessibility allowed") }
-        else { bad("Accessibility not allowed: System Settings › Privacy & Security › Accessibility › Miter") }
+        else {
+            bad("Accessibility not allowed: System Settings › Privacy & Security › Accessibility › Miter")
+            // A grant is tied to identity + signature: one left from another build shows as on but doesn't apply.
+            bad("  already listed and on? It's an older build's: `tccutil reset Accessibility \(Bundle.main.bundleIdentifier ?? "dev.miter")`, then restart Miter and allow it")
+        }
         if config.path == nil { bad("config \(config.file) unreadable: using built-in keys") }
         else if config.unsupported.isEmpty { ok("config \(config.file)") }
         else { for u in config.unsupported { bad("config \(config.file): ignored \(u)") } }

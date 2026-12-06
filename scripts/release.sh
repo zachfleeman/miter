@@ -29,7 +29,7 @@ if [ -z "${MITER_SIGN_IDENTITY:-}" ]; then
 fi
 [ -n "$MITER_SIGN_IDENTITY" ] || { echo "no 'Developer ID Application' certificate in the keychain"; exit 1; }
 
-MITER_VERSION=$VERSION MITER_UNIVERSAL=1 MITER_HARDENED=1 MITER_SIGN_IDENTITY=$MITER_SIGN_IDENTITY scripts/bundle.sh
+MITER_BUNDLE_ID=dev.miter MITER_VERSION=$VERSION MITER_UNIVERSAL=1 MITER_HARDENED=1 MITER_SIGN_IDENTITY=$MITER_SIGN_IDENTITY scripts/bundle.sh
 APP=build/Miter.app
 codesign --verify --strict --deep --verbose=2 "$APP"
 lipo -archs "$APP/Contents/MacOS/miter"

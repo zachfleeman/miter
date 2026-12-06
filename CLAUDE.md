@@ -155,6 +155,12 @@ symbol and a 0 return don't mean the call worked.
 - `scripts/bundle.sh` → `build/Miter.app`, signed with the local
   "macwm local signing" identity so the Accessibility grant survives
   rebuilds. Ad-hoc signing loses it on every build.
+- Dev builds are `dev.miter.dev`; releases (`scripts/release.sh`) are
+  `dev.miter`, Developer ID. macOS ties an Accessibility grant to identity +
+  signature and never removes it on uninstall: when one identity had both
+  signatures, the stale grant showed as on but didn't apply (fix:
+  `tccutil reset Accessibility dev.miter`). The launchd label stays
+  `dev.miter`: one login item, whichever build it starts.
 - Login item: launchd label `dev.miter`, logs to `~/Library/Logs/miter.log`
   (`--verbose`, wall-clock times, 20 MB cap).
 - `miter ctl dump` prints the state, the border's geometry self-check and
