@@ -20,12 +20,30 @@ final class StatusBar: NSObject {
         item.button?.target = self
         item.button?.action = #selector(clicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        // Clicks land on this view, not the button: the button would flash its highlight on
+        // every workspace click. Acting on mouse-down is also quicker.
+        if let button = item.button {
+            let catcher = ClickCatcher(frame: button.bounds)
+            catcher.autoresizingMask = [.width, .height]
+            catcher.onDown = { [weak self] e in self?.pressed(e) }
+            button.addSubview(catcher)
+        }
         setTiling(false)
     }
 
-    @objc private func clicked() {
-        guard let button = item.button, let e = NSApp.currentEvent else { return }
-        let wantsMenu = e.type == .rightMouseUp || e.modifierFlags.contains(.control) || !tiling
+    /// A clear view over the button that takes its mouse-downs.
+    private final class ClickCatcher: NSView {
+        var onDown: ((NSEvent) -> Void)?
+        override func mouseDown(with e: NSEvent) { onDown?(e) }
+        override func rightMouseDown(with e: NSEvent) { onDown?(e) }
+    }
+
+    /// Accessibility's press (VoiceOver) still goes to the button: open the menu.
+    @objc private func clicked() { popMenu() }
+
+    private func pressed(_ e: NSEvent) {
+        guard let button = item.button else { return }
+        let wantsMenu = e.type == .rightMouseDown || e.modifierFlags.contains(.control) || !tiling
         // Where the pointer is, in the button (an event's own location may not be in this window).
         guard !wantsMenu, let win = button.window,
               let ws = workspace(at: button.convert(win.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil).x) else { return popMenu() }
@@ -129,7 +147,7 @@ final class StatusBar: NSObject {
             let p = win.convertPoint(toScreen: button.convert(NSPoint(x: left + (s.x0 + s.x1) / 2, y: button.bounds.midY), to: nil))
             return "\(s.ws + 1)@\(Int(p.x)),\(Int(primary - p.y))"
         }
-        return "\"\(button.attributedTitle.string)\" " + spots.joined(separator: " ")
+        return "\"\(button.attributedTitle.string)\" " + spots.joined(separator: " ") + (button.isHighlighted ? " highlighted" : "")
     }
 
     @objc private func quit() { if manager == nil { exit(0) } else { manager.run(.quit) } }

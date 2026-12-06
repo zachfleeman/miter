@@ -30,6 +30,13 @@ try:
         mark = len(log())
         daemon.wmtool("click", *spot(ws)); time.sleep(0.6)
         check(f"click on {ws}: switches to workspace {ws}", re.search(rf"workspace \d+ → {ws} ", log()[mark:]) is not None, log()[mark:][-200:])
+    x, y = spot(9)
+    mark = len(log())
+    daemon.wmtool("mousedown", x, y); time.sleep(0.5)       # mid-click: switched already, no highlight
+    held = menubar(); switched = re.search(r"workspace \d+ → 9 ", log()[mark:]) is not None
+    daemon.wmtool("mouseup", x, y); time.sleep(0.4)
+    check("mouse down on a number: switches at once, button not highlighted", switched and "highlighted" not in held, held)
+    check("...and not highlighted after", "highlighted" not in menubar())
     x, y = spot(9)                                            # (dump writes "workspace" lines too)
     mark = len(log())
     daemon.wmtool("rightclick", x, y)
