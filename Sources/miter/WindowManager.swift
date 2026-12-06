@@ -718,6 +718,7 @@ final class WindowManager {
         if let r = lastFrames.removeValue(forKey: old) { lastFrames[new] = r }
         if let r = shown.removeValue(forKey: old) { shown[new] = r }
         if let r = minSizes.removeValue(forKey: old) { minSizes[new] = r }
+        if let r = parkedFrames.removeValue(forKey: old) { parkedFrames[new] = r }
         openedAt[old] = nil
         anims[old] = nil
         inactiveBorders.removeValue(forKey: old)?.close()
@@ -2255,6 +2256,21 @@ final class WindowManager {
 
     /// Health checks for `miter doctor`, each line "ok …" or "!! …" (what to do).
     func doctor() -> String {
+        var out = WindowManager.doctorBasics(config: config)
+        func ok(_ s: String) { out.append("ok  " + s) }
+        func bad(_ s: String) { out.append("!!  " + s) }
+        let stuck = workers.values.filter { axRetry[$0.pid] != nil }.map(\.name)
+        if stuck.isEmpty { ok("\(windows.count) windows managed in \(workers.count) apps") }
+        else { bad("not answering Accessibility (retrying): \(stuck.sorted().joined(separator: ", "))") }
+        let saved = SavedState.load()
+        let gone = (saved.parked ?? [:]).keys.filter { windows[WindowID($0) ?? 0] == nil }
+        if gone.isEmpty { ok("saved state \(SavedState.path)") }
+        else { bad("saved state lists \(gone.count) parked window(s) not found: they'll be dropped at the next save") }
+        return out.joined(separator: "\n")
+    }
+
+    /// The checks that don't need a running manager (also answered while waiting for permission).
+    nonisolated static func doctorBasics(config: Config) -> [String] {
         var out: [String] = []
         func ok(_ s: String) { out.append("ok  " + s) }
         func bad(_ s: String) { out.append("!!  " + s) }
@@ -2270,14 +2286,7 @@ final class WindowManager {
         case let t? where t == exe: ok("login item starts this Miter")
         case let t?: bad("login item starts \(t), not this Miter: run `miter service install`")
         }
-        let stuck = workers.values.filter { axRetry[$0.pid] != nil }.map(\.name)
-        if stuck.isEmpty { ok("\(windows.count) windows managed in \(workers.count) apps") }
-        else { bad("not answering Accessibility (retrying): \(stuck.sorted().joined(separator: ", "))") }
-        let saved = SavedState.load()
-        let gone = (saved.parked ?? [:]).keys.filter { windows[WindowID($0) ?? 0] == nil }
-        if gone.isEmpty { ok("saved state \(SavedState.path)") }
-        else { bad("saved state lists \(gone.count) parked window(s) not found: they'll be dropped at the next save") }
-        return out.joined(separator: "\n")
+        return out
     }
 
     /// The state, printed to the log and returned (`ctl dump` prints it in the terminal).

@@ -47,6 +47,10 @@ if args.first == "ctl" {
 
 if args.first == "doctor" {
     if let reply = CtlSocket.send("doctor") {
+        if reply.isEmpty {
+            print("!!  Miter is running but not answering (5 s): `miter service stop && miter service start`, or quit it from the menu bar and reopen it")
+            exit(1)
+        }
         print(reply, terminator: "")
         exit(reply.contains("!!  ") ? 1 : 0)
     }
@@ -126,6 +130,11 @@ CtlSocket.listen { text in
         }
         if manager == nil {                         // waiting for permission, or an exec host
             if case .quit = cmd { exit(0) }
+            if case .doctor = cmd {
+                var lines = WindowManager.doctorBasics(config: config)
+                if execHost { lines.insert("!!  this Miter is a test exec host: it manages no windows", at: 1) }
+                return lines.joined(separator: "\n")
+            }
             if execHost, case .exec(let argv) = cmd, allowedExec.contains(argv[0]) {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: argv[0])

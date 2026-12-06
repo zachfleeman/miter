@@ -47,6 +47,35 @@ rc, out, _ = miter("doctor", env=env)
 check("doctor with Miter stopped: says so, and how to add the login item", rc == 1 and "isn't running" in out and "miter service install" in out, out.strip())
 rc, out, _ = miter("ctl", "dump")
 check("ctl with Miter stopped: 'isn't running', exit 1", rc == 1 and "isn't running" in out)
+
+# A Miter that holds the socket but never answers (a stand-in, while Miter is stopped).
+import socket, threading
+SOCK = os.path.expanduser("~/Library/Application Support/miter/ctl.sock")
+if os.path.exists(SOCK): os.unlink(SOCK)
+srv = socket.socket(socket.AF_UNIX); srv.bind(SOCK); srv.listen(1)
+held = []
+threading.Thread(target=lambda: held.append(srv.accept()), daemon=True).start()
+rc, out, dt = miter("doctor")
+check("doctor, Miter not answering: says so after ~5 s, exit 1", rc == 1 and "not answering" in out and dt < 8, f"{dt:.1f} s: {out.strip()}")
+srv.close(); os.unlink(SOCK)
+
+# An exec host (manages nothing, as while waiting for permission) still answers doctor, and
+# a program it starts gets SIGPIPE back (a pipeline like `yes | head` must finish).
+script, done = f"{TMP}/pipe.sh", f"{TMP}/pipe.done"
+open(script, "w").write(f"#!/bin/sh\nperl -e 'print $SIG{{PIPE}} // \"DEFAULT\"' > {done}\n"); os.chmod(script, 0o755)
+hlog = f"{TMP}/host.log"
+subprocess.run(["open", "-n", daemon.APP, "--args", "--exec-host", "--allow-exec", script, "--log", hlog], check=True)
+end = time.time() + 5
+while time.time() < end and not (os.path.exists(hlog) and "exec host" in open(hlog).read()): time.sleep(0.1)
+rc, out, _ = miter("doctor")
+check("doctor answers from a Miter that manages nothing", "ok  Miter" in out and "Accessibility" in out and "exec host" in out, out.strip())
+miter("ctl", "exec", script)
+end = time.time() + 3
+while time.time() < end and not os.path.exists(done): time.sleep(0.1)
+sig = open(done).read().strip() if os.path.exists(done) else "didn't run"
+check("a program Miter starts doesn't inherit SIGPIPE ignored", sig == "DEFAULT", sig)
+subprocess.run(["pkill", "-f", "--exec-host --allow-exec " + script])
+time.sleep(0.5)
 daemon.restore_user_daemon()
 
 failed = [n for n, ok in results if not ok]
