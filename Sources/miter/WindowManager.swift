@@ -197,6 +197,8 @@ final class WindowManager {
     static let scratchpad = -1              // Managed.workspace of scratchpad windows
     /// Minimum sizes learned from windows that refused to shrink.
     private var minSizes: [WindowID: MinSize] = [:]
+    /// Parked floating windows' frames to come back to, saved at once (a crash mustn't strand them).
+    private var parkedFrames: [WindowID: SavedState.ParkedFrame] = [:]
     private var fullscreenHome: [WindowID: (display: CGDirectDisplayID, workspace: Int, spot: Dwindle.Spot?)] = [:]
     private var scratchVisible = false   // scratchpad windows are showing
     private var lastBlocker = ""
@@ -568,7 +570,7 @@ final class WindowManager {
             let ruled = config.appRules.contains {
                 $0.floating && $0.matches(bundleID: worker.bundleID, appName: worker.name, title: w.title)
             }
-            let floating = !w.resizable || ruled || w.dialog
+            let floating = !w.resizable || ruled || w.dialog || savedPlace(w.wid, pid: pid)?.floating == true   // floated by hand before a restart
             // Seen before a restart: back to its saved workspace.
             var home = display
             var workspace = spaces[display.id]?.active ?? 0
@@ -616,6 +618,11 @@ final class WindowManager {
                 continue
             }
             windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
+            // Parked before a restart (or crash): it comes back to where it was, not the corner.
+            if floating, let p = restored.parked?[String(w.wid)], p.pid == pid {
+                worker.seedParked(w.wid, Rect(x: p.x, y: p.y, width: p.width, height: p.height))
+                parkedFrames[w.wid] = p
+            }
             openedAt[w.wid] = w.frame
             if let set = spaces[home.id], workspace != set.active {
                 if !floating, inTree == nil, !(spot.map { set.trees[workspace].insert(w.wid, at: $0) } ?? false) {
@@ -1688,7 +1695,7 @@ final class WindowManager {
 
         layout([d], animated: false)                                    // incoming tiled windows
         for (wid, m) in windows where m.display == d && m.workspace == new && m.floating {
-            workers[m.pid]?.unpark(wid)                                 // incoming floating windows
+            unpark(wid, m)                                              // incoming floating windows
         }
         let outgoing = windows.filter { $0.value.display == d && $0.value.workspace == old }.map(\.key)
         for wid in outgoing { hide(wid) }
@@ -1741,7 +1748,14 @@ final class WindowManager {
         anims[wid] = nil
         lastFrames[wid] = nil
         if m.floating {
-            workers[m.pid]?.park(wid, display: d.frame, others: displays.filter { $0.id != d.id }.map(\.frame))
+            let pid = m.pid
+            workers[m.pid]?.park(wid, display: d.frame, others: displays.filter { $0.id != d.id }.map(\.frame)) { r in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.parkedFrames[wid] = .init(x: r.x, y: r.y, width: r.width, height: r.height, pid: pid)
+                    self.currentState().save()                       // now, not 0.5 s later
+                }
+            }
             return
         }
         let size = shown[wid] ?? openedAt[wid] ?? Rect(x: 0, y: 0, width: 800, height: 600)
@@ -1887,7 +1901,7 @@ final class WindowManager {
             }
         }
         for (wid, m) in windows {
-            s.windows[String(wid)] = .init(display: m.display, workspace: m.workspace, pid: m.pid)
+            s.windows[String(wid)] = .init(display: m.display, workspace: m.workspace, pid: m.pid, floating: m.floating ? true : nil)
         }
         for (d, set) in spaces { s.active[String(d)] = set.active }
         var layouts: [String: [SavedState.SavedWorkspace]] = [:]
@@ -1898,6 +1912,11 @@ final class WindowManager {
         }
         s.layouts = layouts
         s.minSizes = Dictionary(uniqueKeysWithValues: minSizes.map { (String($0.key), $0.value) })
+        var parked = Dictionary(uniqueKeysWithValues: parkedFrames.filter { windows[$0.key] != nil }.map { (String($0.key), $0.value) })
+        if starting {     // windows whose apps haven't answered yet keep their entries
+            for (key, p) in restored.parked ?? [:] where parked[key] == nil && NSRunningApplication(processIdentifier: p.pid) != nil { parked[key] = p }
+        }
+        s.parked = parked
         return s
     }
 
@@ -1914,6 +1933,21 @@ final class WindowManager {
             let w = min(r.maxX, d.frame.maxX) - max(r.x, d.frame.x)
             let h = min(r.maxY, d.frame.maxY) - max(r.y, d.frame.y)
             return w > 60 && h > 60
+        }
+    }
+
+    /// Back from parking; centred if where it was isn't known (and it's off screen).
+    private func unpark(_ wid: WindowID, _ m: Managed) {
+        workers[m.pid]?.unpark(wid) { restored in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.parkedFrames[wid] = nil
+                if !restored, let b = SkyLight.bounds(wid),
+                   !self.displays.contains(where: { $0.visible.cg.intersection(b).width > b.width / 2 }) {
+                    self.recenter(wid, pid: m.pid, frame: Rect(x: b.minX, y: b.minY, width: b.width, height: b.height))
+                }
+                self.stateChanged()
+            }
         }
     }
 
@@ -1946,7 +1980,7 @@ final class WindowManager {
         }
         for (wid, m) in windows where m.floating && m.workspace != spaces[m.display]?.active {
             group.enter()
-            workers[m.pid]?.unpark(wid) { group.leave() }
+            workers[m.pid]?.unpark(wid) { _ in group.leave() }
         }
         let restored = group.wait(timeout: .now() + 1.5) == .success
         print(restored ? "restored all windows; bye" : "restored windows (some apps didn't answer in time); bye")

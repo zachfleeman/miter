@@ -404,10 +404,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private var parkedFrom: [WindowID: Rect] = [:]   // queue-owned: frames before parking
 
     /// Park a floating window off-screen, remembering where it was.
-    func park(_ wid: WindowID, display: Rect, others: [Rect]) {
+    /// `remembered` gets the frame it will come back to (for the parking journal).
+    func park(_ wid: WindowID, display: Rect, others: [Rect], remembered: (@Sendable (Rect) -> Void)? = nil) {
         urgent { [self] in
             guard let el = elements[wid], let f = frame(of: el) else { return }
             if parkedFrom[wid] == nil { parkedFrom[wid] = f }
+            if let r = parkedFrom[wid] { remembered?(r) }
             let r = WindowManager.parkRect(display: display, width: f.width, height: f.height, others: others)
             setPosition(el, r)
             lastApplied[wid] = nil
@@ -415,14 +417,21 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
     }
 
-    /// Put a parked floating window back where it was.
-    func unpark(_ wid: WindowID, done: (@Sendable () -> Void)? = nil) {
+    /// Put a parked floating window back where it was; `done(false)` if that isn't known.
+    func unpark(_ wid: WindowID, done: (@Sendable (Bool) -> Void)? = nil) {
         urgent { [self] in
+            var restored = false
             if let el = elements[wid], let f = parkedFrom.removeValue(forKey: wid) {
                 setPosition(el, f)
+                restored = true
             }
-            done?()
+            done?(restored)
         }
+    }
+
+    /// Where a window parked before a restart came from (from the parking journal).
+    func seedParked(_ wid: WindowID, _ frame: Rect) {
+        urgent { [self] in if parkedFrom[wid] == nil { parkedFrom[wid] = frame } }
     }
 
     /// Toggle native fullscreen: take the app's fullscreen window out, else put `wid` in.

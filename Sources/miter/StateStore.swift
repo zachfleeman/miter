@@ -4,7 +4,7 @@ import LayoutCore
 /// Each window's and display's workspace, kept across restarts. Entries count only for
 /// the same boot and owning process (window ids restart at boot).
 struct SavedState: Codable, Sendable {
-    struct Place: Codable, Sendable { var display: UInt32; var workspace: Int; var pid: Int32 }
+    struct Place: Codable, Sendable { var display: UInt32; var workspace: Int; var pid: Int32; var floating: Bool? = nil }
     var boot: Int = SavedState.currentBoot
     var windows: [String: Place] = [:]
     var active: [String: Int] = [:]          // display id → active workspace
@@ -12,6 +12,10 @@ struct SavedState: Codable, Sendable {
     var layouts: [String: [SavedWorkspace]]? = nil
     /// Learned minimum sizes (see WindowManager.learnMinSize).
     var minSizes: [String: MinSize]? = nil
+    /// Floating windows parked off-screen: where they come back to (survives a crash).
+    var parked: [String: ParkedFrame]? = nil
+
+    struct ParkedFrame: Codable, Sendable { var x, y, width, height: Double; var pid: Int32 }
 
     struct SavedWorkspace: Codable, Sendable {
         var tree: Dwindle.Node?
