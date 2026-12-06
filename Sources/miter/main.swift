@@ -24,6 +24,7 @@ if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "dev.miter",
     ftruncate(STDOUT_FILENO, 0)
 }
 setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered
+signal(SIGPIPE, SIG_IGN)          // a ctl client that hangs up early mustn't kill Miter
 var signalSources: [DispatchSourceSignal] = []
 let args = Array(CommandLine.arguments.dropFirst())
 

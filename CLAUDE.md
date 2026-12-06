@@ -68,6 +68,11 @@ symbol and a 0 return don't mean the call worked.
 - **Sleep, lock, display changes**: the on-screen list empties and apps may
   not answer. Nothing is removed for being off screen while asleep/locked
   or for 3 s after a display change; everything is rescanned after.
+- **Native tabs** (Ghostty, Finder, Safari…): AX and the on-screen list
+  show only the selected tab's window, at the tab group's frame; a tab
+  switch sends only `AXMainWindowChanged`. So a window leaving and another
+  of the same app arriving at the same frame is one tile: the new window
+  is swapped into the old one's place (`replaceWindow`), with no writes.
 - Closing a window makes macOS activate the app's next window, possibly
   on another workspace: workspace-following is suppressed for 1 s.
 - A floating window opened by a background app lands behind the focused
@@ -99,6 +104,10 @@ symbol and a 0 return don't mean the call worked.
   it, now skipped when nothing changed; the rest wasn't pinned down, likely
   the apps' moved/activated notifications). It doesn't delay the moves.
   Moving the key tap off main wouldn't help: commands run on main.
+- Floating windows' pre-park frames are written to `state.json` as soon
+  as they park (`parked`), so a crash or SIGKILL doesn't strand them in
+  the corner; saved places also record `floating`. Saved places hold until
+  each app has answered once (up to 60 s), for apps busy at start.
 - Parked windows never land where asked (macOS keeps 32 px of title bar on
   screen), so parking skips the landing re-check.
 - Measure with `probes/bench.py` (workspaces 8/9) and the 'applied …
@@ -122,6 +131,10 @@ symbol and a 0 return don't mean the call worked.
   reach it; anything that can is the user and could edit the config anyway.
   (It used to be a distributed notification: any app could send commands,
   including writing an `exec` key binding.)
+- `ctl` waits for the reply (5 s timeout) and prints it; `miter doctor`
+  asks the daemon (it holds the Accessibility grant). SIGPIPE is ignored
+  process-wide: a client hanging up before the reply killed Miter
+  (`SO_NOSIGPIPE` on the accepted socket wasn't enough).
 - `ctl exec` runs only programs passed with `--allow-exec`. Test-only
   commands (`settings snapshot`, `simulate-sleep/wake`) need `--test`. The
   login item passes neither.

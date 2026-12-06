@@ -51,8 +51,6 @@ enum CtlSocket {
             defer { close(conn) }
             var uid: uid_t = 0, gid: gid_t = 0
             guard getpeereid(conn, &uid, &gid) == 0, uid == getuid() else { return }
-            var one: Int32 = 1        // a sender that hung up mustn't kill Miter with SIGPIPE
-            setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             var data = Data()
             var buf = [UInt8](repeating: 0, count: 4096)
             while data.count < 65_536 {
