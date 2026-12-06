@@ -43,6 +43,7 @@ enum Command {
     case snapshotSettings(pane: String, path: String)
     case setConfig(section: String, key: String, value: String)   // writes the config file
     case simulateScreen(Bool)    // tests: fake sleep/wake
+    case simulateLock(Bool)      // tests: fake lock/unlock
     case quit
 
     /// Text form, for `miter ctl …`.
@@ -118,6 +119,8 @@ enum Command {
             self = .setConfig(section: p[1], key: p[2], value: p[3...].joined(separator: " "))
         case "simulate-sleep": self = .simulateScreen(true)
         case "simulate-wake": self = .simulateScreen(false)
+        case "simulate-lock": self = .simulateLock(true)
+        case "simulate-unlock": self = .simulateLock(false)
         case "quit": self = .quit
         default: return nil
         }
@@ -175,7 +178,14 @@ final class WindowManager {
     /// Asleep, locked or displays changing: the on-screen list can't be trusted.
     private var screenAsleep = false
     private var settleUntil: UInt64 = 0
-    private var screenUnreliable: Bool { screenAsleep || nowNS() < settleUntil }
+    private var screenUnreliable: Bool { screenAsleep || locked || nowNS() < settleUntil }
+    /// The lock screen is up (AX lists nothing then; windows haven't closed).
+    private var locked = false
+    nonisolated(unsafe) static var simulatedLocked = false
+    private var sessionLocked: Bool {
+        WindowManager.simulatedLocked
+            || CGSessionCopyCurrentDictionary().map { ($0 as NSDictionary)["CGSSessionScreenIsLocked"] as? Bool ?? false } == true
+    }
     private var mouseRejected: (wid: WindowID, at: UInt64)?
     static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
     private let covers = ParkingCovers()
@@ -358,11 +368,14 @@ final class WindowManager {
 
     private func screenChanged(_ what: String, asleep: Bool) {
         log("screen: \(what)")
+        if what.hasSuffix("screenIsLocked") || what == "simulated lock" { locked = true }
+        if what.hasSuffix("screenIsUnlocked") || what == "simulated unlock" { locked = false }
         if asleep { screenAsleep = true; return }
+        // Any wake while the lock screen is up (DidWake and ScreensDidWake both come then):
+        // stay asleep until it's unlocked.
+        if sessionLocked { locked = true; screenAsleep = true; return }
+        locked = false
         guard screenAsleep else { return }
-        if what.contains("creensDidWake"), CGSessionCopyCurrentDictionary().map({ ($0 as NSDictionary)["CGSSessionScreenIsLocked"] as? Bool ?? false }) == true {
-            return                                      // still at the lock screen
-        }
         screenAsleep = false
         settleUntil = nowNS() + 3_000_000_000
         // Rescan once things settle.
@@ -1416,6 +1429,12 @@ final class WindowManager {
             let ok = ConfigFile.set([(section, key, TOMLEdit.Value(parsing: value))], in: config.file)
             what = ok ? "set [\(section)] \(key) = \(TOMLEdit.Value(parsing: value).toml) in \(config.file)" : "couldn't write \(config.file)"
             if ok { run(.reload) }
+
+        case .simulateLock(let on):
+            WindowManager.simulatedLocked = on
+            WindowManager.simulatedDark = on
+            screenChanged(on ? "simulated lock" : "simulated unlock", asleep: on)
+            what = "simulate \(on ? "lock" : "unlock")"
 
         case .simulateScreen(let asleep):
             WindowManager.simulatedDark = asleep

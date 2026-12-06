@@ -48,6 +48,19 @@ try:
     time.sleep(0.8)
     check("awake: the windows are still managed", managed(a) and managed(b), log()[mark:][-400:])
     check("asleep: the window that really closed was removed, with the reason", re.search(rf"- window {c} \(.+\)", log()) is not None)
+    # Waking at the lock screen (macOS sends DidWake before the unlock): nothing may be
+    # removed until it's unlocked, and nothing re-added as new afterwards.
+    daemon.ctl("simulate-lock"); time.sleep(0.3)
+    open(cmd, "a").write("axhide\n"); time.sleep(0.3)    # at the lock screen AX lists nothing
+    mark = len(log())
+    daemon.ctl("simulate-wake")                           # still locked
+    time.sleep(4.5)                                       # past the 3.2 s rescan
+    check("woken but still locked: no window removed", re.search(r"- window ", log()[mark:]) is None, log()[mark:][-300:])
+    open(cmd, "a").write("axshow\n"); time.sleep(0.3)
+    daemon.ctl("simulate-unlock")
+    time.sleep(4.0)
+    check("unlocked: the windows are the same ones (none re-added as new)",
+          re.search(rf"\+ window ({a}|{b}) ", log()[mark:]) is None and managed(a) and managed(b), log()[mark:][-300:])
 finally:
     for w in ids: daemon.ctl("close", w)
     time.sleep(0.8)

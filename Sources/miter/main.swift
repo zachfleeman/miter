@@ -93,7 +93,7 @@ CtlSocket.listen { text in
         guard let cmd = Command(text) else { return }
         if !testMode {
             switch cmd {
-            case .snapshotSettings, .simulateScreen: print("refused '\(text)': test-only (start with --test)"); return
+            case .snapshotSettings, .simulateScreen, .simulateLock: print("refused '\(text)': test-only (start with --test)"); return
             default: break
             }
         }
