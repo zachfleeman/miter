@@ -54,6 +54,9 @@ symbol and a 0 return don't mean the call worked.
   hides while Miter is active, or it would draw over Settings.
 - **Dialogs**: subroles `AXDialog`/`AXSystemDialog`, AXIdentifier
   `open-panel`/`save-panel` → floating, only while on screen.
+- "On screen" means layers 0, 3 and 8 (normal, floating, modal panel), not
+  Miter's own windows: wxWidgets apps (Bambu Studio) show dialogs at the
+  modal panel level, and counting only layer 0 skipped them as hidden.
 - **Apps that hide instead of closing** (Shapr3D, Bear, Electron, Music):
   a window that should be showing but isn't on screen is treated as
   closed, whatever AX says; an AX handle that's invalid means closed.
