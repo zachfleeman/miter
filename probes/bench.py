@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Head-to-head: miter vs rift vs AeroSpace, same machine, same test windows.
+"""Miter benchmark: focus, workspace switch, new terminal window, idle cost.
 
-Each WM runs alone with its own config; keys come from each config. Timings
-start right before the keypress, in the process that posts it (wmtool), and
-end when an independent observer sees the result. Animation is off for miter
-(rift's config has animate = false; AeroSpace doesn't animate).
+Timings start right before the keypress, in the process that posts it (wmtool),
+and end when an independent observer sees the result. Animation is off.
 
-    python3 probes/bench.py [miter rift aerospace]
+    python3 probes/bench.py
 """
 import os, re, statistics, subprocess, sys, tempfile, time
 
@@ -21,8 +19,6 @@ H, L, ONE, TWO, RET = 4, 37, 28, 25, 36   # workspaces 8 and 9: empty by convent
 WMS = {
     # name: (focus right, focus left, ws1, ws2, move-to-2-and-follow, new terminal, label)
     "miter":     dict(new=(RET, "cmd"), new_label="built-in new_window"),
-    "rift":      dict(new=(RET, "cmd"), new_label="osascript launcher script"),
-    "aerospace": dict(new=(RET, "cmd,shift"), new_label="osascript launcher script"),
 }
 
 def run(*a, **kw): return subprocess.run(list(map(str, a)), capture_output=True, text=True, **kw).stdout
@@ -45,12 +41,6 @@ def start(name):
         run(MITER, "ctl", "animate", "off")
         run(MITER, "ctl", "ffm", "off")
         return pid_of("Miter.app/Contents/MacOS/miter")
-    if name == "rift":
-        run("rift", "service", "start"); time.sleep(3)
-        return pid_of("/rift")
-    if name == "aerospace":
-        run("open", "-a", "AeroSpace"); time.sleep(4)
-        return pid_of("AeroSpace.app")
 
 def helper(count, tag):
     cmd, log = f"{TMP}/{tag}.cmd", f"{TMP}/{tag}.log"
@@ -132,12 +122,7 @@ def fmt(v):
     return f"{statistics.median(v):6.1f} ms (p90 {sorted(v)[int(len(v) * 0.9) - 1 if len(v) > 1 else 0]:6.1f}, n={len(v)})"
 
 def main():
-    # Key presses are posted through Miter.app (see daemon.py), so only miter
-    # can be measured from here now; rift/AeroSpace runs need a key poster
-    # with its own Accessibility grant.
-    names = sys.argv[1:] or ["miter"]
-    if any(n != "miter" for n in names):
-        sys.exit("only miter can be benchmarked from here (keys are posted through Miter.app)")
+    names = ["miter"]
     results = {}
     try:
         for n in names: results[n] = bench(n)

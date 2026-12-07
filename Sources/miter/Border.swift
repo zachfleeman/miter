@@ -26,7 +26,7 @@ final class Border {
         let v = NSView()
         v.wantsLayer = true
         window.contentView = v
-        // Omarchy's default gradient.
+        // The default gradient.
         let cg = colors.map { NSColor(srgbRed: $0.r, green: $0.g, blue: $0.b, alpha: $0.a).cgColor }
         gradient.colors = cg.count == 1 ? [cg[0], cg[0]] : cg
         let (start, end) = Border.gradientPoints(angle: angle)

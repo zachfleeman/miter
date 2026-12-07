@@ -1,6 +1,6 @@
 import AppKit
 
-/// Menu bar workspace list (Omarchy-style): the focused display's occupied workspaces, active highlighted.
+/// Menu bar workspace list: the focused display's occupied workspaces, active highlighted.
 @MainActor
 final class StatusBar: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

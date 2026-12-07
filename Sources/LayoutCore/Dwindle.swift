@@ -281,7 +281,7 @@ public final class Dwindle {
         }
     }
 
-    /// rift's toggle_stack: unstack `w`'s stack, or stack `w`'s parent split.
+    /// toggle_stack: unstack `w`'s stack, or stack `w`'s parent split.
     @discardableResult
     public func toggleStack(_ w: WindowID, in area: Rect, gap: Double = 0) -> Bool {
         guard let root else { return false }
@@ -302,7 +302,7 @@ public final class Dwindle {
         return true
     }
 
-    /// rift's join_window: moves `w` to the front of `target`'s stack.
+    /// join_window: moves `w` to the front of `target`'s stack.
     public func join(_ w: WindowID, into target: WindowID, in area: Rect, gap: Double = 0) {
         guard w != target, contains(w), contains(target), stack(of: target)?.contains(w) != true else { return }
         let targetRect = frames(in: area, gap: gap)[target] ?? area
@@ -322,7 +322,7 @@ public final class Dwindle {
         }
     }
 
-    /// rift's unjoin_windows: moves `w` out of its stack into a tile beside it.
+    /// unjoin_windows: moves `w` out of its stack into a tile beside it.
     public func unjoin(_ w: WindowID, in area: Rect, gap: Double = 0) {
         guard let members = stack(of: w), members.count > 1 else { return }
         let rest = members.filter { $0 != w }
@@ -395,7 +395,7 @@ public final class Dwindle {
 
     // MARK: Toggle split
 
-    /// Flips the split directly containing `w` (Hyprland `togglesplit`).
+    /// Flips the split directly containing `w`.
     public func toggleSplit(_ w: WindowID) {
         guard let root else { return }
         self.root = toggle(w, in: root)

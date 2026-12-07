@@ -11,3 +11,11 @@ probes/bordertool
 build/
 probes/hopsamp
 dist/
+
+# Research notes and experiment probes (local only)
+research/
+probes/axbench.c
+probes/focusbench.swift
+probes/slstests.c
+probes/slsprobe.c
+probes/lagtest.py

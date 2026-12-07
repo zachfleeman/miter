@@ -154,7 +154,7 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     let e = CubicBezier.easeOutQuint
     #expect(e(0) == 0)
     #expect(e(1) == 1)
-    // Front-loaded: most of the motion happens early, like Hyprland.
+    // Front-loaded: most of the motion happens early.
     #expect(e(0.25) > 0.75)
     #expect(e(0.5) > 0.9)
     // Monotonic.
@@ -241,7 +241,7 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(Set(ws.allWindows) == [2])
 }
 
-// Stacks (rift's toggle_stack / join_window / unjoin_windows), 30 px offset.
+// Stacks (toggle_stack / join_window / unjoin_windows), 30 px offset.
 
 @Test func toggleStackCascadesTheParentSplit() {
     let d = Dwindle()

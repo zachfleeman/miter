@@ -3,7 +3,7 @@ import ConfigText
 @preconcurrency import ApplicationServices
 
 // miter              run the daemon with ~/.config/miter/config.toml
-//                    (rift's config format; without one, Omarchy's keys with Cmd as Super)
+//                    (TOML; without one, built-in keys with Cmd as Super)
 // miter --mod alt    Super key for the built-in keys when there's no config (default cmd)
 // miter --verbose    log every command and window event
 // miter ctl <cmd>    send a command to the running daemon, e.g.
@@ -79,7 +79,7 @@ for (i, a) in args.enumerated() where a == "--allow-exec" && i + 1 < args.count 
 // --config <file>: another config (tests use one with rules for their windows).
 let configPath = args.firstIndex(of: "--config").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
 let config = Config.load(path: configPath ?? Config.defaultPath, fallbackMod: fallbackMod)
-print(config.path.map { "config: \($0)" } ?? "no usable config at \(Config.defaultPath); using Omarchy keys")
+print(config.path.map { "config: \($0)" } ?? "no usable config at \(Config.defaultPath); using the built-in keys")
 print("  \(config.bindings.count) key bindings, gaps \(Int(config.innerGap)) inner / \(Int(config.outerGap)) outer, "
     + "\(config.floatRuleCount) floating rules, focus follows mouse \(config.focusFollowsMouse ? "on" : "off")")
 if !config.unsupported.isEmpty {

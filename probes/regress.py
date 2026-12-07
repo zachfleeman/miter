@@ -145,7 +145,7 @@ def main():
                       and abs(frames()[b][0] - fa[0]) <= 4 and abs(frames()[b][1] - fa[1]) <= 4, 3)
     check("drag A onto B swaps them", bool(ok), f"A {frames()[a]} B {frames()[b]}")
 
-    # 5. Stacks (rift's toggle_stack / join_window / unjoin_windows)
+    # 5. Stacks (toggle_stack / join_window / unjoin_windows)
     def overlap(f, g):
         w = min(f[0] + f[2], g[0] + g[2]) - max(f[0], g[0])
         h = min(f[1] + f[3], g[1] + g[3]) - max(f[1], g[1])
@@ -193,7 +193,7 @@ def main():
     check("unjoin: C back in its own tile", bool(wait(lambda: joined() is None, 2)))
     time.sleep(0.4)
 
-    # 6. Omarchy extras: border, master-stack, scratchpad
+    # 6. Extras: border, master-stack, scratchpad
     def border_frame():
         own = os.getpid()
         out = run("swift", "-e", "import CoreGraphics; for w in (CGWindowListCopyWindowInfo([.optionOnScreenOnly], "

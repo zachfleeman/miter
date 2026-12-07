@@ -1,4 +1,4 @@
-"""App and workspace rules (rift's format): a new window of a ruled app opens
+"""App and workspace rules: a new window of a ruled app opens
 on its workspace (by index or by name), `focus = true` switches there, and
 workspace_rules set a workspace's layout. Uses a copy of the user's config
 with rules for the test windows. Test windows only. Run under `caffeinate -di`.

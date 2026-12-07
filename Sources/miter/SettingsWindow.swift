@@ -745,7 +745,7 @@ private struct RulesPane: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(d.displayName).foregroundStyle(.primary)
                                 if !d.title.isEmpty { Text("Title matches \(d.title)").font(.caption).foregroundStyle(.secondary) }
-                                if d.isDialogRule { Text("Dialogs are floated already; kept for rift").font(.caption).foregroundStyle(.secondary) }
+                                if d.isDialogRule { Text("Dialogs are floated already").font(.caption).foregroundStyle(.secondary) }
                             }
                             Spacer()
                             HStack(spacing: 6) {
@@ -985,7 +985,7 @@ private struct FilePane: View {
                 }
                 Toggle(isOn: model.bool("settings", "hot_reload", \.hotReload)) {
                     Text("Apply changes as soon as the file is saved")
-                    Text("Everything here is written to this file, one line per change, keeping your comments. It's rift's format.")
+                    Text("Everything here is written to this file, one line per change, keeping your comments.")
                 }
             }
             Section("Contents") {
@@ -1191,7 +1191,7 @@ private struct BorderPreset {
     let colors: [HexColor]
     init(_ name: String, _ hex: [String]) { self.name = name; colors = hex.compactMap(HexColor.init) }
     static let all: [BorderPreset] = [
-        .init("Omarchy", ["#33ccffee", "#00ff99ee"]),
+        .init("Cyan → green", ["#33ccffee", "#00ff99ee"]),
         .init("Tokyo Night", ["#7aa2f7ee", "#bb9af7ee"]),
         .init("Catppuccin", ["#cba6f7ee", "#89b4faee"]),
         .init("Gruvbox", ["#fabd2fee", "#fe8019ee"]),

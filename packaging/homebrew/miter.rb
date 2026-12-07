@@ -4,7 +4,7 @@ cask "miter" do
 
   url "https://github.com/@REPO@/releases/download/v#{version}/Miter-#{version}.zip"
   name "Miter"
-  desc "Tiling window manager with Hyprland/Omarchy-style keys"
+  desc "Keyboard-driven tiling window manager"
   homepage "https://github.com/@REPO@"
 
   depends_on macos: :ventura
@@ -36,7 +36,7 @@ cask "miter" do
       System Settings › Privacy & Security › Accessibility › Miter
     Start it at login:
       miter service install && miter service start
-    Settings: the menu bar › Settings…, or ~/.config/miter/config.toml (rift's format).
+    Settings: the menu bar › Settings…, or ~/.config/miter/config.toml.
     Cmd is the main key: Cmd+W, Cmd+1…0, Cmd+arrows and Cmd+Tab are Miter's
     (the config's first lines list them). Something wrong? Run: miter doctor
   EOS

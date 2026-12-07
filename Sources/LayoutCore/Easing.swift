@@ -1,6 +1,6 @@
-// Animation curves, matching Hyprland's `bezier` definitions.
+// Animation curves (cubic beziers).
 
-/// Cubic bezier from (0,0) to (1,1), CSS/Hyprland style. Call it with a progress to ease it.
+/// Cubic bezier from (0,0) to (1,1), CSS style. Call it with a progress to ease it.
 public struct CubicBezier: Sendable {
     public let x1, y1, x2, y2: Double
 
@@ -8,12 +8,12 @@ public struct CubicBezier: Sendable {
         self.x1 = x1; self.y1 = y1; self.x2 = x2; self.y2 = y2
     }
 
-    /// Omarchy's window curve.
+    /// The default window curve.
     public static let easeOutQuint = CubicBezier(0.23, 1, 0.32, 1)
 
     /// Curves offered in settings, keyed by `animation_curve` name.
     public static let presets: [(name: String, title: String, curve: CubicBezier)] = [
-        ("ease_out_quint", "Omarchy (ease-out quint)", easeOutQuint),
+        ("ease_out_quint", "Ease-out quint", easeOutQuint),
         ("ease_out_cubic", "Ease out", CubicBezier(0.33, 1, 0.68, 1)),
         ("ease_in_out", "Ease in and out", CubicBezier(0.65, 0, 0.35, 1)),
         ("ease_out_back", "Overshoot", CubicBezier(0.34, 1.56, 0.64, 1)),

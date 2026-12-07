@@ -1,4 +1,4 @@
-# Miter config (rift's format; a rift config works here too).
+# Miter config (TOML).
 # Written on first run; edit it, or use the menu bar › Settings… (it edits this file,
 # keeping your comments). "Meta" is Cmd, "Alt" is Option. Workspace numbers are 0-based.
 #
@@ -18,7 +18,7 @@ focus_follows_mouse = false
 hot_reload = true
 
 [settings.border]
-# Omarchy's active-window border (cyan → green).
+# Active-window border (cyan → green).
 enabled = true
 width = 2
 radius = 12
@@ -139,7 +139,7 @@ app_rules = [
 "Alt + Tab" = "next_window"
 "Alt + Shift + Tab" = "prev_window"
 
-# Directional focus and swapping (Omarchy).
+# Directional focus and swapping.
 "Meta + Left" = { move_focus = "left" }
 "Meta + Down" = { move_focus = "down" }
 "Meta + Up" = { move_focus = "up" }
@@ -185,8 +185,8 @@ app_rules = [
 "Meta + H" = { exec = ["/usr/bin/true"] }
 "Meta + Alt + H" = { exec = ["/usr/bin/true"] }
 
-# Scratchpad and layout cycling. Off by default: Omarchy's keys (Super+S, Super+Alt+S,
-# Super+L) would take Save and the browser's address bar. Pick keys you don't use.
+# Scratchpad and layout cycling. Off by default: the obvious keys (Cmd+S, Cmd+Option+S,
+# Cmd+L) would take Save and the browser's address bar. Pick keys you don't use.
 # "Meta + Alt + S" = "toggle_scratchpad"
 # "Meta + Ctrl + S" = "move_to_scratchpad"
 # "Meta + Ctrl + L" = "cycle_layout"

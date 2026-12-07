@@ -665,7 +665,7 @@ final class WindowManager {
             } else if floating, nowNS() - startedAt > 1_000_000_000, let m = windows[w.wid], isShowing(m),
                       NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
                 // A background app's new floating window lands behind the focused app:
-                // focus it, as Hyprland does.
+                // focus it.
                 let wid = w.wid
                 log("  window \(wid) opened in the background: focusing it")
                 DispatchQueue.main.async { [weak self] in self?.focus(wid) }
@@ -803,7 +803,7 @@ final class WindowManager {
             // An app activated a window on a hidden workspace: show that workspace,
             // except just after our own switch or a close.
             if let set = self.spaces[m.display], m.workspace != set.active, nowNS() - self.lastCloseAt < 1_000_000_000 {
-                // After a close, stay on this workspace (as Hyprland does).
+                // After a close, stay on this workspace.
                 let stay = set.lastFocused[set.active].flatMap { self.windows[$0]?.workspace == set.active ? $0 : nil }
                     ?? set.activeTree.windowIDs.first { self.windows[$0] != nil }
                 if let stay { self.focus(stay) } else { self.focused = nil; self.updateBorder(); self.focusDesktop() }
@@ -1586,7 +1586,7 @@ final class WindowManager {
             what = "master width \(Int(set.masterRatio[set.active] * 100))%"
             return what
         }
-        // Rift's resize_window_by has no axis: try width, then height.
+        // resize_window_by has no axis: try width, then height.
         let axes: [Orientation] = axis.map { [$0] } ?? [.horizontal, .vertical]
         let done = axes.first { tree.resize(f, by: px, axis: $0, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
         layout([m.display])

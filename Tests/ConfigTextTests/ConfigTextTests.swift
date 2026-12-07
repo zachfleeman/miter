@@ -2,7 +2,7 @@ import Testing
 @testable import ConfigText
 
 private let sample = """
-# Miter config — a rift config, with comments to keep.
+# Miter config, with comments to keep.
 
 [settings]
 animate = true

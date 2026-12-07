@@ -1,9 +1,8 @@
 # Miter — notes for agents
 
-A tiling window manager for macOS (Swift, SIP on) with Hyprland/Omarchy's
-UX, configured in rift's TOML format. Code comments stay short; the *why*
-lives here. Research write-ups: `research/01-findings.md` (APIs, measured),
-`research/02-architecture.md`.
+A keyboard-driven tiling window manager for macOS (Swift, SIP on),
+configured in TOML. Code comments stay short; the *why*
+lives here. Research write-ups, if present, are local only (`research/`, git-ignored).
 
 ## Layout
 
@@ -39,7 +38,7 @@ symbol and a 0 return don't mean the call worked.
   floating windows can't be pinned above tiles; Super+Shift+Space
   (`toggle_focus_floating`) brings them forward by focusing them. A
   keep-on-top "hop" (focus the floating window, then give the keyboard back
-  without raising, using yabai's 0x0d key-change records) worked but was
+  without raising, using 0x0d key-change records) worked but was
   fragile and slow (~20 ms extra per focus); it was removed after commit
   fb2ef28 — see git history before reviving it.
 - **Border**: our own window at level normal+1 (above all normal windows
@@ -79,7 +78,7 @@ symbol and a 0 return don't mean the call worked.
 - Closing a window makes macOS activate the app's next window, possibly
   on another workspace: workspace-following is suppressed for 1 s.
 - A floating window opened by a background app lands behind the focused
-  app: Miter focuses it (as Hyprland focuses new windows).
+  app: Miter focuses it (new windows get focus).
 - Focusing a window puts it in front of its own app's other windows. So
   with focus-follows-mouse, gliding across a tile onto a floating window of
   the *same* app focuses the tile, which then covers the floating window.
@@ -118,9 +117,8 @@ symbol and a 0 return don't mean the call worked.
 
 ## Config
 
-- File: `~/.config/miter/config.toml` (rift's format; a rift config works
-  as-is). Workspace numbers in rules and keys are **0-based**.
-- Miter-only keys (rift ignores them): `animation_curve`, `[settings.border] active_colors/angle/inactive_*`,
+- File: `~/.config/miter/config.toml` (TOML). Workspace numbers in rules and keys are **0-based**.
+- Extra keys: `animation_curve`, `[settings.border] active_colors/angle/inactive_*`,
   `[settings.layout] master_ratio`.
 - Settings window and `ctl set|key|rule` edit the file with `TOMLEdit`:
   one line per change, comments and unknown keys kept, written in place

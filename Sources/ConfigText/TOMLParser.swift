@@ -16,7 +16,7 @@ public indirect enum TOMLValue: Equatable {
     public var table: [String: TOMLValue]? { if case .table(let t) = self { return t }; return nil }
 }
 
-/// Parser for the TOML subset rift configs use: sections, keys, strings, numbers,
+/// Parser for the TOML subset Miter's config uses: sections, keys, strings, numbers,
 /// booleans, arrays and inline tables.
 public struct TOMLParser {
     private let c: [Character]

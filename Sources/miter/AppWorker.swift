@@ -11,7 +11,7 @@ struct DiscoveredWindow: Sendable {
     var dialog = false       // managed, always floating
 }
 
-/// Dialog subroles: managed as floating windows, never tiled (as in Hyprland).
+/// Dialog subroles: managed as floating windows, never tiled.
 let dialogSubroles: Set<String> = ["AXDialog", "AXSystemDialog"]
 /// File pickers claim to be standard windows; AXIdentifier tells them apart.
 let dialogIdentifiers: Set<String> = ["open-panel", "save-panel"]

@@ -99,7 +99,7 @@ enum Service {
             print("couldn't write \(plistPath): \(error.localizedDescription)"); return 1
         }
         print("wrote \(plistPath); Miter will start at login. `miter service start` starts it now.")
-        print("stop any other tiling window manager's login item first (e.g. `rift service uninstall`).")
+        print("stop any other tiling window manager's login item first.")
         return 0
     }
 

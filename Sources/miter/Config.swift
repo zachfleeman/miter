@@ -4,9 +4,9 @@ import Foundation
 import LayoutCore
 import ConfigText
 
-// The config file (rift's format). Unsupported key actions are reported and left unbound.
+// The config file (TOML). Unsupported key actions are reported and left unbound.
 
-/// rift's app_rules: matching windows float and/or open on a workspace.
+/// app_rules: matching windows float and/or open on a workspace.
 struct AppRule {
     var appID: String?
     var appName: String?
@@ -40,7 +40,7 @@ struct Config {
     var backAndForth = false      // re-selecting the showing workspace goes back
     var wrapWorkspaces = true
     var stackOffset = 30.0
-    var border = false              // Omarchy's active-window border
+    var border = false              // active-window border
     var borderWidth = 2.0
     var borderRadius = 12.0
     /// Active border gradient and its angle in degrees (0 = left to right).
@@ -62,7 +62,7 @@ struct Config {
     var rawAppRules: [TOMLValue] = []
     var rawWorkspaceRules: [TOMLValue] = []
     var animate = true
-    var animationDuration = 0.303   // Omarchy's window speed
+    var animationDuration = 0.303
     var bindings: [KeyBinding] = []
     var appRules: [AppRule] = []
     var floatRuleCount: Int { appRules.filter(\.floating).count }
@@ -96,17 +96,17 @@ struct Config {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
             var c = Config()
             c.file = path
-            c.bindings = omarchyDefaults(mod: fallbackMod)
+            c.bindings = builtInDefaults(mod: fallbackMod)
             return c
         }
         var parser = TOMLParser(text)
         let entries: [(section: String, key: String, value: TOMLValue)]
         do { entries = try parser.parse() } catch {
-            print("⚠️  \(error) — using built-in Omarchy keys")
+            print("⚠️  \(error) — using the built-in keys")
             var c = Config()
             c.file = path
             c.unsupported.append("\(error) (the whole file was ignored)")
-            c.bindings = omarchyDefaults(mod: fallbackMod)
+            c.bindings = builtInDefaults(mod: fallbackMod)
             return c
         }
 
@@ -230,7 +230,7 @@ struct Config {
         return c
     }
 
-    // MARK: Actions (rift names → miter commands)
+    // MARK: Actions (config names → miter commands)
 
     private static func direction(_ s: String?) -> Direction? {
         switch s { case "left": .left; case "right": .right; case "up": .up; case "down": .down; default: nil }
@@ -287,7 +287,7 @@ struct Config {
             return .newWindow(app: app, menu: t["menu"]?.string ?? "File", item: t["item"]?.string ?? "New Window")
         case "exec":
             let argv = (arg.array ?? []).compactMap(\.string)
-            // rift's idiom for swallowing a key.
+            // The idiom for swallowing a key.
             if argv == ["/usr/bin/true"] { return .swallow }
             return argv.isEmpty ? nil : .exec(argv)
         default: return nil
@@ -356,7 +356,7 @@ struct Config {
 
     // MARK: Built-in keymap when there's no config file
 
-    static func omarchyDefaults(mod: CGEventFlags) -> [KeyBinding] {
+    static func builtInDefaults(mod: CGEventFlags) -> [KeyBinding] {
         let shift = mod.union(.maskShift)
         var b: [KeyBinding] = []
         let arrows: [(Int, Direction)] = [(kVK_LeftArrow, .left), (kVK_RightArrow, .right),

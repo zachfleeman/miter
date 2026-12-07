@@ -1,8 +1,7 @@
 # Miter
 
-A tiling window manager for macOS with Hyprland/Omarchy's navigation and speed.
-Swift; SIP stays on. How it works: `research/02-architecture.md`. What macOS
-allows and what things cost: `research/01-findings.md`.
+A fast, keyboard-driven tiling window manager for macOS.
+Swift; SIP stays on.
 
 ## Install
 
@@ -13,7 +12,7 @@ allows and what things cost: `research/01-findings.md`.
 Then grant Accessibility (System Settings › Privacy & Security › Accessibility ›
 Miter) and start it at login: `miter service install && miter service start`.
 On first run Miter writes its default config, `~/.config/miter/config.toml`
-(Omarchy-style keys: Cmd+1–9 workspaces, Option+H/J/K/L focus, Cmd+W close, Cmd+Return a new Ghostty window, …;
+(keys: Cmd+1–9 workspaces, Option+H/J/K/L focus, Cmd+W close, Cmd+Return a new Ghostty window, …;
 see `Resources/default-config.toml`). Edit it, or use the menu bar › Settings….
 
 ## Release
@@ -41,17 +40,16 @@ Security → Accessibility → Miter); it asks on first start and waits. It's
 signed with the local "macwm local signing" identity when that's in the
 keychain, so the permission survives rebuilds (ad hoc otherwise, and macOS
 drops the permission on every rebuild). Stop any other tiling WM's login item
-first (`rift service uninstall`). `service stop` / `uninstall` reverse it.
+first. `service stop` / `uninstall` reverse it.
 
 Emergency quit: Cmd+Alt+Ctrl+Shift+Escape. Workspaces, split shapes, stacks,
 layout modes and learned minimum sizes survive restarts
 (`~/Library/Application Support/miter/state.json`, same boot only).
 
 ## Config
-`~/.config/miter/config.toml`, in rift's format; a rift config can be copied
-over as-is. Unsupported actions are listed at startup and left unbound, so
+`~/.config/miter/config.toml` (TOML). Unsupported actions are listed at startup and left unbound, so
 those keys keep working in apps. Reload with `reload_config` or
-`miter ctl reload`. Without a config file: Omarchy's tiling keys with Cmd as
+`miter ctl reload`. Without a config file: built-in tiling keys with Cmd as
 Super (`--mod alt` for Option).
 
 Actions: `move_focus`, `move_node`, `close_window`, `toggle_orientation`,
@@ -80,7 +78,7 @@ gaps, `stack_offset`, `[settings.border]` (`enabled`, `width`, `radius`),
 `default_workspace_count`, `workspace_names`, `workspace_auto_back_and_forth`,
 `prevent_wrapping`.
 
-Rules, as in rift (`[virtual_workspaces]`):
+Rules (`[virtual_workspaces]`):
 
     app_rules = [
       { app_id = "com.apple.Music", workspace = "3" },            # opens there
@@ -95,7 +93,7 @@ restart. `display` in workspace_rules isn't supported (each display has its
 own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
 
 ## Behaviour
-- **Animation:** Omarchy's 303 ms easeOutQuint. Apps that resize slowly get a
+- **Animation:** 303 ms ease-out quint. Apps that resize slowly get a
   single resize instead of a stutter. New windows and workspace switches
   aren't animated.
 - **Workspaces:** each display has its own (10 by default). Hidden windows are
@@ -104,14 +102,14 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
 - **Dragging:** drop a tiled window on another to swap them, on an empty
   display to move it there, anywhere else to snap back. Dragging an edge moves
   the divider.
-- **Stacks** (rift's): windows share a tile as a cascade, each offset by
+- **Stacks**: windows share a tile as a cascade, each offset by
   `stack_offset` so every edge stays visible; the focused one is in front.
   Navigation and focus-follows-mouse treat a stack as one tile.
-- **Border:** Omarchy's cyan → green outline around the focused window. While
+- **Border:** a cyan → green outline around the focused window. While
   that window animates, or is dragged with the mouse, it fades out (20 ms) and
   fades back in around where the window ends up (180 ms): a border drawn by
   another process can't keep pace with it. Floating windows in front of the
-  focused window cover it, as in Hyprland (they're cut out of the outline, following the window order as it changes).
+  focused window cover it (they're cut out of the outline, following the window order as it changes).
 - **Master-stack layout** per workspace (`cycle_layout`): one master on the
   left, the rest stacked on the right; resize changes the master width.
 - **Scratchpad:** `move_to_scratchpad` hides a window there; `toggle_scratchpad`

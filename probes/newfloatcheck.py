@@ -1,6 +1,6 @@
 """A floating window opened by an app in the background (Xcode's Welcome
 window, a dialog) comes up in front, focused
-(Hyprland focuses new windows; macOS would leave it behind the focused app).
+(new windows get focus; macOS would leave it behind the focused app).
 Test windows only. Run under `caffeinate -di`.
 """
 import os, re, subprocess, sys, tempfile, time
