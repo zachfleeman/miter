@@ -83,6 +83,12 @@ try:
     check("a save that replaces the file (rename) applies too", wait(lambda: "config file changed: reloading" in log()[mark:], 2.5))
     time.sleep(0.3)
     check("...radius 7", "border 5.0/7.0" in dump()[0], dump()[0])
+    daemon.ctl("set", "settings.border", "radius", "auto"); time.sleep(0.8)
+    cfg = dump()[0]
+    blines = [l for l in log().splitlines() if l.startswith("border: around")]
+    check("radius auto: border hugs the window's own corners (16 on macOS 27)",
+          "border 5.0/auto" in cfg and blines and blines[-1].endswith("corner 16"), (blines or ["no border line"])[-1][-60:])
+    daemon.ctl("set", "settings.border", "radius", "7"); time.sleep(0.6)
 
     daemon.ctl("set", "settings", "animation_curve", "ease_in_out"); time.sleep(0.6)
     daemon.ctl("set", "settings.layout", "master_ratio", "0.6"); time.sleep(0.6)

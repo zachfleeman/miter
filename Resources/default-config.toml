@@ -21,7 +21,7 @@ hot_reload = true
 # Active-window border (cyan → green).
 enabled = true
 width = 2
-radius = 12
+radius = "auto"   # match each window's corners; or a number of px
 
 [settings.layout.stack]
 stack_offset = 30.0

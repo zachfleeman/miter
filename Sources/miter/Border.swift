@@ -9,9 +9,12 @@ final class Border {
     private let gradient = CAGradientLayer()
     private let mask = CAShapeLayer()
     private let width: Double
-    private let radius: Double
+    /// Fixed corner radius from the config; nil: the window's own (`corner`).
+    private let radius: Double?
+    /// The focused window's corner radius.
+    private var corner: CGFloat = 16
 
-    init(width: Double, radius: Double, colors: [HexColor], angle: Double) {
+    init(width: Double, radius: Double?, colors: [HexColor], angle: Double) {
         self.width = width
         self.radius = radius
         window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
@@ -52,8 +55,9 @@ final class Border {
     }
 
     /// Outline `frame` (AX coordinates) now, minus `holes`; nil hides it.
-    func show(around frame: CGRect?, holes: [CGRect] = []) {
+    func show(around frame: CGRect?, holes: [CGRect] = [], corner: CGFloat? = nil) {
         guard let frame else { setAlpha(0, over: 0); hidden = true; return }
+        if let corner { self.corner = corner }
         place(frame, holes: holes)
         setAlpha(1, over: 0)
         hidden = false
@@ -69,7 +73,8 @@ final class Border {
     func fadeOut(over seconds: Double = 0.02) { setAlpha(0, over: seconds) }
 
     /// Move to `frame` while invisible, then fade in.
-    func fadeIn(around frame: CGRect, holes: [CGRect] = [], over seconds: Double = 0.18) {
+    func fadeIn(around frame: CGRect, holes: [CGRect] = [], corner: CGFloat? = nil, over seconds: Double = 0.18) {
+        if let corner { self.corner = corner }
         setAlpha(0, over: 0)
         place(frame, holes: holes)
         setAlpha(1, over: seconds)
@@ -85,27 +90,25 @@ final class Border {
         var drawnInHole = 0, cutOutside = 0, samples = 0
         let mid = b.insetBy(dx: width / 2, dy: width / 2)
         var pts: [CGPoint] = []
-        for x in stride(from: mid.minX + radius, to: mid.maxX - radius, by: 3) { pts += [CGPoint(x: x, y: mid.minY), CGPoint(x: x, y: mid.maxY)] }
-        for y in stride(from: mid.minY + radius, to: mid.maxY - radius, by: 3) { pts += [CGPoint(x: mid.minX, y: y), CGPoint(x: mid.maxX, y: y)] }
+        for x in stride(from: mid.minX + ringRadius, to: mid.maxX - ringRadius, by: 3) { pts += [CGPoint(x: x, y: mid.minY), CGPoint(x: x, y: mid.maxY)] }
+        for y in stride(from: mid.minY + ringRadius, to: mid.maxY - ringRadius, by: 3) { pts += [CGPoint(x: mid.minX, y: y), CGPoint(x: mid.maxX, y: y)] }
         let locals = placedHoles.map { CGRect(x: $0.minX - outer.minX, y: outer.maxY - $0.maxY, width: $0.width, height: $0.height) }
         for p in pts {
             samples += 1
-            let inHole = locals.contains { $0.insetBy(dx: Border.windowCorner, dy: Border.windowCorner).contains(p) }
+            let inHole = locals.contains { $0.insetBy(dx: corner, dy: corner).contains(p) }
             let nearHole = locals.contains { $0.insetBy(dx: -1, dy: -1).contains(p) }
             let drawn = path.contains(p)
             if inHole && drawn { drawnInHole += 1 }
             if !nearHole && !drawn { cutOutside += 1 }
         }
         let holes = placedHoles.map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" }
-        return "border: around \(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))x\(Int(frame.height)) holes [\(holes.joined(separator: "; "))] ring samples \(samples): drawn inside holes \(drawnInHole), cut outside holes \(cutOutside)"
+        return "border: around \(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))x\(Int(frame.height)) holes [\(holes.joined(separator: "; "))] ring samples \(samples): drawn inside holes \(drawnInHole), cut outside holes \(cutOutside), corner \(Int(ringRadius - width / 2))"
     }
 
+    private var ringRadius: CGFloat { CGFloat(radius ?? corner) + width / 2 }
     private var placed: CGRect?
     private var hidden = false
     private var placedHoles: [CGRect] = []
-    /// Window corner radius (Tahoe).
-    private static let windowCorner: CGFloat = 12
-
     private func place(_ frame: CGRect, holes: [CGRect]) {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let outer = frame.insetBy(dx: -width, dy: -width)
@@ -118,8 +121,10 @@ final class Border {
         if window.frame != appKit { window.setFrame(appKit, display: false) }
         let bounds = CGRect(origin: .zero, size: appKit.size)
         gradient.frame = bounds
+        // The ring's centre line is half a width outside the window: its radius is the window's plus that.
+        let r = ringRadius
         let ring = CGPath(roundedRect: bounds.insetBy(dx: width / 2, dy: width / 2),
-                          cornerWidth: radius, cornerHeight: radius, transform: nil)
+                          cornerWidth: r, cornerHeight: r, transform: nil)
             .copy(strokingWithWidth: width, lineCap: .butt, lineJoin: .miter, miterLimit: 10)
         if relevant.isEmpty {
             mask.path = ring
@@ -128,7 +133,7 @@ final class Border {
             let cut = CGMutablePath()
             for h in relevant {
                 let local = CGRect(x: h.minX - outer.minX, y: outer.maxY - h.maxY, width: h.width, height: h.height)
-                cut.addRoundedRect(in: local, cornerWidth: Border.windowCorner, cornerHeight: Border.windowCorner)
+                cut.addRoundedRect(in: local, cornerWidth: corner, cornerHeight: corner)   // windows in front: same corners
             }
             mask.path = ring.subtracting(cut)
         }

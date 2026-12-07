@@ -42,7 +42,7 @@ struct Config {
     var stackOffset = 30.0
     var border = false              // active-window border
     var borderWidth = 2.0
-    var borderRadius = 12.0
+    var borderRadius: Double? = nil   // nil: match each window's corners
     /// Active border gradient and its angle in degrees (0 = left to right).
     var borderColors = [HexColor(r: 0x33 / 255.0, g: 0xcc / 255.0, b: 1, a: 0xee / 255.0),
                         HexColor(r: 0, g: 1, b: 0x99 / 255.0, a: 0xee / 255.0)]
@@ -131,7 +131,7 @@ struct Config {
             case ("settings.border", "width"):
                 c.borderWidth = value.number ?? c.borderWidth
             case ("settings.border", "radius"):
-                c.borderRadius = value.number ?? c.borderRadius
+                c.borderRadius = value.number   // "auto": match the windows
             case ("settings.border", "active_colors"):
                 let colors = (value.array ?? [value]).compactMap { $0.string.flatMap(HexColor.init) }
                 if !colors.isEmpty { c.borderColors = colors } else { c.unsupported.append("border active_colors: \(describe(value))") }

@@ -324,8 +324,12 @@ private struct AppearancePane: View {
                     NumberRow(label: "Width", value: c.borderWidth, range: 1...10, step: 1, unit: "px") {
                         model.set("settings.border", "width", .number($0))
                     }
-                    NumberRow(label: "Corner radius", value: c.borderRadius, range: 0...24, step: 1, unit: "px") {
-                        model.set("settings.border", "radius", .number($0))
+                    Toggle("Match window corners", isOn: Binding(get: { c.borderRadius == nil },
+                                                                  set: { model.set("settings.border", "radius", $0 ? .string("auto") : .number(16)) }))
+                    if let radius = c.borderRadius {
+                        NumberRow(label: "Corner radius", value: radius, range: 0...24, step: 1, unit: "px") {
+                            model.set("settings.border", "radius", .number($0))
+                        }
                     }
                     LabeledContent("Colors") {
                         HStack(spacing: 8) {
@@ -1032,7 +1036,7 @@ private struct DesktopPreview: View {
                 if config.border, let inactive {
                     let w = max(1, config.borderWidth * k)
                     ForEach(Array([top, bottom].enumerated()), id: \.offset) { _, r in
-                        RoundedRectangle(cornerRadius: config.borderRadius * k + w, style: .continuous)
+                        RoundedRectangle(cornerRadius: (config.borderRadius ?? 16) * k + w, style: .continuous)
                             .strokeBorder(LinearGradient(colors: inactive.count == 1 ? [inactive[0].swiftUI, inactive[0].swiftUI] : inactive.map(\.swiftUI),
                                                          startPoint: .bottomLeading, endPoint: .topTrailing), lineWidth: w)
                             .frame(width: r.width + 2 * w, height: r.height + 2 * w)
@@ -1042,7 +1046,7 @@ private struct DesktopPreview: View {
                 if config.border {
                     let w = max(1, config.borderWidth * k)
                     let (s, e) = Border.gradientPoints(angle: config.borderAngle)
-                    RoundedRectangle(cornerRadius: config.borderRadius * k + w, style: .continuous)
+                    RoundedRectangle(cornerRadius: (config.borderRadius ?? 16) * k + w, style: .continuous)
                         .strokeBorder(LinearGradient(colors: colors.map(\.swiftUI),
                                                      startPoint: UnitPoint(x: s.x, y: 1 - s.y), endPoint: UnitPoint(x: e.x, y: 1 - e.y)),
                                       lineWidth: w)

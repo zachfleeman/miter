@@ -44,11 +44,16 @@ symbol and a 0 return don't mean the call worked.
 - **Border**: our own window at level normal+1 (above all normal windows
   without ordering calls; ordering costs ~7 ms and fails for background
   apps). So windows in front of the focused one must be *cut out* of the
-  ring (filled ring minus rounded rects, 12 px Tahoe corners). Cuts are
+  ring (filled ring minus rounded rects at the windows' corner radius). Cuts are
   recomputed after focus changes, clicks and window changes (now, +50,
   +200 ms) and every 250 ms while a floating window is near the border,
   because apps can reorder windows with no event. It fades out while
   windows animate or are dragged (another process can't keep pace).
+- Window corner radius: `SLSWindowIteratorGetResolvedCornerRadii` (via
+  `SLSWindowQueryWindows`; returns two doubles) — 16 px for every app
+  window, dialog and panel on macOS 27 (12 on earlier releases). ~25 µs,
+  cached per window. The border ring's centre line is that plus half its
+  width; config `radius = "auto"` (or unset) matches it.
 - An accessory app (Miter) can be active with a window open: the border
   hides while Miter is active, or it would draw over Settings.
 - **Dialogs**: subroles `AXDialog`/`AXSystemDialog`, AXIdentifier

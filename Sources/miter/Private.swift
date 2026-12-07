@@ -27,6 +27,24 @@ enum SkyLight {
     private static let getWindowBounds = sym("SLSGetWindowBounds", GetBoundsFn.self)
     private static let cid: Int32 = mainConnection?() ?? 0
 
+    typealias QueryFn = @convention(c) (Int32, CFArray, Int32) -> Unmanaged<CFTypeRef>?
+    typealias CopyFn = @convention(c) (CFTypeRef) -> Unmanaged<CFTypeRef>?
+    typealias AdvanceFn = @convention(c) (CFTypeRef) -> Bool
+    typealias RadiiFn = @convention(c) (CFTypeRef) -> CGSize   // two doubles, returned in d0/d1
+    private static let query = sym("SLSWindowQueryWindows", QueryFn.self)
+    private static let copyWindows = sym("SLSWindowQueryResultCopyWindows", CopyFn.self)
+    private static let advance = sym("SLSWindowIteratorAdvance", AdvanceFn.self)
+    private static let radii = sym("SLSWindowIteratorGetResolvedCornerRadii", RadiiFn.self)
+
+    /// The corner radius the WindowServer draws `wid` with (16 for app windows on macOS 27).
+    static func cornerRadius(_ wid: CGWindowID) -> CGFloat? {
+        guard let query, let copyWindows, let advance, let radii,
+              let q = query(cid, [wid] as CFArray, 0)?.takeRetainedValue(),
+              let it = copyWindows(q)?.takeRetainedValue(), advance(it) else { return nil }
+        let r = radii(it).width
+        return r.isFinite && r > 0 && r < 64 ? r : nil
+    }
+
     /// The WindowServer's frame for `wid` (AX coordinates). Read-only; never touches the app.
     typealias CurrentSpaceFn = @convention(c) (Int32, CFString) -> UInt64
     private static let currentSpace = sym("SLSManagedDisplayGetCurrentSpace", CurrentSpaceFn.self)

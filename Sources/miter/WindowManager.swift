@@ -201,6 +201,7 @@ final class WindowManager {
     private var minSizes: [WindowID: MinSize] = [:]
     /// Parked floating windows' frames to come back to, saved at once (a crash mustn't strand them).
     private var parkedFrames: [WindowID: SavedState.ParkedFrame] = [:]
+    private var corners: [WindowID: CGFloat] = [:]
     private var fullscreenHome: [WindowID: (display: CGDirectDisplayID, workspace: Int, spot: Dwindle.Spot?)] = [:]
     private var scratchVisible = false   // scratchpad windows are showing
     private var lastBlocker = ""
@@ -761,6 +762,7 @@ final class WindowManager {
             anims[wid] = nil
             shown[wid] = nil
             parkedFrames[wid] = nil
+            corners[wid] = nil
             openedAt[wid] = nil
             touched.insert(m.display)
             if focused == wid { focused = nil }
@@ -2056,10 +2058,11 @@ final class WindowManager {
                 ?? SkyLight.bounds(f)
             self.borderDrawnAt = frame
             let holes = frame.map { self.borderHoles(for: f, around: $0) } ?? []
+            let corner = self.corner(of: f)
             if self.borderFadedFor == f, let frame {
-                border.fadeIn(around: frame, holes: holes)          // its animation just landed
+                border.fadeIn(around: frame, holes: holes, corner: corner)   // its animation just landed
             } else {
-                border.show(around: frame, holes: holes)
+                border.show(around: frame, holes: holes, corner: corner)
             }
             self.borderFadedFor = nil
             self.refreshBorderHoles()          // follow the order as the focus change lands
@@ -2182,8 +2185,16 @@ final class WindowManager {
             let b = inactiveBorders[wid] ?? Border(width: config.borderWidth, radius: config.borderRadius,
                                                      colors: config.inactiveColors, angle: config.borderAngle)
             inactiveBorders[wid] = b
-            b.show(around: frame, holes: holes)
+            b.show(around: frame, holes: holes, corner: corner(of: wid))
         }
+    }
+
+    /// A window's corner radius as the WindowServer draws it (asked once per window).
+    private func corner(of wid: WindowID) -> CGFloat? {
+        if let r = corners[wid] { return r }
+        let r = SkyLight.cornerRadius(wid)
+        corners[wid] = r
+        return r
     }
 
     /// While a floating window is near the border, recheck the cut every 250 ms
@@ -2302,7 +2313,7 @@ final class WindowManager {
         p("focused: \(focused.map(String.init) ?? "none")")
         let c = config
         p("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), "
-            + "animate \(c.animate) \(c.animationDuration) s, border \(c.border ? "\(c.borderWidth)/\(c.borderRadius)" : "off"), "
+            + "animate \(c.animate) \(c.animationDuration) s, border \(c.border ? "\(c.borderWidth)/\(c.borderRadius.map { "\($0)" } ?? "auto")" : "off"), "
             + "gaps \(c.innerGap)/\(c.outerGap), stack offset \(c.stackOffset), workspaces \(c.workspaceCount), hot reload \(c.hotReload), "
             + "colors \(c.borderColors.map(\.hex).joined(separator: ",")) at \(c.borderAngle)°, curve \(c.animationCurveName), master \(c.masterRatio), "
             + "layouts \(c.workspaceLayouts.keys.sorted().map { "\($0 + 1):\(c.workspaceLayouts[$0]!)" }.joined(separator: ","))")
