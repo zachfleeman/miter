@@ -16,7 +16,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--log"), i + 1 < CommandLine.ar
     freopen(path, "a", stdout); freopen(path, "a", stderr)
 }
 // Under launchd: cap the log at ~20 MB (previous kept as miter.old.log).
-if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "dev.miter",
+if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == Service.label,
    let size = (try? FileManager.default.attributesOfItem(atPath: Service.logPath))?[.size] as? Int, size > 20_000_000 {
     let old = Service.logPath.replacingOccurrences(of: ".log", with: ".old.log")
     try? FileManager.default.removeItem(atPath: old)
@@ -29,8 +29,6 @@ var signalSources: [DispatchSourceSignal] = []
 let args = Array(CommandLine.arguments.dropFirst())
 
 if args.first == "service" { exit(Service.run(Array(args.dropFirst()))) }
-// Only when starting as the window manager (no command): `miter doctor` mustn't change the login item.
-if args.first?.hasPrefix("-") ?? true { Service.repairIfStale(args) }
 
 if args.first == "ctl" {
     let text = args.dropFirst().joined(separator: " ")
@@ -42,7 +40,11 @@ if args.first == "ctl" {
         FileHandle.standardError.write("Miter isn't running\n".data(using: .utf8)!)
         exit(1)
     }
-    print(reply, terminator: "")
+    guard !reply.isEmpty else {
+        FileHandle.standardError.write("Miter is running but not answering (5 s)\n".data(using: .utf8)!)
+        exit(1)
+    }
+    if reply != "\n" { print(reply, terminator: "") }
     exit(reply.hasPrefix("refused") ? 1 : 0)
 }
 
@@ -118,39 +120,41 @@ if CtlSocket.otherRunning() {
     print("Miter is already running (`miter ctl quit` stops it)")
     exit(0)
 }
+// Only when starting as the window manager (no command, and the only one running):
+// `miter doctor` or a second instance mustn't change the login item.
+if args.first?.hasPrefix("-") ?? true { Service.repairIfStale(args) }
 
 CtlSocket.listen { text in
-    do {
-        guard let cmd = Command(text) else { return "refused '\(text)': unknown command" }
-        if !testMode {
-            switch cmd {
-            case .snapshotSettings, .simulateScreen, .simulateLock:
-                print("refused '\(text)': test-only (start with --test)"); return "refused '\(text)': test-only (start with --test)"
-            default: break
-            }
+    guard let cmd = Command(text) else { return "refused '\(text)': unknown command" }
+    if !testMode {
+        switch cmd {
+        case .snapshotSettings, .simulateScreen, .simulateLock:
+            let msg = "refused '\(text)': test-only (start with --test)"
+            print(msg); return msg
+        default: break
         }
-        if manager == nil {                         // waiting for permission, or an exec host
-            if case .quit = cmd { exit(0) }
-            if case .doctor = cmd {
-                var lines = WindowManager.doctorBasics(config: config)
-                if execHost { lines.insert("!!  this Miter is a test exec host: it manages no windows", at: 1) }
-                return lines.joined(separator: "\n")
-            }
-            if execHost, case .exec(let argv) = cmd, allowedExec.contains(argv[0]) {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: argv[0])
-                p.arguments = Array(argv.dropFirst())
-                try? p.run()
-                return "exec \(argv[0])"
-            }
-            return manager == nil && !execHost ? "Miter is waiting for Accessibility permission" : ""
-        }
-        if case .exec(let argv) = cmd, !allowedExec.contains(argv[0]) {
-            print("refused 'ctl exec \(argv[0])': not allowed (start with --allow-exec <path>)")
-            return "refused 'ctl exec \(argv[0])': not allowed (start with --allow-exec <path>)"
-        }
-        return manager.run(cmd)
     }
+    if manager == nil {                         // waiting for permission, or an exec host
+        if case .quit = cmd { exit(0) }
+        if case .doctor = cmd {
+            var lines = WindowManager.doctorBasics(config: config)
+            if execHost { lines.insert("!!  this Miter is a test exec host: it manages no windows", at: 1) }
+            return lines.joined(separator: "\n")
+        }
+        if execHost, case .exec(let argv) = cmd, allowedExec.contains(argv[0]) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: argv[0])
+            p.arguments = Array(argv.dropFirst())
+            try? p.run()
+            return "exec \(argv[0])"
+        }
+        return !execHost ? "Miter is waiting for Accessibility permission" : ""
+    }
+    if case .exec(let argv) = cmd, !allowedExec.contains(argv[0]) {
+        let msg = "refused 'ctl exec \(argv[0])': not allowed (start with --allow-exec <path>)"
+        print(msg); return msg
+    }
+    return manager.run(cmd)
 }
 
 @MainActor func startManaging() {

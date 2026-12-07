@@ -11,6 +11,7 @@ final class StatusBar: NSObject {
     /// Right-click menu (left-click on a number switches to that workspace).
     private var menu = NSMenu()
     private var tiling = false
+    private var tilingSet = false
     /// Each shown number's x-range within the title, and its workspace (0-based).
     private var segments: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
 
@@ -49,6 +50,8 @@ final class StatusBar: NSObject {
     /// Tiling: the workspace numbers and the full menu. Not tiling (waiting for or
     /// lost Accessibility permission): the glyph, and a menu that says why.
     func setTiling(_ on: Bool) {
+        guard !tilingSet || on != tiling else { return }   // called again whenever an app's AX recovers
+        tilingSet = true
         tiling = on
         let menu = NSMenu()
         if on {

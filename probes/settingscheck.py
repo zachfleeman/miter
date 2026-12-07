@@ -88,6 +88,7 @@ try:
     daemon.ctl("set", "settings.layout", "master_ratio", "0.6"); time.sleep(0.6)
     daemon.ctl("set", "settings.border", "angle", "90"); time.sleep(0.6)
     text = open(CONF).read()
+    text = re.sub(r"(?m)^active_colors\s*=.*\n", "", text)   # the user's own colours, if set
     text = text.replace("[settings.border]\n", '[settings.border]\nactive_colors = ["#ff0000", "#0000ff80"]\n', 1)
     open(CONF, "w").write(text); time.sleep(1.5)
     cfg, _ = dump()

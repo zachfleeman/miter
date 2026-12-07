@@ -354,10 +354,11 @@ final class WindowManager {
             }
             return
         }
-        if nowNS() - startedAt > 2_000_000_000 { log("+ app \(app.localizedName ?? "?") (\(pid))") }
+        let launchedSince = nowNS() - startedAt > 2_000_000_000   // launched while miter runs
+        if launchedSince { log("+ app \(app.localizedName ?? "?") (\(pid))") }
         let worker = AppWorker(app: app)
         // Launching apps can make windows ordinary late, with no event: rescan.
-        if nowNS() - startedAt > 2_000_000_000 {          // launched while miter runs
+        if launchedSince {
             for delay in [1.0, 2.5, 5.0] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.rescan(app.processIdentifier) }
             }
@@ -416,7 +417,8 @@ final class WindowManager {
             // Dialogs count only while on screen (some apps keep closed windows as hidden dialogs).
             var skipped = skipped
             let found = found?.filter { w in
-                if w.dialog, !onScreen.contains(w.wid) { skipped[w.wid] = "hidden dialog (\(WindowManager.serverState(w.wid)))"; return false }
+                if w.dialog, !onScreen.contains(w.wid),
+                   !(self.windows[w.wid] != nil && (self.screenUnreliable || self.away)) { skipped[w.wid] = "hidden dialog (\(WindowManager.serverState(w.wid)))"; return false }
                 return true
             }
             let mine = self.windows.filter { $0.value.pid == pid }
@@ -498,8 +500,9 @@ final class WindowManager {
     /// Apps whose windows have been listed since start. One that's busy at start (Xcode
     /// opening a project) keeps its saved places until it answers, up to a minute.
     private var scannedSinceStart = Set<pid_t>()
+    private static let restoreGrace: UInt64 = 60_000_000_000
     private func stillRestoring(_ pid: pid_t) -> Bool {
-        starting || (!scannedSinceStart.contains(pid) && nowNS() - startedAt < 60_000_000_000)
+        starting || (!scannedSinceStart.contains(pid) && nowNS() - startedAt < WindowManager.restoreGrace)
     }
 
     private func savedPlace(_ wid: WindowID, pid: pid_t) -> SavedState.Place? {
@@ -536,18 +539,17 @@ final class WindowManager {
     private var homeSpaces = Set<UInt64>()
     private var away: Bool { !SkyLight.currentSpaces(displays.map(\.id)).isSubset(of: homeSpaces) }
 
-    /// Normal-layer windows that exist at all (on any Space, minimised too).
+    /// App windows (see `appLayers`) that exist at all (on any Space, minimised too).
     nonisolated static func existingWindowIDs() -> Set<WindowID> {
         let list = CGWindowListCopyWindowInfo([], kCGNullWindowID) as? [[String: Any]] ?? []
         return Set(list.compactMap { w in
-            (w[kCGWindowLayer as String] as? Int) == 0 ? (w[kCGWindowNumber as String] as? WindowID) : nil
+            appLayers.contains(w[kCGWindowLayer as String] as? Int ?? -1) ? (w[kCGWindowNumber as String] as? WindowID) : nil
         })
     }
 
     /// Tests: empty the on-screen list, as a real sleep does.
     nonisolated(unsafe) static var simulatedDark = false
 
-    /// Normal-layer windows on screen (works when AX doesn't).
     /// What the WindowServer says about a window, for the log: on screen or not, level, alpha.
     nonisolated static func serverState(_ wid: WindowID) -> String {
         guard let w = (CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]])?.first else { return "WindowServer: no such window" }
@@ -574,7 +576,7 @@ final class WindowManager {
         var tabbedOld = Set<WindowID>(), tabbedNew = Set<WindowID>()
         let leaving = current.subtracting(found.map(\.wid)).subtracting(keep)
         if !leaving.isEmpty, found.contains(where: { !current.contains($0.wid) }) {
-            for w in found where !current.contains(w.wid) {
+            for w in found where !current.contains(w.wid) && !w.dialog {   // a dialog is never a tab
                 guard let old = leaving.first(where: { g in !tabbedOld.contains(g) && sameFrame(g, w.frame) }) else { continue }
                 replaceWindow(old, with: w.wid, worker: worker)
                 tabbedOld.insert(old); tabbedNew.insert(w.wid)
@@ -635,7 +637,8 @@ final class WindowManager {
             }
             windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
             // Parked before a restart (or crash): it comes back to where it was, not the corner.
-            if floating, let p = restored.parked?[String(w.wid)], p.pid == pid {
+            if floating, isOffscreen(w.frame), savedPlace(w.wid, pid: pid) != nil,
+               let p = restored.parked?[String(w.wid)], p.pid == pid {
                 worker.seedParked(w.wid, Rect(x: p.x, y: p.y, width: p.width, height: p.height))
                 parkedFrames[w.wid] = p
             }
@@ -691,8 +694,9 @@ final class WindowManager {
                 }
                 touched.insert(home.id)
             } else if isOffscreen(w.frame) {
-                // Left off-screen (e.g. after a crash): bring it back.
-                recenter(w.wid, pid: pid, frame: w.frame)
+                // Left off-screen (e.g. after a crash): back where it was if known, else centred.
+                if parkedFrames[w.wid] != nil, let m = windows[w.wid] { unpark(w.wid, m) }
+                else { recenter(w.wid, pid: pid, frame: w.frame) }
             }
             log("+ window \(w.wid) \(worker.name) \(floating ? (ruled ? "floating (rule)" : "floating") : "tiled")")
         }
@@ -706,9 +710,12 @@ final class WindowManager {
 
     /// Whether `wid` was last at `frame` (a new tab window takes its tab group's frame).
     private func sameFrame(_ wid: WindowID, _ frame: Rect) -> Bool {
-        let r = lastFrames[wid] ?? shown[wid] ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
-        guard let r else { return false }
-        return abs(r.x - frame.x) <= 6 && abs(r.y - frame.y) <= 6 && abs(r.width - frame.width) <= 6 && abs(r.height - frame.height) <= 6
+        func near(_ r: Rect) -> Bool {
+            abs(r.x - frame.x) <= 6 && abs(r.y - frame.y) <= 6 && abs(r.width - frame.width) <= 6 && abs(r.height - frame.height) <= 6
+        }
+        // Target, last shown or actual: a window mid-animation or snapped to cells may be at any.
+        return [lastFrames[wid], shown[wid], SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }]
+            .contains { $0.map(near) ?? false }
     }
 
     /// `new` takes `old`'s place everywhere: tile, workspace, zoom, focus, learned size.
@@ -729,7 +736,8 @@ final class WindowManager {
         openedAt[old] = nil
         anims[old] = nil
         inactiveBorders.removeValue(forKey: old)?.close()
-        worker.adopt(old, as: new)
+        worker.adopt(old, as: new, at: lastFrames[new] ?? shown[new])
+        leftThisRun.insert(old)
         if focused == old { focused = new }
         log("~ window \(old) → \(new) \(worker.name) (tab)")
     }
@@ -752,6 +760,7 @@ final class WindowManager {
             minSizes[wid] = nil
             anims[wid] = nil
             shown[wid] = nil
+            parkedFrames[wid] = nil
             openedAt[wid] = nil
             touched.insert(m.display)
             if focused == wid { focused = nil }
@@ -1316,7 +1325,6 @@ final class WindowManager {
     }
 
     private func handleReload() -> String {
-        var what = ""
         let old = config
         config = Config.load(path: config.file, fallbackMod: .maskCommand)
         configStamp = Config.stamp(config.file)
@@ -1337,8 +1345,7 @@ final class WindowManager {
         onConfigReload?(config)
         for set in spaces.values { applyWorkspaceLayouts(set) }
         layoutAll()
-        what = "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
-        return what
+        return "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
     }
 
     /// When the last command started (for timing the work it causes).
@@ -1528,22 +1535,17 @@ final class WindowManager {
         return what
     }
 
-    // MARK: Commands
-
     private func handleSwap(_ dir: Direction) -> String {
-        var what = ""
         guard let f = focused, let fm = windows[f], !fm.floating,
-              let target = neighbor(dir), let tm = windows[target], !tm.floating else { what = "swap: nothing"; return what }
+              let target = neighbor(dir), let tm = windows[target], !tm.floating else { return "swap: nothing" }
         swapTiles(f, target)
         focusedDisplay = tm.display
         layout([fm.display, tm.display])
-        what = "swap \(dir) \(f)↔\(target)"
-        return what
+        return "swap \(dir) \(f)↔\(target)"
     }
 
     private func handleToggleFloat() -> String {
-        var what = ""
-        guard let f = focused, let m = windows[f] else { return what }
+        guard let f = focused, let m = windows[f] else { return "" }
         if m.floating {
             windows[f]?.floating = false
             let d = displays.first { $0.id == m.display } ?? displays[0]
@@ -1556,8 +1558,7 @@ final class WindowManager {
         }
         workers[m.pid]?.invalidate(f)
         layout([m.display])
-        what = "float \(f) → \(windows[f]?.floating == true ? "floating" : "tiled")"
-        return what
+        return "float \(f) → \(windows[f]?.floating == true ? "floating" : "tiled")"
     }
 
     private func handleFullscreen() -> String {
@@ -1576,27 +1577,23 @@ final class WindowManager {
     }
 
     private func handleResize(_ px: Double, _ axis: Orientation?, _ window: WindowID?) -> String {
-        var what = ""
         guard let f = window ?? focused, let m = windows[f], !m.floating,
-              let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] else { return what }
+              let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] else { return "" }
         if let set = spaces[m.display], set.modes[set.active] == .master, axis != .vertical {
             let grow = tree.windowIDs.first == f ? px : -px
             set.masterRatio[set.active] = min(0.9, max(0.1, set.masterRatio[set.active] + grow / d.visible.width))
             layout([m.display])
-            what = "master width \(Int(set.masterRatio[set.active] * 100))%"
-            return what
+            return "master width \(Int(set.masterRatio[set.active] * 100))%"
         }
         // resize_window_by has no axis: try width, then height.
         let axes: [Orientation] = axis.map { [$0] } ?? [.horizontal, .vertical]
         let done = axes.first { tree.resize(f, by: px, axis: $0, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
         layout([m.display])
-        what = "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done == nil ? " (no divider)" : "")"
-        return what
+        return "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done == nil ? " (no divider)" : "")"
     }
 
     private func handleMoveToScratchpad() -> String {
-        var what = ""
-        guard let f = focused, let m = windows[f] else { return what }
+        guard let f = focused, let m = windows[f] else { return "" }
         if !m.floating {
             spaces[m.display]?.remove(f)
             lastFrames[f] = nil
@@ -1613,42 +1610,35 @@ final class WindowManager {
             if let back { focus(back) } else { focused = nil; updateBorder() }
         }
         stateChanged()
-        what = "moved \(f) \(name(f)) to the scratchpad"
-        return what
+        return "moved \(f) \(name(f)) to the scratchpad"
     }
 
     private func handleToggleStack() -> String {
-        var what = ""
         guard let f = focused, let m = windows[f], !m.floating,
               let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display],
-              tree.toggleStack(f, in: d.visible, gap: config.innerGap) else { what = "stack: nothing"; return what }
+              tree.toggleStack(f, in: d.visible, gap: config.innerGap) else { return "stack: nothing" }
         layout([m.display])
         focus(f)
-        what = tree.stack(of: f).map { "stacked \($0.count) windows" } ?? "unstacked"
-        return what
+        return tree.stack(of: f).map { "stacked \($0.count) windows" } ?? "unstacked"
     }
 
     private func handleJoin(_ dir: Direction) -> String {
-        var what = ""
         guard let f = focused, let m = windows[f], !m.floating, let target = neighbor(dir),
               let tm = windows[target], tm.display == m.display, !tm.floating,
-              let d = displays.first(where: { $0.id == m.display }) else { what = "join: nothing"; return what }
+              let d = displays.first(where: { $0.id == m.display }) else { return "join: nothing" }
         trees[m.display]?.join(f, into: target, in: d.visible, gap: config.innerGap)
         layout([m.display])
         focus(f)
-        what = "joined \(f) into \(target)'s stack"
-        return what
+        return "joined \(f) into \(target)'s stack"
     }
 
     private func handleUnjoin() -> String {
-        var what = ""
         guard let f = focused, let m = windows[f], let d = displays.first(where: { $0.id == m.display }),
-              trees[m.display]?.stack(of: f) != nil else { what = "unjoin: not stacked"; return what }
+              trees[m.display]?.stack(of: f) != nil else { return "unjoin: not stacked" }
         trees[m.display]?.unjoin(f, in: d.visible, gap: config.innerGap)
         layout([m.display])
         focus(f)
-        what = "unjoined \(f)"
-        return what
+        return "unjoined \(f)"
     }
 
     private func handleExec(_ argv: [String]) -> String {
@@ -1779,7 +1769,7 @@ final class WindowManager {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.parkedFrames[wid] = .init(x: r.x, y: r.y, width: r.width, height: r.height, pid: pid)
-                    self.currentState().save()                       // now, not 0.5 s later
+                    self.save()                                      // now, not 0.5 s later
                 }
             }
             return
@@ -1841,6 +1831,10 @@ final class WindowManager {
     }
 
     /// Refresh the menu bar now and save state shortly, both off the hot path.
+    private static let saveQueue = DispatchQueue(label: "miter.state", qos: .utility)
+    /// Snapshot now, write in order off main.
+    private func save() { let s = currentState(); WindowManager.saveQueue.async { s.save() } }
+
     private func stateChanged() {
         DispatchQueue.main.async { [weak self] in
             guard let self, let d = self.commandDisplay(), let set = self.spaces[d] else { return }
@@ -1853,8 +1847,7 @@ final class WindowManager {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
             self.savePending = false
-            let state = self.currentState()
-            DispatchQueue.global(qos: .utility).async { state.save() }
+            self.save()
         }
     }
 
@@ -1921,10 +1914,9 @@ final class WindowManager {
     private func currentState() -> SavedState {
         var s = SavedState()
         // While starting, keep saved places of windows not reported yet.
-        if nowNS() - startedAt < 60_000_000_000 {   // (stillRestoring filters per app)
-            for (key, place) in restored.windows where stillRestoring(place.pid) && (workers[place.pid] != nil || NSRunningApplication(processIdentifier: place.pid) != nil) {
-                s.windows[key] = place
-            }
+        for (key, place) in restored.windows where stillRestoring(place.pid)
+            && (workers[place.pid] != nil || NSRunningApplication(processIdentifier: place.pid) != nil) {
+            s.windows[key] = place
         }
         for (wid, m) in windows {
             s.windows[String(wid)] = .init(display: m.display, workspace: m.workspace, pid: m.pid, floating: m.floating ? true : nil)
@@ -1938,7 +1930,7 @@ final class WindowManager {
         }
         s.layouts = layouts
         s.minSizes = Dictionary(uniqueKeysWithValues: minSizes.map { (String($0.key), $0.value) })
-        var parked = Dictionary(uniqueKeysWithValues: parkedFrames.filter { windows[$0.key] != nil }.map { (String($0.key), $0.value) })
+        var parked = Dictionary(uniqueKeysWithValues: parkedFrames.map { (String($0.key), $0.value) })
         for (key, p) in restored.parked ?? [:] where parked[key] == nil && stillRestoring(p.pid)
             && NSRunningApplication(processIdentifier: p.pid) != nil {   // apps that haven't answered yet keep theirs
             parked[key] = p
@@ -1988,7 +1980,8 @@ final class WindowManager {
 
     /// Brings every parked window back on screen, then exits.
     func restoreAndExit() -> Never {
-        currentState().save()
+        let state = currentState()
+        WindowManager.saveQueue.sync { state.save() }
         border?.show(around: nil)
         covers.hideAll()
         let group = DispatchGroup()
@@ -2271,7 +2264,7 @@ final class WindowManager {
         if stuck.isEmpty { ok("\(windows.count) windows managed in \(workers.count) apps") }
         else { bad("not answering Accessibility (retrying): \(stuck.sorted().joined(separator: ", "))") }
         let saved = SavedState.load()
-        let gone = (saved.parked ?? [:]).keys.filter { windows[WindowID($0) ?? 0] == nil }
+        let gone = (saved.parked ?? [:]).filter { windows[WindowID($0.key) ?? 0] == nil && !stillRestoring($0.value.pid) }
         if gone.isEmpty { ok("saved state \(SavedState.path)") }
         else { bad("saved state lists \(gone.count) parked window(s) not found: they'll be dropped at the next save") }
         return out.joined(separator: "\n")

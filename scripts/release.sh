@@ -17,6 +17,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=${1:?usage: scripts/release.sh <version, e.g. 0.1.0>}
+[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version like 0.1.5 (no v)"; exit 1; }
 REPO=${MITER_REPO:?set MITER_REPO=<github-user>/miter}
 PROFILE=${MITER_NOTARY_PROFILE:-miter-notary}
 
@@ -25,7 +26,7 @@ git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null && { echo "v$VERSION 
 
 identities=$(security find-identity -v -p codesigning)
 if [ -z "${MITER_SIGN_IDENTITY:-}" ]; then
-    MITER_SIGN_IDENTITY=$(printf '%s\n' "$identities" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+    MITER_SIGN_IDENTITY=$(printf '%s\n' "$identities" | sed -n '/Developer ID Application/{s/.*"\(Developer ID Application: [^"]*\)".*/\1/p;q;}')
 fi
 [ -n "$MITER_SIGN_IDENTITY" ] || { echo "no 'Developer ID Application' certificate in the keychain"; exit 1; }
 

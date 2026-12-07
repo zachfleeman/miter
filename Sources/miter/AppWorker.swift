@@ -352,12 +352,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         if schedule { queue.async { [self] in drain() } }
     }
 
-    /// A tab replaced `old`: `new` is where `old` was, so nothing needs writing.
-    func adopt(_ old: WindowID, as new: WindowID) {
+    /// A tab replaced `old` at the same frame: `rect` counts as applied, so nothing is written
+    /// (discover has already dropped `old`'s state).
+    func adopt(_ old: WindowID, as new: WindowID, at rect: Rect?) {
         urgent { [self] in
-            if let r = lastApplied.removeValue(forKey: old) { lastApplied[new] = r }
+            lastApplied[new] = rect
             if let r = parkedFrom.removeValue(forKey: old) { parkedFrom[new] = r }
-            generation[new] = (generation.removeValue(forKey: old) ?? 0) + 1
         }
     }
 

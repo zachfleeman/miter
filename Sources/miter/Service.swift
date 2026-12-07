@@ -12,9 +12,9 @@ enum Service {
     static var domain: String { "gui/\(getuid())" }
 
     /// A login item that starts another copy of Miter (an older install, a dev build) is
-    /// pointed at this one. Skipped for test instances (--config / --test).
+    /// pointed at this one. Skipped for test instances (--config / --test / --exec-host).
     static func repairIfStale(_ args: [String]) {
-        guard installed, !args.contains("--config"), !args.contains("--test"),
+        guard installed, !args.contains("--config"), !args.contains("--test"), !args.contains("--exec-host"),
               let exe = realExecutablePath(), exe.contains(".app/Contents/MacOS/"),
               let data = FileManager.default.contents(atPath: plistPath),
               var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -23,7 +23,7 @@ enum Service {
         argv[0] = exe
         plist["ProgramArguments"] = argv
         guard let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
-              (try? out.write(to: URL(fileURLWithPath: plistPath))) != nil else { return }
+              (try? out.write(to: URL(fileURLWithPath: plistPath), options: .atomic)) != nil else { return }
         print("login item now starts \(exe) (was \(first))")
     }
 
@@ -94,7 +94,7 @@ enum Service {
             try FileManager.default.createDirectory(atPath: (plistPath as NSString).deletingLastPathComponent,
                                                     withIntermediateDirectories: true)
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-            try data.write(to: URL(fileURLWithPath: plistPath))
+            try data.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
         } catch {
             print("couldn't write \(plistPath): \(error.localizedDescription)"); return 1
         }

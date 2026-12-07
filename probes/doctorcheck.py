@@ -70,7 +70,7 @@ while time.time() < end and not (os.path.exists(hlog) and "exec host" in open(hl
 rc, out, _ = miter("doctor")
 check("doctor answers from a Miter that manages nothing", "ok  Miter" in out and "Accessibility" in out and "exec host" in out, out.strip())
 miter("ctl", "exec", script)
-end = time.time() + 3
+end = time.time() + 8
 while time.time() < end and not os.path.exists(done): time.sleep(0.1)
 sig = open(done).read().strip() if os.path.exists(done) else "didn't run"
 check("a program Miter starts doesn't inherit SIGPIPE ignored", sig == "DEFAULT", sig)

@@ -18,15 +18,23 @@ enum CtlSocket {
         return addr
     }
 
+    /// A socket connected to the running Miter, or nil.
+    private static func connected() -> Int32? {
+        guard var addr = address() else { return nil }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        if ok != 0 { close(fd); return nil }
+        return fd
+    }
+
     /// Is another Miter answering on the socket?
     static func otherRunning() -> Bool {
-        guard var addr = address() else { return false }
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        return withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        } == 0
+        guard let fd = connected() else { return false }
+        close(fd)
+        return true
     }
 
     /// Start accepting commands; `handle` runs on the main queue, its reply goes back to the sender.
@@ -51,6 +59,9 @@ enum CtlSocket {
             defer { close(conn) }
             var uid: uid_t = 0, gid: gid_t = 0
             guard getpeereid(conn, &uid, &gid) == 0, uid == getuid() else { return }
+            var tv = timeval(tv_sec: 1, tv_usec: 0)      // a stalled client mustn't block later ones
+            setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             var data = Data()
             var buf = [UInt8](repeating: 0, count: 4096)
             while data.count < 65_536 {
@@ -60,7 +71,7 @@ enum CtlSocket {
             }
             guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }   // empty: otherRunning's probe
             let reply = DispatchQueue.main.sync { MainActor.assumeIsolated { handle(text) } }
-            let bytes = Array((reply.isEmpty ? "" : reply + "\n").utf8)
+            let bytes = Array((reply + "\n").utf8)       // always one byte at least: "answered"
             var sent = 0
             while sent < bytes.count {
                 let n = bytes[sent...].withUnsafeBufferPointer { write(conn, $0.baseAddress, $0.count) }
@@ -72,16 +83,11 @@ enum CtlSocket {
         listener = src
     }
 
-    /// Send one command to the running daemon; its reply, or nil if it isn't running.
+    /// Send one command to the running daemon: its reply ("" if it didn't answer in 5 s),
+    /// or nil if it isn't running.
     static func send(_ text: String) -> String? {
-        guard var addr = address() else { return nil }
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
+        guard let fd = connected() else { return nil }
         defer { close(fd) }
-        let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        guard ok == 0 else { return nil }
         let bytes = Array(text.utf8)
         guard write(fd, bytes, bytes.count) == bytes.count else { return nil }
         shutdown(fd, SHUT_WR)
