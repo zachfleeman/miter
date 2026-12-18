@@ -56,6 +56,16 @@ func keyEvents(_ code: String, _ mods: String) -> (CGEvent, CGEvent) {
     return (down, up)
 }
 
+/// A process's first posted event takes ~11 ms (it sets up the connection): post a no-op
+/// first, so timings that start at a key press don't include it.
+func warmUpPosting() {
+    if let e = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: 56, keyDown: false) {
+        e.type = .flagsChanged; e.flags = []
+        e.post(tap: .cghidEventTap)
+    }
+    usleep(40000)
+}
+
 /// Frontmost app (asked over AX, which is current without a run loop) and its focused window.
 func focusedNow() -> (pid_t, CGWindowID) {
     var app: CFTypeRef?
@@ -254,10 +264,22 @@ case "displays":
     CGGetActiveDisplayList(16, &ids, &count)
     for id in ids.prefix(Int(count)) { let b = CGDisplayBounds(id); print(Int(b.minX), Int(b.minY), Int(b.width), Int(b.height)) }
 
+case "presspair":   // presspair <key1> <mods1> <gap ms> <key2> <mods2>: two presses a set time apart; prints both post times (uptime ms)
+    let (d1, u1) = keyEvents(args[1], args[2]), (d2, u2) = keyEvents(args[4], args[5])
+    warmUpPosting()
+    let t1 = nowMS()
+    d1.post(tap: .cghidEventTap)
+    usleep(UInt32(Double(args[3])! * 1000))
+    let t2 = nowMS()
+    d2.post(tap: .cghidEventTap)
+    usleep(15000); u1.post(tap: .cghidEventTap); u2.post(tap: .cghidEventTap)
+    print(String(format: "%.3f %.3f", t1, t2))
+
 case "pressfocus":
     let (down, up) = keyEvents(args[1], args[2])
     let before = focusedNow()
     let limit = Double(args[3])!
+    warmUpPosting()
     let t0 = nowMS()
     down.post(tap: .cghidEventTap)
     var result = "timeout"
@@ -283,6 +305,7 @@ case "presswatch":
         }
         return out
     }
+    warmUpPosting()
     var last = snap()
     for (id, f) in last { print("0.0", id, f, "initial") }
     let t0 = nowMS()
@@ -321,7 +344,7 @@ default:
 // Keys posted with modifier flags leave those modifiers held system-wide (the
 // HID state never sees their release), which turns the user's typing into
 // Option/Cmd characters and makes window drags tile. Always release them.
-if ["press", "pressfocus", "presswatch"].contains(cmd) {
+if ["press", "pressfocus", "presswatch", "presspair"].contains(cmd) {
     let src = CGEventSource(stateID: .hidSystemState)
     for key: CGKeyCode in [58, 61, 55, 54, 59, 62, 56, 60] {
         if let e = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false) {

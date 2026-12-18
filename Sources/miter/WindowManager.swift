@@ -750,6 +750,7 @@ final class WindowManager {
         var touched = Set<CGDirectDisplayID>()
         let now = nowNS()
         leftTiles = leftTiles.filter { now - $0.value.at < 30_000_000_000 }
+        elementIDs = elementIDs.filter { !wids.contains($0.value) }
         for wid in wids {
             guard let m = windows.removeValue(forKey: wid) else { continue }
             if !m.floating {
@@ -777,7 +778,23 @@ final class WindowManager {
     /// (apps that hide windows instead of closing them).
     private func checkOnScreen() {
         guard !screenUnreliable else { return }
-        let onScreen = WindowManager.onScreenWindows()
+        // Read off the main thread (see `lastOrder`). One read at a time; a request during it reads again after.
+        if onScreenReading { onScreenStale = true; return }
+        onScreenReading = true
+        WindowManager.listQueue.async { [weak self] in
+            let onScreen = WindowManager.onScreenWindows()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.onScreenReading = false
+                if self.onScreenStale { self.onScreenStale = false; self.checkOnScreen(); return }
+                self.checkOnScreen(onScreen)
+            }
+        }
+    }
+    private var onScreenReading = false, onScreenStale = false
+
+    private func checkOnScreen(_ onScreen: [WindowID: pid_t]) {
+        guard !screenUnreliable else { return }
         var apps = Set<pid_t>()
         for (wid, m) in windows where onScreen[wid] == nil && !dragging.contains(wid) {
             let showing = m.workspace == WindowManager.scratchpad ? scratchVisible : m.workspace == spaces[m.display]?.active
@@ -805,26 +822,29 @@ final class WindowManager {
     }
 
     private func refreshFocus(pid: pid_t) {
-        workers[pid]?.readFocused { [weak self] wid in
-            guard let self, let wid else { return }
-            // Focus moved to a window we don't know yet (a tab switch, a new tab): rescan the app.
-            guard let m = self.windows[wid] else { self.scheduleRescan(pid); return }
-            self.focused = wid
-            self.updateBorder()
-            // An app activated a window on a hidden workspace: show that workspace,
-            // except just after our own switch or a close.
-            if let set = self.spaces[m.display], m.workspace != set.active, nowNS() - self.lastCloseAt < 1_000_000_000 {
-                // After a close, stay on this workspace.
-                let stay = set.lastFocused[set.active].flatMap { self.windows[$0]?.workspace == set.active ? $0 : nil }
-                    ?? set.activeTree.windowIDs.first { self.windows[$0] != nil }
-                if let stay { self.focus(stay) } else { self.focused = nil; self.updateBorder(); self.focusDesktop() }
-                self.log("after a close, \(self.name(wid)) activated a window on hidden workspace \(m.workspace + 1): staying on \(set.active + 1)")
-                return
-            }
-            if let set = self.spaces[m.display], m.workspace != set.active, nowNS() > self.suppressFollowUntil {
-                let what = self.switchWorkspace(m.display, to: m.workspace, focus: wid)
-                self.log("app activated a hidden window → \(what)")
-            }
+        workers[pid]?.readFocused { [weak self] wid, _ in self?.focusChanged(pid: pid, to: wid) }
+    }
+
+    /// The app in front says `wid` is its focused window.
+    private func focusChanged(pid: pid_t, to wid: WindowID?) {
+        guard let wid else { return }
+        // Focus moved to a window we don't know yet (a tab switch, a new tab): rescan the app.
+        guard let m = windows[wid] else { scheduleRescan(pid); return }
+        focused = wid
+        updateBorder()
+        // An app activated a window on a hidden workspace: show that workspace,
+        // except just after our own switch or a close.
+        if let set = spaces[m.display], m.workspace != set.active, nowNS() - lastCloseAt < 1_000_000_000 {
+            // After a close, stay on this workspace.
+            let stay = set.lastFocused[set.active].flatMap { windows[$0]?.workspace == set.active ? $0 : nil }
+                ?? set.activeTree.windowIDs.first { windows[$0] != nil }
+            if let stay { focus(stay) } else { focused = nil; updateBorder(); focusDesktop() }
+            log("after a close, \(name(wid)) activated a window on hidden workspace \(m.workspace + 1): staying on \(set.active + 1)")
+            return
+        }
+        if let set = spaces[m.display], m.workspace != set.active, nowNS() > suppressFollowUntil {
+            let what = switchWorkspace(m.display, to: m.workspace, focus: wid)
+            log("app activated a hidden window → \(what)")
         }
     }
 
@@ -1139,8 +1159,9 @@ final class WindowManager {
             return
         }
         focused = target
-        updateBorder()
         workers[m.pid]?.focus(target, raise: zoomed[m.display] != nil)
+        updateBorder()
+        applyBorder()
         log("mouse → focus \(target) \(workers[m.pid]?.name ?? "")")
     }
 
@@ -1533,6 +1554,7 @@ final class WindowManager {
         case .quit:
             restoreAndExit()
         }
+        applyBorder()          // with the key press, not behind the events the command causes
         log(String(format: "%@  [%.0f µs hot path]", what, Double(nowNS() - t0) / 1e3))
         return what
     }
@@ -2039,35 +2061,45 @@ final class WindowManager {
         return m.workspace == spaces[m.display]?.active || (m.workspace == WindowManager.scratchpad && scratchVisible)
     }
 
-    /// Moves the border to the focused window's frame, after the command.
+    /// Asks for the border to move to the focused window's frame: once per run-loop turn,
+    /// or sooner when a command ends (`applyBorder`).
     /// Faded out while the window animates; tick calls this again when it lands.
     private func updateBorder() {
+        guard border != nil, !borderPending else { return }
+        borderPending = true
+        DispatchQueue.main.async { [weak self] in self?.applyBorder() }
+    }
+    private var borderPending = false
+
+    /// Does a requested border update now. Commands call it before they return: left to the
+    /// main queue, it waits behind the events the command causes (see CLAUDE.md).
+    private func applyBorder() {
+        guard borderPending else { return }
+        borderPending = false
         guard let border else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            guard let f = self.focused, self.borderShows(f), !NSApp.isActive else {
-                self.borderFadedFor = nil; border.show(around: nil); self.updateInactiveBorders(); return
-            }
-            if self.anims[f] != nil || self.borderDragHold == f {
-                if self.borderFadedFor != f { border.fadeOut(); self.borderFadedFor = f }
-                self.updateInactiveBorders()
-                return
-            }
-            let frame = self.lastFrames[f]?.cg
-                ?? self.shown[f]?.cg
-                ?? SkyLight.bounds(f)
-            self.borderDrawnAt = frame
-            let holes = frame.map { self.borderHoles(for: f, around: $0) } ?? []
-            let corner = self.corner(of: f)
-            if self.borderFadedFor == f, let frame {
-                border.fadeIn(around: frame, holes: holes, corner: corner)   // its animation just landed
-            } else {
-                border.show(around: frame, holes: holes, corner: corner)
-            }
-            self.borderFadedFor = nil
-            self.refreshBorderHoles()          // follow the order as the focus change lands
-            self.updateInactiveBorders()
+        guard let f = focused, borderShows(f), !NSApp.isActive else {
+            borderFadedFor = nil; border.show(around: nil); updateInactiveBorders(); return
         }
+        if anims[f] != nil || borderDragHold == f {
+            if borderFadedFor != f { border.fadeOut(); borderFadedFor = f }
+            updateInactiveBorders()
+            return
+        }
+        let frame = lastFrames[f]?.cg
+            ?? shown[f]?.cg
+            ?? SkyLight.bounds(f)
+        borderDrawnAt = frame
+        // Cut with the order last read; recutBorder reads the new one off the main thread.
+        let holes = frame.map { borderHoles(for: f, around: $0, order: lastOrder) } ?? []
+        let corner = corner(of: f)
+        if borderFadedFor == f, let frame {
+            border.fadeIn(around: frame, holes: holes, corner: corner)   // its animation just landed
+        } else {
+            border.show(around: frame, holes: holes, corner: corner)
+        }
+        borderFadedFor = nil
+        refreshBorderHoles()          // follow the order as the focus change lands
+        updateInactiveBorders()
     }
 
     private func focus(_ target: WindowID, afterFrames: Bool = false) {
@@ -2115,9 +2147,22 @@ final class WindowManager {
     private var borderDrawnAt: CGRect?
 
     /// Floating windows over the focused window's border and in front of it.
-    private func borderHoles(for f: WindowID, around frame: CGRect) -> [CGRect] {
-        framesInFront(of: f, overlapping: frame.insetBy(dx: -20, dy: -20), floatingOnly: true, order: WindowManager.onScreenOrder())
+    private func borderHoles(for f: WindowID, around frame: CGRect, order: [WindowID]) -> [CGRect] {
+        framesInFront(of: f, overlapping: frame.insetBy(dx: -20, dy: -20), floatingOnly: true, order: order)
     }
+
+    /// Is a floating window showing on `f`'s display? Only those can be in front of the
+    /// border; without one, no window order is needed.
+    private func floatingShowing(with f: WindowID) -> Bool {
+        guard let d = windows[f]?.display else { return false }
+        return windows.contains { $0.key != f && $0.value.floating && $0.value.display == d && isShowing($0.value) }
+    }
+
+    /// Front-to-back order as last read. Window lists are read on `listQueue`, never on the
+    /// main thread in a hot path: the WindowServer answers after the frame it's drawing (see CLAUDE.md).
+    private var lastOrder: [WindowID] = []
+    private var orderReading = false, orderStale = false
+    private static let listQueue = DispatchQueue(label: "miter.windowlist", qos: .userInteractive)
 
     /// A showing window's frame: its tile, or where the WindowServer shows it (floating).
     private func shownFrame(_ wid: WindowID, _ m: Managed) -> CGRect? {
@@ -2149,10 +2194,27 @@ final class WindowManager {
     private var holesSettle: [DispatchWorkItem] = []
 
     private func recutBorder() {
-        guard let border, let f = focused, borderFadedFor == nil, let drawn = borderDrawnAt else { return }
-        border.setHoles(borderHoles(for: f, around: drawn))
-        updateInactiveBorders()
-        watchHoles()
+        guard let border, let f = focused, borderFadedFor == nil, borderDrawnAt != nil else { return }
+        guard floatingShowing(with: f) || (config.border && config.inactiveBorder) else {
+            border.setHoles([])
+            return
+        }
+        // One read at a time; a request during it reads again after.
+        if orderReading { orderStale = true; return }
+        orderReading = true
+        WindowManager.listQueue.async { [weak self] in
+            let order = WindowManager.onScreenOrder()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.orderReading = false
+                self.lastOrder = order
+                if self.orderStale { self.orderStale = false; self.recutBorder(); return }
+                guard let f = self.focused, self.borderFadedFor == nil, let drawn = self.borderDrawnAt else { return }
+                self.border?.setHoles(self.borderHoles(for: f, around: drawn, order: order))
+                self.updateInactiveBorders(order: order)
+                self.watchHoles()
+            }
+        }
     }
 
     // MARK: Inactive borders
@@ -2160,7 +2222,7 @@ final class WindowManager {
     /// Borders around the other showing windows (settings.border.inactive_enabled).
     private var inactiveBorders: [WindowID: Border] = [:]
 
-    private func updateInactiveBorders() {
+    private func updateInactiveBorders(order known: [WindowID]? = nil) {
         let enabled = config.border && config.inactiveBorder
         // Hide while windows move, as the focused border does.
         if enabled, NSApp.isActive || !anims.isEmpty || borderDragHold != nil {
@@ -2178,7 +2240,7 @@ final class WindowManager {
             inactiveBorders[wid] = nil
         }
         guard !frames.isEmpty else { return }
-        let order = WindowManager.onScreenOrder()
+        let order = known ?? lastOrder
         for (wid, frame) in frames {
             let band = frame.insetBy(dx: -config.borderWidth, dy: -config.borderWidth)
             let holes = framesInFront(of: wid, overlapping: band, floatingOnly: false, order: order)
@@ -2359,18 +2421,28 @@ final class WindowManager {
         worker.observer = obs
     }
 
+    /// An AX element's window id, remembered: asking can be a round trip to the app.
+    private var elementIDs: [AXUIElement: WindowID] = [:]
+    private func windowID(of element: AXUIElement) -> WindowID? {
+        if let wid = elementIDs[element] { return wid }
+        var wid: CGWindowID = 0
+        guard _AXUIElementGetWindow(element, &wid) == .success, wid != 0 else { return nil }
+        elementIDs[element] = wid
+        return wid
+    }
+
     fileprivate func handle(_ notification: String, element: AXUIElement, worker: AppWorker) {
         switch notification {
         case kAXWindowMovedNotification, kAXWindowResizedNotification:
             floatingCache = nil
-            var moved: CGWindowID = 0
-            if _AXUIElementGetWindow(element, &moved) == .success, windows[moved]?.floating == true, moved != focused {
-                refreshBorderHoles()
-            }
             // Our own writes fire these too; a held left button means a user drag.
-            guard NSEvent.pressedMouseButtons & 1 != 0 else { return }
-            var wid: CGWindowID = 0
-            guard _AXUIElementGetWindow(element, &wid) == .success, let m = windows[wid] else { return }
+            let pressed = NSEvent.pressedMouseButtons & 1 != 0
+            // Only a floating window's move or a drag matters, and asking which window this is
+            // can be a round trip to the app (every animation step lands here): skip it otherwise.
+            guard pressed || windows.values.contains(where: \.floating) else { return }
+            guard let wid = windowID(of: element) else { return }
+            if windows[wid]?.floating == true, wid != focused { refreshBorderHoles() }
+            guard pressed, let m = windows[wid] else { return }
             // The border steps aside until mouse-up.
             if borderDragHold != wid {
                 borderDragHold = wid
@@ -2382,12 +2454,13 @@ final class WindowManager {
                 log("drag started: \(wid) \(name(wid))")
             }
         case kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification:   // a tab switch sends only MainWindowChanged
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == worker.pid {
-                refreshFocus(pid: worker.pid)
-            } else {
-                // A background app switched windows (a tab): look at its list.
-                worker.readFocused { [weak self] wid in
-                    if let wid, self?.windows[wid] == nil { self?.scheduleRescan(worker.pid) }
+            // Whether the app is in front is asked on its queue: just after a focus change
+            // the answer takes ~10 ms.
+            worker.readFocused(andFront: true) { [weak self] wid, front in
+                if front {
+                    self?.focusChanged(pid: worker.pid, to: wid)
+                } else if let wid, self?.windows[wid] == nil {
+                    self?.scheduleRescan(worker.pid)   // a background app switched windows (a tab)
                 }
             }
             checkOnScreen()

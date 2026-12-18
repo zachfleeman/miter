@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Darwin
 
@@ -67,6 +68,17 @@ enum SkyLight {
     }
 
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
+    typealias GetFrontFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>) -> Int32
+    private static let getFrontProcess = sym("_SLPSGetFrontProcess", GetFrontFn.self)
+
+    /// Is `pid` the app in front, as the WindowServer has it? Safe on any thread.
+    static func isFrontProcess(_ pid: pid_t) -> Bool {
+        var front = ProcessSerialNumber(), mine = ProcessSerialNumber()
+        guard let getFrontProcess, getFrontProcess(&front) == 0, GetProcessForPID(pid, &mine) == 0 else {
+            return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        }
+        return front.highLongOfPSN == mine.highLongOfPSN && front.lowLongOfPSN == mine.lowLongOfPSN
+    }
     static let postEventRecord = sym("SLPSPostEventRecordTo", PostRecordFn.self)
 
     /// Make `wid` key in `pid` (front process + two make-key records).

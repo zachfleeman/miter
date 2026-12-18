@@ -25,7 +25,28 @@ def ctl(*a):
 
 
 def running():
-    return subprocess.run(["pgrep", "-f", re.escape(BIN)], capture_output=True, text=True).stdout.strip()
+    """Pids of any Miter daemon: this build's or another's (the user's login item runs from
+    /Applications). `miter ctl …` and other one-shot commands don't count."""
+    return subprocess.run(["pgrep", "-f", r"Miter\.app/Contents/MacOS/miter( -|$)"], capture_output=True, text=True).stdout.strip()
+
+
+def session_problem():
+    """Why the tests can't run now, or None. On a locked or sleeping screen every app's AX
+    window list is empty: stopping the user's Miter then leaves its parked windows in the
+    corner, and a Miter started there forgets the saved layout."""
+    import ctypes
+    if "CGSSessionScreenIsLocked" in subprocess.run(["ioreg", "-n", "Root", "-d1", "-a"], capture_output=True, text=True).stdout:
+        return "the screen is locked"
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    if cg.CGDisplayIsAsleep(cg.CGMainDisplayID()):
+        return "the display is asleep"
+    return None
+
+
+def require_session():
+    why = session_problem()
+    if why:
+        raise SystemExit(f"not touching the running Miter: {why} (unlock, and run under `caffeinate -di`)")
 
 
 # Test daemons start on this workspace (empty by convention), so test windows
@@ -79,6 +100,7 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=T
     TEST_WORKSPACE (workspace=None to stay put); the user's daemon does neither.
     They use the user's config with TEST_SETTINGS (and `settings`) applied,
     unless `extra` names a --config."""
+    require_session()
     start_at = os.path.getsize(log) if os.path.exists(log) else 0
     if "--config" not in extra:
         extra = list(extra) + ["--config", test_config(log, {**TEST_SETTINGS, **(settings or {})})]
@@ -102,14 +124,16 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=T
     return False
 
 
-def stop(timeout=5):
+def stop(timeout=5, check=True):
+    if check and _restored:
+        require_session()          # about to stop the user's own Miter
     ctl("quit")
     end = time.time() + timeout
     while time.time() < end and running():
         time.sleep(0.1)
     if running():
         # One that isn't on the socket (an older copy): SIGTERM still restores its windows.
-        subprocess.run(["pkill", "-TERM", "-f", re.escape(BIN)], capture_output=True)
+        subprocess.run(["pkill", "-TERM", "-f", r"Miter\.app/Contents/MacOS/miter( -|$)"], capture_output=True)
         end = time.time() + timeout
         while time.time() < end and running():
             time.sleep(0.1)
@@ -134,7 +158,7 @@ def restore_user_daemon():
     _restored = True
     if running():
         ctl("workspace", 1); time.sleep(0.3)        # back to the user's workspace
-    stop()
+    stop(check=False)
     if os.path.exists(AGENT):
         subprocess.run([BIN, "service", "start"], capture_output=True)
         end = time.time() + 6
@@ -162,7 +186,7 @@ def post(*args, timeout=5):
 
 # wmtool subcommands that need the Accessibility grant (AX reads or posted
 # events) run through the daemon; the rest (window lists) run directly.
-NEEDS_GRANT = {"axwatch", "greenbutton", "rightclick", "releasemods", "click", "axlist", "raise", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
+NEEDS_GRANT = {"presspair", "axwatch", "greenbutton", "rightclick", "releasemods", "click", "axlist", "raise", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
 
 
 def wmtool(*args, timeout=15):

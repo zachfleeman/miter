@@ -33,7 +33,7 @@ symbol and a 0 return don't mean the call worked.
 - **Focus** = set `AXMain`, then `_SLPSSetFrontProcessWithOptions`
   (0x200 user-generated) + two `SLPSPostEventRecordTo` make-key records.
   Make-key alone doesn't switch between two windows of one app. Costs:
-  AXMain ~0.8 ms, make-key ~6.9 ms; key-to-focus ~13 ms.
+  AXMain ~0.8 ms, make-key ~6.9 ms; end to end, see Performance.
 - **macOS only puts another app's window in front by focusing it.** So
   floating windows can't be pinned above tiles; Super+Shift+Space
   (`toggle_focus_floating`) brings them forward by focusing them. A
@@ -95,22 +95,71 @@ symbol and a 0 return don't mean the call worked.
 - `SLSManagedDisplayGetCurrentSpace` tells when another Space (a native
   fullscreen app) is showing; the desktop's windows then drop out of AX.
 - CGEvent timestamps are `CLOCK_UPTIME_RAW` ns. Key events reach the tap
-  in ~0.1–0.3 ms.
+  in ~0.1–0.3 ms. A fresh process's *first* posted key reached its command
+  ~11 ms late (0.3–0.5 ms after a no-op event first): `wmtool` warms up
+  before timing a key press.
+- **A WindowServer round trip waits for the frame being drawn.** Any
+  synchronous call (`CGWindowListCopyWindowInfo`, `SLSGetWindowBounds`, a
+  window's `setFrame`) can stall 2–7 ms while the screen updates, and
+  10–26 ms during a workspace switch or an app activation. The SLS list
+  calls (`SLSCopyWindowsWithOptionsAndTags`) are 2–5× cheaper at the median
+  and stall just the same. So window lists are read on `listQueue`, never on
+  the main thread in a hot path; the border is cut with the order last read
+  and recut when the new one arrives, and no order is read unless a floating
+  window is showing.
+- Two more calls that block: `NSWorkspace.frontmostApplication` takes ~10 ms
+  just after a focus change (asked on the app's queue instead, with
+  `_SLPSGetFrontProcess`), and `_AXUIElementGetWindow` is a round trip to
+  the app, up to 14 ms while it's busy (ids are cached per element, and
+  moved/resized notifications skip it unless a drag or a floating window
+  can be involved: every animation step sends one).
+- Main-queue blocks run behind events that are already waiting. A focus
+  change's AX notification arrives ~0.7 ms after the command, so a border
+  update left to `DispatchQueue.main.async` waited behind its handler:
+  commands apply the border before they return (`applyBorder`).
+- A window's new frame shows in *another* process's `SLSGetWindowBounds`
+  about a frame after its owner set it (the owner reads it back at once),
+  and later while an app activation is in flight. That outside view is the
+  nearest thing to "on screen" that can be measured without capture.
 
-## Performance: where the time goes (measured 2026-12-04)
+## Performance: where the time goes (measured 2026-12-17, from the command's start)
 
-- Focus (~15 ms): Miter ~1 ms; AXMain + make-key; the rest is the app
-  switching its key window. Skipping make-key when the app is already in
-  front changed nothing (tried, reverted).
-- Workspace switch (~25 ms): Miter sends every move by +0.1–5 ms (one queue
-  per app); the WindowServer shows them at +14–30 ms (the apps' side).
+- Focus within one app: the app has the key window at +1 ms. Another app:
+  +16–20 ms, all of it the activation (the same with the border off).
+  Skipping make-key when the app is already in front changed nothing
+  (tried, reverted). The border is in the WindowServer at +11 ms (same app)
+  or +23 ms (other app, behind the activation).
+- Workspace switch: Miter sends every move by +0.1–5 ms (one queue per app);
+  the WindowServer has them at +16–23 ms (the apps' side), the border with
+  them.
+- `probes/bench.py` gave focus ~15 ms and switch ~25 ms (2026-12-04), from
+  the key press and before `wmtool` warmed up its event posting; it hasn't
+  been rerun since.
 - New window (Ghostty): ~70 ms until the app shows it, Miter places it
   ~10 ms later, then Ghostty animates to the frame itself (~100 ms) and snaps
   to cells (~300 ms total). Not Miter's.
-- Main thread is busy ~15 ms after a switch (parking covers were ~4 ms of
-  it, now skipped when nothing changed; the rest wasn't pinned down, likely
-  the apps' moved/activated notifications). It doesn't delay the moves.
+- Main thread after a command, before and after the blocking calls above
+  came off it (2026-12-17): a key pressed 8 ms after a switch waited
+  10–11 ms (p90 14) and now ~3 ms (p90 5–7); bound-key delivery to the tap,
+  p90, 8–20 ms → 0.2–0.5 ms; the 'applied … logged' line after a switch
+  +32 → +12 ms. Timed spans on main (an instrumented build, so a lower
+  bound): 29 → 12 ms after a focus change, 39 → 18 ms after a switch (up
+  to 14 window-list reads before), 31 → 2 ms at the start of an animation.
+  What's left is mostly the border's `setFrame` and the menu bar item.
   Moving the key tap off main wouldn't help: commands run on main.
+- Animation: 5–14% of refreshes get no window update (run to run; cause
+  not measured), the same before and after that change. Tried, no better
+  in single runs with about ±4 points of noise: a display link in place of
+  the 8 ms timer, with steps at 0/2/4/6 ms after the refresh (9–22%
+  repeats, worst at 0; timer 9%).
+- Tried, worse: placing the border before sending the focus request (focus
+  4–7 ms later, border no sooner).
+- No SkyLight write reaches another app's window, in any form tried: tags,
+  level, sublevel, alpha, transform, order, move (plain and in
+  transactions); adding one to a Space of our own fails; movement and
+  ordering groups with a foreign parent do nothing. `SLSDisableUpdate` is
+  accepted, but didn't hold back even our own window's move as another
+  process reads it (its effect on compositing can't be read without capture).
 - Floating windows' pre-park frames are written to `state.json` as soon
   as they park (`parked`), so a crash or SIGKILL doesn't strand them in
   the corner; saved places also record `floating`. Saved places hold until
@@ -174,6 +223,11 @@ symbol and a 0 return don't mean the call worked.
 - `swift test` (LayoutCore, ConfigText); `caffeinate -di python3
   probes/regress.py` and `probes/*check.py` end to end.
 - **Run under `caffeinate -di`**: a sleeping display breaks AX mid-run.
+  It keeps a display awake but doesn't wake or unlock one, and on a locked
+  screen every AX window list is empty: a Miter stopped there leaves its
+  parked windows in the corner, and one started there forgets the saved
+  layout. `daemon.py` refuses to stop the running Miter while the screen
+  is locked or asleep.
 - Tests use test windows only (`probes/helper`), on workspaces 6–10,
   never the user's windows; close them by id. They run Miter with a copy
   of the user's config (`daemon.test_config`), never writing the real one,

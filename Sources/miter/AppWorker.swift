@@ -115,10 +115,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
     }
 
-    func readFocused(_ done: @escaping @MainActor (WindowID?) -> Void) {
+    /// The app's focused window and, with `andFront`, whether the app is the one in front.
+    func readFocused(andFront: Bool = false, _ done: @escaping @MainActor (WindowID?, Bool) -> Void) {
         urgent { [self] in
             let f = focusedWindowID()
-            DispatchQueue.main.async { done(f) }
+            let front = andFront && SkyLight.isFrontProcess(pid)
+            DispatchQueue.main.async { done(f, front) }
         }
     }
 
