@@ -41,7 +41,7 @@ if args.first == "ctl" {
         exit(1)
     }
     guard !reply.isEmpty else {
-        FileHandle.standardError.write("Miter is running but not answering (5 s)\n".data(using: .utf8)!)
+        FileHandle.standardError.write("\(CtlSocket.silence)\n".data(using: .utf8)!)
         exit(1)
     }
     if reply != "\n" { print(reply, terminator: "") }
@@ -51,7 +51,7 @@ if args.first == "ctl" {
 if args.first == "doctor" {
     if let reply = CtlSocket.send("doctor") {
         if reply.isEmpty {
-            print("!!  Miter is running but not answering (5 s): `miter service stop && miter service start`, or quit it from the menu bar and reopen it")
+            print("!!  \(CtlSocket.silence): `miter service stop && miter service start`, or quit it from the menu bar and reopen it")
             exit(1)
         }
         print(reply, terminator: "")
@@ -114,6 +114,11 @@ for sig in [SIGINT, SIGTERM] {
 
 // Test-only commands (snapshots, fake sleep) need --test; the login item never passes it.
 let testMode = args.contains("--test")
+// Tests: start as if at the lock screen (--start-dark: with the on-screen list empty as well).
+if testMode, args.contains("--start-locked") || args.contains("--start-dark") {
+    WindowManager.simulatedLocked = true
+    WindowManager.simulatedDark = args.contains("--start-dark")
+}
 
 // One Miter at a time: two would fight over every window.
 if CtlSocket.otherRunning() {
@@ -126,6 +131,13 @@ if args.first?.hasPrefix("-") ?? true { Service.repairIfStale(args) }
 
 CtlSocket.listen { text in
     guard let cmd = Command(text) else { return "refused '\(text)': unknown command" }
+    if case .quit = cmd {
+        // Answered first: the reply goes out when this returns, and quitting never does.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            if manager == nil { exit(0) } else { manager.restoreAndExit() }
+        }
+        return manager == nil ? "quit" : "quit: bringing parked windows back first"
+    }
     if !testMode {
         switch cmd {
         case .snapshotSettings, .simulateScreen, .simulateLock:
@@ -135,7 +147,6 @@ CtlSocket.listen { text in
         }
     }
     if manager == nil {                         // waiting for permission, or an exec host
-        if case .quit = cmd { exit(0) }
         if case .doctor = cmd {
             var lines = WindowManager.doctorBasics(config: config)
             if execHost { lines.insert("!!  this Miter is a test exec host: it manages no windows", at: 1) }

@@ -19,6 +19,9 @@ struct SavedState: Codable, Sendable {
     var parked: [String: ParkedFrame]? = nil
 
     struct ParkedFrame: Codable, Sendable { var x, y, width, height: Double; var pid: Int32 }
+    /// Windows in native fullscreen: the tile each comes back to.
+    var fullscreen: [String: FullscreenHome]? = nil
+    struct FullscreenHome: Codable, Sendable { var display: UInt32; var workspace: Int; var pid: Int32; var spot: Dwindle.Spot? }
 
     struct SavedWorkspace: Codable, Sendable {
         var tree: Dwindle.Node?

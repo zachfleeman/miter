@@ -4,7 +4,9 @@
 //   wmtool list                         on-screen normal windows: wid pid owner x y w h
 //   wmtool press <keycode> <mods>       synthetic key; mods = none or cmd,alt,ctrl,shift
 //   wmtool move <x> <y>                 glide the pointer there (real mouseMoved events)
-//   wmtool drag <x1> <y1> <x2> <y2>     press, drag, release
+//   wmtool drag <x1> <y1> <x2> <y2> [n] press, drag (in n steps of 12 ms, 25 if not given), release
+//   wmtool hold <x> <y> <ms>            press, keep the button down, release
+//   wmtool space                        the main display's current Space: id type
 //   wmtool focused <pid>                frontmost pid, and that app's focused/main window
 //   wmtool watchnew <owner> <ms>        log new windows of <owner>: uptime-ms wid x y w h alpha
 //   wmtool frontmost-to <pid>           make an app frontmost over AX (like Cmd+Tab)
@@ -214,12 +216,27 @@ case "drag":
     let p1 = CGPoint(x: n[0], y: n[1]), p2 = CGPoint(x: n[2], y: n[3])
     post(.mouseMoved, p1); usleep(60000)
     post(.leftMouseDown, p1); usleep(80000)
-    for i in 1...25 {
-        let t = Double(i) / 25
+    let steps = n.count > 4 ? max(1, Int(n[4])) : 25
+    for i in 1...steps {
+        let t = Double(i) / Double(steps)
         post(.leftMouseDragged, CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t))
         usleep(12000)
     }
     usleep(80000); post(.leftMouseUp, p2)
+
+case "space":   // space: the Space the main display shows, and its type (0 a desktop, 4 a fullscreen app's)
+    typealias Cur = @convention(c) (Int32, CFString) -> UInt64
+    typealias Typ = @convention(c) (Int32, UInt64) -> Int32
+    let sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+    let cid = unsafeBitCast(dlsym(sl, "SLSMainConnectionID"), to: (@convention(c) () -> Int32).self)()
+    let uuid = CFUUIDCreateString(nil, CGDisplayCreateUUIDFromDisplayID(CGMainDisplayID())!.takeRetainedValue())!
+    let s = unsafeBitCast(dlsym(sl, "SLSManagedDisplayGetCurrentSpace"), to: Cur.self)(cid, uuid)
+    print(s, unsafeBitCast(dlsym(sl, "SLSSpaceGetType"), to: Typ.self)(cid, s))
+
+case "hold":   // hold <x> <y> <ms>: the left button down there for a while, without moving
+    let p = CGPoint(x: n[0], y: n[1])
+    post(.mouseMoved, p); usleep(60000)
+    post(.leftMouseDown, p); usleep(useconds_t(n[2] * 1000)); post(.leftMouseUp, p)
 
 case "axlist":   // axlist <pid>: the app's AX windows, as miter's discovery sees them
     let app = AXUIElementCreateApplication(pid_t(args[1])!)

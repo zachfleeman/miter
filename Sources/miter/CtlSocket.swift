@@ -83,8 +83,12 @@ enum CtlSocket {
         listener = src
     }
 
-    /// Send one command to the running daemon: its reply ("" if it didn't answer in 5 s),
-    /// or nil if it isn't running.
+    /// Why a command got no reply.
+    static let noAnswer = "Miter is running but not answering (5 s)"
+    static let wentAway = "Miter stopped before answering"
+
+    /// Send one command to the running daemon: its reply ("" if there was none: see
+    /// `silence`), or nil if it isn't running.
     static func send(_ text: String) -> String? {
         guard let fd = connected() else { return nil }
         defer { close(fd) }
@@ -94,11 +98,15 @@ enum CtlSocket {
         var tv = timeval(tv_sec: 5, tv_usec: 0)          // a stuck daemon mustn't hang the terminal
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var reply = Data(), buf = [UInt8](repeating: 0, count: 4096)
+        silence = noAnswer
         while true {                                     // until the daemon closes
             let n = read(fd, &buf, buf.count)
+            if n == 0 { silence = wentAway }             // closed with nothing said: it exited or crashed
             if n <= 0 { break }
             reply.append(buf, count: n)
         }
         return String(decoding: reply, as: UTF8.self)
     }
+    /// After a `send` that returned "": timed out, or the daemon went away.
+    nonisolated(unsafe) static var silence = noAnswer
 }

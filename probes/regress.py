@@ -9,7 +9,7 @@ themselves), closes every test window by id, and leaves the daemon running.
 
 Builds and runs build/Miter.app (see daemon.py for why).
 """
-import os, re, subprocess, sys, tempfile, time
+import os, re, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBES = f"{ROOT}/probes"
@@ -144,6 +144,58 @@ def main():
     ok = wait(lambda: abs(frames()[a][0] - fb[0]) <= 4 and abs(frames()[a][1] - fb[1]) <= 4
                       and abs(frames()[b][0] - fa[0]) <= 4 and abs(frames()[b][1] - fa[1]) <= 4, 3)
     check("drag A onto B swaps them", bool(ok), f"A {frames()[a]} B {frames()[b]}")
+
+    # 4b. A button held somewhere else while a layout moves windows isn't a drag.
+    time.sleep(0.8)
+    f0 = frames(); fa, fb, fc = f0[a], f0[b], f0[c]
+    mark = len(log())
+    held = threading.Thread(target=lambda: wm("hold", fc[0] + fc[2] // 2, fc[1] + fc[3] // 2, 1500)); held.start()
+    time.sleep(0.4)
+    ctl("focus", a); time.sleep(0.1)
+    ctl("swap", "right" if fb[0] > fa[0] + 4 else "left" if fb[0] < fa[0] - 4 else "down" if fb[1] > fa[1] else "up")
+    held.join(); time.sleep(1.0)
+    f1 = frames(); new = log()[mark:]
+    check("button held on C while A and B swap: no drag, C stays, A and B end swapped",
+          "drag started" not in new and "dropped" not in new and "split adjusted" not in new and f1[c] == fc and f1[a] != fa,
+          f"A {fa} → {f1[a]}, B {fb} → {f1[b]}, C {fc} → {f1[c]}; " + " | ".join(l.split("] ", 1)[-1][13:] for l in new.splitlines() if "drag" in l or "dropped" in l or "swap" in l)[:300])
+
+    # 4c. A real drag begun while the layout is still placing the window is still a drag:
+    # taken up at a later move, or (a quick one, over within the half second) at the release.
+    for pause, steps in ((0.25, 8), (0.2, 3)):
+        time.sleep(0.8)
+        f0 = frames(); fa, fb, fc = f0[a], f0[b], f0[c]
+        mark = len(log())
+        ctl("focus", a); time.sleep(0.3)
+        ctl("swap", "right" if fb[0] > fa[0] + 4 else "left" if fb[0] < fa[0] - 4 else "down" if fb[1] > fa[1] else "up")
+        time.sleep(pause)                            # the button goes down as A comes to rest at B's place
+        wm("drag", fb[0] + fb[2] // 2, fb[1] + 14, fc[0] + fc[2] // 2, fc[1] + fc[3] // 2, steps)
+        ok = wait(lambda: frames()[a][:2] == fc[:2] and frames()[c][:2] == fb[:2] and frames()[b][:2] == fa[:2], 3)
+        new = log()[mark:]
+        check(f"A dragged onto C right after a swap ({steps} steps): dropped there", bool(ok) and "drag started" in new,
+              f"A {frames()[a]} (C was {fc}), C {frames()[c]} (B was {fb}); " + " | ".join(l.split("] ", 1)[-1][:60] for l in new.splitlines() if "drag " in l or "dropped" in l or "swap" in l)[:400])
+
+    # 4d. A quick drag of C that begins and ends while a resize is placing it: taken for a
+    # drag (swapped) or not (written back a second later), but never left off its tile.
+    time.sleep(0.8)
+    f0 = frames(); fa, fb, fc = f0[a], f0[b], f0[c]
+    mark = len(log())
+    ctl("focus", c); time.sleep(0.4)
+    quick = threading.Thread(target=lambda: wm("drag", fc[0] + fc[2] // 2, fc[1] + 14, fa[0] + fa[2] // 2, fa[1] + fa[3] // 2, 3)); quick.start()
+    time.sleep(0.12)
+    ctl("resize", 30, "width")
+    quick.join()
+    def tiles_ok():
+        # Each window's real frame is the tile Miter has it in.
+        ctl("dump"); time.sleep(0.25)
+        last = log().rsplit("focused:", 1)[-1]
+        t = {int(m[1]): tuple(map(int, m.groups()[1:])) for m in re.finditer(r"(?m)^\s+(\d+) \S.*?\((-?\d+),(-?\d+) (\d+)x(\d+)\)", last)}
+        fr = frames()
+        return all(fr.get(w) == t.get(w) for w in (a, b, c))
+    ok = wait(tiles_ok, 4); time.sleep(1.5)
+    new = log()[mark:]
+    how = "taken for a drag" if "drag started" in new else "written back" if "putting it back" in new else "not moved"
+    check(f"a quick drag during a resize of the same tile leaves every window on a tile ({how})", bool(ok) and tiles_ok(),
+          f"A {frames()[a]} B {frames()[b]} C {frames()[c]}; was {fa} {fb} {fc}; " + " | ".join(l.split("] ", 1)[-1][:70] for l in new.splitlines() if "drag " in l or "dropped" in l or "putting" in l or "resize" in l)[:400])
 
     # 5. Stacks (toggle_stack / join_window / unjoin_windows)
     def overlap(f, g):

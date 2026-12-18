@@ -184,6 +184,12 @@ final class WindowManager {
     /// The lock screen is up (AX lists nothing then; windows haven't closed).
     private var locked = false
     nonisolated(unsafe) static var simulatedLocked = false
+    /// When the screen could first be trusted in this run; nil until then (started at the lock
+    /// screen or with the display asleep). The start-up grace periods count from here, and
+    /// nothing is saved before: the saved state is all that's known of the layout.
+    private var trustedAt: UInt64?
+    private var sinceTrusted: UInt64? { trustedAt.map { nowNS() > $0 ? nowNS() - $0 : 0 } }
+    private static var displayAsleep: Bool { simulatedDark || CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
     private var sessionLocked: Bool {
         WindowManager.simulatedLocked
             || CGSessionCopyCurrentDictionary().map { ($0 as NSDictionary)["CGSSessionScreenIsLocked"] as? Bool ?? false } == true
@@ -216,7 +222,7 @@ final class WindowManager {
     /// Parked floating windows' frames to come back to, saved at once (a crash mustn't strand them).
     private var parkedFrames: [WindowID: SavedState.ParkedFrame] = [:]
     private var corners: [WindowID: CGFloat] = [:]
-    private var fullscreenHome: [WindowID: (display: CGDirectDisplayID, workspace: Int, spot: Dwindle.Spot?)] = [:]
+    private var fullscreenHome: [WindowID: (display: CGDirectDisplayID, workspace: Int, spot: Dwindle.Spot?, pid: pid_t)] = [:]
     private var scratchVisible = false   // scratchpad windows are showing
     private var lastBlocker = ""
     private var lastBlockerLogged: UInt64 = 0
@@ -294,7 +300,7 @@ final class WindowManager {
         restoreLayouts()
         covers.prepare(displays: displays) { [unowned self] d in self.leftCorner(d) }
         log("displays: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
-        homeSpaces = SkyLight.currentSpaces(displays.map(\.id))
+        for d in displays { adoptHome(d.id) }
 
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
@@ -323,6 +329,7 @@ final class WindowManager {
         nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.desktopMayBeBack()
                 for pid in self.workers.keys { self.scheduleRescan(pid) }
             }
         }
@@ -341,6 +348,17 @@ final class WindowManager {
             }
         }
 
+        // Started at the lock screen or asleep (a restart, a crash, an update): apps list no
+        // windows now. That isn't the windows being gone.
+        if sessionLocked || WindowManager.displayAsleep {
+            locked = sessionLocked
+            screenAsleep = true
+            log("screen: \(locked ? "locked" : "asleep") at start; the saved layout is kept until it's back")
+        } else if noDesktop {
+            log("a fullscreen app's Space is showing at start; the saved layout is kept until the desktop is back")
+        } else {
+            trustedAt = nowNS()
+        }
         for a in NSWorkspace.shared.runningApplications { addApp(a) }
         watchConfig()
         // The border hides while Miter (Settings) is active.
@@ -401,6 +419,7 @@ final class WindowManager {
         guard screenAsleep else { return }
         screenAsleep = false
         settleUntil = nowNS() + 3_000_000_000
+        if trustedAt == nil, !noDesktop { trustedAt = settleUntil }      // (else: when a desktop shows)
         // Rescan once things settle.
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) { [weak self] in
             guard let self, !self.screenUnreliable else { return }
@@ -464,11 +483,12 @@ final class WindowManager {
             // It usually leaves the AX list first (and is removed), so use the tile it just left.
             for (wid, why) in skipped where why.hasSuffix(" fullscreen") && self.fullscreenHome[wid] == nil {
                 if let m = self.windows[wid] {
-                    self.fullscreenHome[wid] = (m.display, m.workspace, self.spaces[m.display]?.trees[m.workspace].spot(of: wid))
+                    self.fullscreenHome[wid] = (m.display, m.workspace, self.spaces[m.display]?.trees[m.workspace].spot(of: wid), pid)
                 } else if let left = self.leftTiles[wid], nowNS() - left.at < 30_000_000_000 {
-                    self.fullscreenHome[wid] = left.home
+                    self.fullscreenHome[wid] = (left.home.display, left.home.workspace, left.home.spot, pid)
                 } else { continue }
                 self.log("  window \(wid) went fullscreen; its tile is kept for its return")
+                self.stateChanged()
             }
             for (wid, why) in skipped where self.loggedSkips[wid] != why && why != "closed" {
                 self.loggedSkips[wid] = why
@@ -484,7 +504,8 @@ final class WindowManager {
             let glitched = Set(unlisted).intersection(self.screenUnreliable ? WindowManager.existingWindowIDs() : onScreen)
             let keep = glitched.union(stuck.subtracting(vanished))
             self.sync(worker: worker, found: hidden ? [] : found, keep: keep)
-            self.scannedSinceStart.insert(pid)
+            // At the lock screen, or with another Space showing, it lists nothing: that doesn't count.
+            if !self.screenUnreliable, !self.away { self.scannedSinceStart.insert(pid) }
             if !glitched.isEmpty {
                 if !AXIsProcessTrusted() { self.onTilingChanged?(false) }
                 self.retry(pid, "\(worker.name): AX didn't list \(glitched.count) window(s) that are still on screen; keeping them"
@@ -514,13 +535,13 @@ final class WindowManager {
     /// not put back in their saved place.
     private var leftThisRun = Set<WindowID>()
     private static let startupGrace: UInt64 = 15_000_000_000
-    private var starting: Bool { nowNS() - startedAt < WindowManager.startupGrace }
+    private var starting: Bool { sinceTrusted.map { $0 < WindowManager.startupGrace } ?? true }
     /// Apps whose windows have been listed since start. One that's busy at start (Xcode
     /// opening a project) keeps its saved places until it answers, up to a minute.
     private var scannedSinceStart = Set<pid_t>()
     private static let restoreGrace: UInt64 = 60_000_000_000
     private func stillRestoring(_ pid: pid_t) -> Bool {
-        starting || (!scannedSinceStart.contains(pid) && nowNS() - startedAt < WindowManager.restoreGrace)
+        starting || (!scannedSinceStart.contains(pid) && (sinceTrusted ?? 0) < WindowManager.restoreGrace)
     }
 
     private func savedPlace(_ wid: WindowID, pid: pid_t) -> SavedState.Place? {
@@ -556,6 +577,32 @@ final class WindowManager {
     /// means `away`: AX then leaves out the desktop's windows.
     private var homeSpaces = Set<UInt64>()
     private var away: Bool { !SkyLight.currentSpaces(displays.map(\.id)).isSubset(of: homeSpaces) }
+    private func awayOn(_ d: CGDirectDisplayID) -> Bool { !SkyLight.currentSpaces([d]).isSubset(of: homeSpaces) }
+    /// No display shows its desktop.
+    private var noDesktop: Bool { !displays.isEmpty && displays.allSatisfy { awayOn($0.id) } }
+    /// Displays whose desktop isn't known yet: a fullscreen app's Space was showing there when
+    /// Miter started (or the display arrived).
+    private var homeless = Set<CGDirectDisplayID>()
+
+    /// Takes the Space `d` shows as its desktop, if it is one; else the first one it shows later.
+    private func adoptHome(_ d: CGDirectDisplayID) {
+        if let space = SkyLight.currentSpaces([d]).first, SkyLight.isDesktop(space) {
+            homeSpaces.insert(space)
+            homeless.remove(d)
+        } else {
+            homeless.insert(d)
+        }
+    }
+
+    /// Started with a fullscreen app's Space showing: the saved layout counts from when the
+    /// desktop first shows. True if that is now.
+    @discardableResult private func desktopMayBeBack() -> Bool {
+        for d in displays where homeless.contains(d.id) { adoptHome(d.id) }
+        guard trustedAt == nil, !screenUnreliable, !noDesktop else { return false }
+        trustedAt = nowNS()
+        log("the desktop is showing: looking for the saved layout's windows")
+        return true
+    }
 
     /// A test daemon (`--test`) closes only windows opened while it runs and test programs'
     /// own (those beside an `--allow-exec` program): never one the user had open.
@@ -1274,7 +1321,7 @@ final class WindowManager {
             log("display \(id) went away: its windows moved to display \(primary) for now")
         }
         for d in new where spaces[d.id] == nil {
-            homeSpaces.formUnion(SkyLight.currentSpaces([d.id]))
+            adoptHome(d.id)
             guard let back = departed.removeValue(forKey: d.id) else { spaces[d.id] = newWorkspaceSet(); continue }
             // It came back: its windows return, unless they've been moved since.
             let set = back.set
@@ -1363,6 +1410,14 @@ final class WindowManager {
         }
         borderDragHold = nil
         defer { if released { updateBorder() } }
+        // A drag that began and ended while its tile was still being placed wasn't taken for
+        // one: once the tile has rested, its app is looked at again (a tile off its place is
+        // written back).
+        let late = Set(heldMoves.subtracting(dragging).compactMap { windows[$0]?.pid })
+        heldMoves.removeAll()
+        if !late.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self] in late.forEach { self?.scheduleRescan($0) } }
+        }
         guard !dragging.isEmpty else { return }
         let dragged = dragging
         dragging.removeAll()
@@ -1554,6 +1609,15 @@ final class WindowManager {
     @discardableResult
     func run(_ command: Command) -> String {
         floatingCache = nil
+        // Still holding the saved layout from the start, and the screen is in use (an unlock,
+        // a wake or a Space change that never arrived): the wait ends here.
+        if trustedAt == nil {
+            if screenAsleep || locked {
+                if !sessionLocked, !WindowManager.displayAsleep { screenChanged("in use again (seen at a command)", asleep: false) }
+            } else if desktopMayBeBack() {
+                for pid in workers.keys { scheduleRescan(pid) }
+            }
+        }
         let t0 = nowNS()
         commandAt = t0
         var what = ""
@@ -1770,7 +1834,7 @@ final class WindowManager {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         if let f = focused, let m = windows[f], m.pid == front {
             // Leaving native fullscreen makes a new window; this puts it back in place.
-            fullscreenHome[f] = (m.display, m.workspace, trees[m.display]?.spot(of: f))
+            fullscreenHome[f] = (m.display, m.workspace, trees[m.display]?.spot(of: f), m.pid)
             workers[m.pid]?.toggleFullscreen(f)
             what = "fullscreen \(f)"
         } else if let w = workers[front] {
@@ -2049,7 +2113,10 @@ final class WindowManager {
     /// Refresh the menu bar now and save state shortly, both off the hot path.
     private static let saveQueue = DispatchQueue(label: "miter.state", qos: .utility)
     /// Snapshot now, write in order off main.
-    private func save() { let s = currentState(); WindowManager.saveQueue.async { s.save() } }
+    private func save() {
+        guard trustedAt != nil else { return }      // nothing seen yet that the file doesn't know better
+        let s = currentState(); WindowManager.saveQueue.async { s.save() }
+    }
 
     private func stateChanged() {
         DispatchQueue.main.async { [weak self] in
@@ -2091,6 +2158,9 @@ final class WindowManager {
         }
         for (key, m) in restored.minSizes ?? [:] { if let wid = WindowID(key), alive(wid) { minSizes[wid] = m } }
         appMinSizes = restored.appMinSizes ?? [:]
+        for (key, h) in restored.fullscreen ?? [:] where NSRunningApplication(processIdentifier: h.pid) != nil {
+            if let wid = WindowID(key) { fullscreenHome[wid] = (h.display, h.workspace, h.spot, h.pid) }
+        }
         for set in spaces.values { applyWorkspaceLayouts(set) }
         if stale > 0 { log("ignored \(stale) saved tile(s) of processes no longer running") }
         guard !expected.isEmpty else { return }
@@ -2102,7 +2172,13 @@ final class WindowManager {
     private func pruneRestored(_ expected: Set<WindowID>, tries: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
             guard let self else { return }
-            let missing = expected.filter { self.windows[$0] == nil && self.placeInTrees($0) != nil }
+            // Not while the screen can't be trusted: nothing is listed then.
+            if self.screenUnreliable || self.trustedAt == nil { self.pruneRestored(expected, tries: tries); return }
+            // A display showing a fullscreen app's Space lists none of its desktop's windows: they wait.
+            let unseen = expected.filter { self.windows[$0] == nil }
+            let behind = unseen.filter { w in self.placeInTrees(w).map { self.awayOn($0.display.id) } ?? false }
+            if !behind.isEmpty { self.pruneRestored(behind, tries: tries) }
+            let missing = unseen.subtracting(behind).filter { self.placeInTrees($0) != nil }
             guard !missing.isEmpty else { return }
             let shown = WindowManager.onScreenWindowIDs()
             let gone = tries > 1 ? missing.filter { !shown.contains($0) } : missing
@@ -2139,6 +2215,11 @@ final class WindowManager {
             s.windows[String(wid)] = .init(display: m.display, workspace: m.workspace, pid: m.pid, floating: m.floating ? true : nil)
         }
         for (d, set) in spaces { s.active[String(d)] = set.active }
+        if !fullscreenHome.isEmpty {
+            s.fullscreen = Dictionary(uniqueKeysWithValues: fullscreenHome.map {
+                (String($0.key), .init(display: $0.value.display, workspace: $0.value.workspace, pid: $0.value.pid, spot: $0.value.spot))
+            })
+        }
         var layouts: [String: [SavedState.SavedWorkspace]] = [:]
         for (d, set) in spaces {
             layouts[String(d)] = (0..<set.count).map {
@@ -2198,8 +2279,10 @@ final class WindowManager {
 
     /// Brings every parked window back on screen, then exits.
     func restoreAndExit() -> Never {
-        let state = currentState()
-        WindowManager.saveQueue.sync { state.save() }
+        if trustedAt != nil {
+            let state = currentState()
+            WindowManager.saveQueue.sync { state.save() }
+        }
         border?.show(around: nil)
         covers.hideAll()
         let group = DispatchGroup()
@@ -2645,6 +2728,8 @@ final class WindowManager {
         var out: [String] = []
         func p(_ line: String) { print(line); out.append(line) }
         p("focused: \(focused.map(String.init) ?? "none")")
+        if screenAsleep || locked { p("screen: \(locked ? "locked" : "asleep")\(trustedAt == nil ? " since start: the saved layout is held" : "")") }
+        else if trustedAt == nil { p("screen: a fullscreen app's Space has been showing since start: the saved layout is held") }
         let c = config
         p("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), "
             + "animate \(c.animate) \(c.animationDuration) s, border \(c.border ? "\(c.borderWidth)/\(c.borderRadius.map { "\($0)" } ?? "auto")" : "off"), "
@@ -2731,6 +2816,21 @@ final class WindowManager {
         return wid
     }
 
+    /// Is this tile moving because we moved it? One being animated or placed in the last half
+    /// second (its app is rescanned after the release), or one the pointer isn't on (a drag
+    /// or an edge resize has the pointer on the window).
+    private func movedByUs(_ wid: WindowID) -> Bool {
+        if anims[wid] != nil || framedAt[wid].map({ nowNS() &- $0 < 500_000_000 }) == true {
+            heldMoves.insert(wid)
+            return true
+        }
+        guard let b = SkyLight.bounds(wid) else { return false }
+        let p = NSEvent.mouseLocation
+        return !b.insetBy(dx: -40, dy: -40).contains(CGPoint(x: p.x, y: (NSScreen.screens.first?.frame.height ?? 0) - p.y))
+    }
+    /// Tiles that moved with a button down while we were placing them.
+    private var heldMoves = Set<WindowID>()
+
     /// A floating window that moved by itself (or that we moved): its border goes along. Its
     /// frame is read a little later (another process sees it about a frame after the app set
     /// it), off the main thread, once per burst of notifications.
@@ -2768,6 +2868,8 @@ final class WindowManager {
             if windows[wid]?.floating == true, !pressed { followFloating(wid) }
             if windows[wid]?.floating == true, wid != focused { refreshBorderHoles() }
             guard pressed, let m = windows[wid] else { return }
+            // A button that happens to be down while a layout moves tiles isn't a drag.
+            if !m.floating, !dragging.contains(wid), movedByUs(wid) { return }
             // The border steps aside until mouse-up.
             if borderDragHold != wid {
                 borderDragHold = wid

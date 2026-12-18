@@ -97,6 +97,26 @@ symbol and a 0 return don't mean the call worked.
 - **Sleep, lock, display changes**: the on-screen list empties and apps may
   not answer. Nothing is removed for being off screen while asleep/locked
   or for 3 s after a display change; everything is rescanned after.
+- **Starting where the desktop can't be seen** (a restart, a crash or an
+  update at the lock screen, with the display asleep, or while a fullscreen
+  app's Space is showing): apps list no windows then, and that isn't the
+  windows being gone. Until the screen can first be trusted (`trustedAt`)
+  the saved layout is held: the start-up grace periods (15 s, 60 s) count
+  from then, a scan that lists nothing doesn't count as the app's answer,
+  restored tiles aren't pruned, and `state.json` isn't written (a second
+  start during the same lock reads it again). A command that arrives while
+  Miter takes the screen for locked, and it isn't, ends the wait (a missed
+  notification). At a real lock (2026-12-18, in the log) AX listed nothing
+  and the WindowServer still listed the windows; Miter had no idea it was
+  locked, and 34 s after starting it dropped the layout. It used to count
+  everything from launch. A process started at the real lock screen reads
+  `CGSSessionScreenIsLocked` 1 and the display asleep (checked the same
+  day, from a fresh process). With several displays the hold is only while
+  none shows a desktop; after that, restored tiles of a display that shows
+  a fullscreen app's Space wait until its desktop is back (not run: it
+  needs two displays).
+- A window in native fullscreen has its tile saved too (`fullscreen` in
+  `state.json`): after a restart it comes back to it, not as a new window.
 - **Native tabs** (Ghostty, Finder, Safari…): AX and the on-screen list
   show only the selected tab's window, at the tab group's frame; a tab
   switch sends only `AXMainWindowChanged`. So a window leaving and another
@@ -116,6 +136,11 @@ symbol and a 0 return don't mean the call worked.
   Focus-follows-mouse ignores both.
 - `SLSManagedDisplayGetCurrentSpace` tells when another Space (a native
   fullscreen app) is showing; the desktop's windows then drop out of AX.
+  `SLSSpaceGetType` is 0 for a desktop and 4 for a fullscreen app's Space
+  (read by `wmtool space`): the Space showing at start is taken for the
+  desktop only if it is one, else the first desktop a display shows later.
+  It used to be whichever was showing, so after a start under a fullscreen
+  app the desktop counted as "another Space".
 - CGEvent timestamps are `CLOCK_UPTIME_RAW` ns. Key events reach the tap
   in ~0.1–0.3 ms. A fresh process's *first* posted key reached its command
   ~11 ms late (0.3–0.5 ms after a no-op event first): `wmtool` warms up
@@ -216,9 +241,16 @@ the next two points.
   of its app (rescans come with its window, focus and launch events): its
   border stays where it last rested until then. An app more than ~400 ms
   late with a resize can still be taken to have a minimum, as before.
-- A held mouse button while a layout moves windows is taken for a drag
-  (seen once in a real-app run: the split followed Bambu Studio's frame).
-  Not fixed.
+- A held mouse button while a layout moves windows isn't a drag: a tile
+  being animated or placed in the last half second, or one whose window
+  the pointer isn't on, is moving because Miter moved it. It used to be
+  taken for one (a button held on a third window while two swapped: both
+  "dragged", the third squeezed to 127 px on release). A real drag begun
+  in that half second is taken up at its first move after it. One that
+  also ends inside it isn't a drag: the app is rescanned 1.1 s after the
+  release, which writes the tile back. The pointer test reads the window's
+  frame from the WindowServer on main: once per move with a button down,
+  until the drag is taken up.
 - `ctl dump` has a `border check` line, all read from the WindowServer:
   how far the border is from the focused window's real frame, how many
   ring samples lie over windows in front of it or under windows behind it
@@ -307,8 +339,11 @@ the next two points.
   reach it; anything that can is the user and could edit the config anyway.
   (It used to be a distributed notification: any app could send commands,
   including writing an `exec` key binding.)
-- `ctl` waits for the reply (5 s timeout) and prints it; `miter doctor`
-  asks the daemon (it holds the Accessibility grant). SIGPIPE is ignored
+- `ctl` waits for the reply (5 s timeout) and prints it; `quit` answers
+  first and exits 50 ms later (it used to exit without a word: "not
+  answering", exit 1); a daemon that goes away mid-command is told apart
+  from one that's stuck (no test for the first). `miter doctor` asks the
+  daemon (it holds the Accessibility grant). SIGPIPE is ignored
   process-wide: a client hanging up before the reply killed Miter
   (`SO_NOSIGPIPE` on the accepted socket wasn't enough).
 - `ctl exec` runs only programs passed with `--allow-exec`. Test-only
@@ -361,9 +396,15 @@ the next two points.
 - **Run under `caffeinate -di`**: a sleeping display breaks AX mid-run.
   It keeps a display awake but doesn't wake or unlock one, and on a locked
   screen every AX window list is empty: a Miter stopped there leaves its
-  parked windows in the corner, and one started there forgets the saved
-  layout. `daemon.py` refuses to stop the running Miter while the screen
-  is locked or asleep.
+  parked windows in the corner (the next start knows their places).
+  `daemon.py` refuses to stop the running Miter while the screen is locked
+  or asleep: a test can't run there anyway.
+- `probes/lockstartcheck.py` starts Miter at a simulated lock screen
+  (`--start-locked`, `--start-dark` with the on-screen list empty too;
+  both need `--test`), the helpers' AX lists emptied (`axhide`), held past
+  every grace period, killed and started again, then unlocked. It can't
+  lock the real screen. `fullscreenstartcheck.py` restarts Miter while a
+  test window's fullscreen Space is showing.
 - Tests use test windows only (`probes/helper`), on workspaces 6–10,
   never the user's windows; close them by id. They run Miter with a copy
   of the user's config (`daemon.test_config`), never writing the real one,

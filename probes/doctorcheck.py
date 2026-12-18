@@ -42,7 +42,10 @@ try:
     check("doctor: names the config", any("config " in l for l in lines))
 finally:
     daemon.ctl("workspace", 1)
+    rc, out, dt = miter("ctl", "quit")
+    quit_reply = (rc, out.strip(), dt)
     daemon.stop()
+check("ctl quit answers before Miter goes (exit 0)", quit_reply[0] == 0 and quit_reply[1].startswith("quit") and quit_reply[2] < 2, f"{quit_reply}")
 rc, out, _ = miter("doctor", env=env)
 check("doctor with Miter stopped: says so, and how to add the login item", rc == 1 and "isn't running" in out and "miter service install" in out, out.strip())
 rc, out, _ = miter("ctl", "dump")

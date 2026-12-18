@@ -50,6 +50,12 @@ enum SkyLight {
     typealias CurrentSpaceFn = @convention(c) (Int32, CFString) -> UInt64
     private static let currentSpace = sym("SLSManagedDisplayGetCurrentSpace", CurrentSpaceFn.self)
 
+    typealias SpaceTypeFn = @convention(c) (Int32, UInt64) -> Int32
+    private static let spaceType = sym("SLSSpaceGetType", SpaceTypeFn.self)
+
+    /// Is this Space a desktop (not a fullscreen app's)? True when it can't be told.
+    static func isDesktop(_ space: UInt64) -> Bool { spaceType.map { $0(cid, space) == 0 } ?? true }
+
     /// The Space each display is showing (a desktop, or a fullscreen app's).
     static func currentSpaces(_ displays: [CGDirectDisplayID]) -> Set<UInt64> {
         guard let currentSpace else { return [] }
