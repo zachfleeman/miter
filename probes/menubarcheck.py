@@ -21,8 +21,19 @@ def spot(ws):
     return (int(m[1]), int(m[2])) if m else None
 def miter_pid(): return int(subprocess.run(["pgrep", "-f", re.escape(daemon.BIN)], capture_output=True, text=True).stdout.split()[0])
 
+def pointer():
+    """Where the pointer is now."""
+    import ctypes
+    class P(ctypes.Structure): _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cg.CGEventCreate.restype = ctypes.c_void_p
+    cg.CGEventGetLocation.restype = P; cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+    p = cg.CGEventGetLocation(cg.CGEventCreate(None))
+    return int(p.x), int(p.y)
+
 daemon.build()
 daemon.stop(); assert daemon.start(LOG, workspace=8), "daemon didn't start"
+home = pointer()
 try:
     daemon.ctl("set", "settings.ui.menu_bar", "persistent_workspaces", "10"); time.sleep(0.8)
     check("dump gives each number's position", spot(9) is not None and spot(7) is not None, menubar())
@@ -40,6 +51,9 @@ try:
     daemon.wmtool("press", 53, "none"); time.sleep(0.4)      # Escape closes the menu
 finally:
     daemon.wmtool("press", 53, "none")
+    # Back where it was: left in the menu bar, the pointer ends up over whichever status item
+    # slides under it when this Miter quits, and that item's tooltip can stay up for good.
+    daemon.wmtool("move", *home)
     daemon.ctl("workspace", 1)
     daemon.restore_user_daemon()
 

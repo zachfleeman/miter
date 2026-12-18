@@ -12,6 +12,9 @@ struct SavedState: Codable, Sendable {
     var layouts: [String: [SavedWorkspace]]? = nil
     /// Learned minimum sizes (see WindowManager.learnMinSize).
     var minSizes: [String: MinSize]? = nil
+    /// The last minimum learned for each app (bundle id): its next window starts from it.
+    /// Kept across boots, unlike the rest.
+    var appMinSizes: [String: MinSize]? = nil
     /// Floating windows parked off-screen: where they come back to (survives a crash).
     var parked: [String: ParkedFrame]? = nil
 
@@ -34,12 +37,14 @@ struct SavedState: Codable, Sendable {
         NSString(string: "~/Library/Application Support/miter/state.json").expandingTildeInPath
     }
 
-    /// The saved state, or an empty one if it's from another boot or unreadable.
+    /// The saved state; only the apps' minimums if it's from another boot, empty if unreadable.
     static func load() -> SavedState {
         guard let data = FileManager.default.contents(atPath: path),
-              let s = try? JSONDecoder().decode(SavedState.self, from: data),
-              s.boot == currentBoot else { return SavedState() }
-        return s
+              let s = try? JSONDecoder().decode(SavedState.self, from: data) else { return SavedState() }
+        if s.boot == currentBoot { return s }
+        var fresh = SavedState()
+        fresh.appMinSizes = s.appMinSizes
+        return fresh
     }
 
     func save() {

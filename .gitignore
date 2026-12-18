@@ -19,3 +19,4 @@ probes/focusbench.swift
 probes/slstests.c
 probes/slsprobe.c
 probes/lagtest.py
+probes/HelperApp.app/

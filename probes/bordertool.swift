@@ -3,15 +3,17 @@
 import CoreGraphics; import Foundation
 func list() -> [[String: Any]] { CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]] }
 func b(_ w: [String: Any]) -> CGRect { CGRect(dictionaryRepresentation: w[kCGWindowBounds as String] as! CFDictionary)! }
+func mine(_ w: [String: Any]) -> Bool { (w[kCGWindowOwnerName as String] as? String)?.lowercased() == "miter" }
+// The border is on its window's layer (0, 3 or 8); the parking cover (layer 3) is a few px wide.
 func border(_ l: [[String: Any]]) -> ([String: Any])? {
-    l.first { (($0[kCGWindowOwnerName as String] as? String)?.lowercased() == "miter") && ($0[kCGWindowLayer as String] as? Int) == 1 }
+    l.first { mine($0) && (0...8).contains($0[kCGWindowLayer as String] as? Int ?? -1) && b($0).width > 40 && b($0).height > 40 }
 }
 let a = CommandLine.arguments
 if a[1] == "snap" {
     let l = list()
     var s = "none"
     if let br = border(l) { let r = b(br); s = String(format: "%.0f %.0f %.0f %.0f %.2f", r.minX, r.minY, r.width, r.height, (br[kCGWindowAlpha as String] as? Double) ?? -1) }
-    let ws = l.filter { ($0[kCGWindowLayer as String] as? Int) == 0 }.map { w -> String in let r = b(w); return "\(w[kCGWindowNumber as String]!):\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))" }
+    let ws = l.filter { ($0[kCGWindowLayer as String] as? Int) == 0 && !mine($0) }.map { w -> String in let r = b(w); return "\(w[kCGWindowNumber as String]!):\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))" }
     print(s + " | " + ws.joined(separator: " "))
 } else {
     let target = UInt32(a[2])!; let dur = Double(a[3])!

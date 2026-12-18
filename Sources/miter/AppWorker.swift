@@ -93,6 +93,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     AXUIElementIsAttributeSettable(w, kAXSizeAttribute as CFString, &settable)
                     AXUIElementSetMessagingTimeout(w, AppWorker.messagingTimeout)
                     elements[wid] = w
+                    lastSeen[wid] = frame
                     seen.insert(wid)
                     found.append(DiscoveredWindow(wid: wid, frame: frame, resizable: settable.boolValue,
                                                   title: string(w, kAXTitleAttribute) ?? "", dialog: dialog))
@@ -109,6 +110,9 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 elements[gone] = nil
                 lastApplied[gone] = nil
                 generation[gone] = nil
+                offTarget.remove(gone)
+                lastSeen[gone] = nil
+                unverified.remove(gone)
             }
             let focused = focusedWindowID()
             DispatchQueue.main.async { done(found, focused, skipped, stuck) }
@@ -146,8 +150,16 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private var enhancedUI: Bool?     // queue-owned; AXEnhancedUserInterface
     /// Called on this queue with the width and/or height a window won't shrink below.
     var onMinSize: (@Sendable (WindowID, Double?, Double?) -> Void)?
-    /// Above a terminal's cell snapping (the 4 px slack below).
+    /// Called on this queue when a window rests somewhere other than the frame asked for
+    /// (wid, asked, actual), and once more when it is back where asked.
+    var onLanded: (@Sendable (WindowID, Rect, Rect) -> Void)?
+    /// Above a terminal's cell snapping (the 4 px slack below). A window this little over
+    /// is asked for less before it counts as a minimum.
     static let minSizeSlack = 24.0
+    private var offTarget: Set<WindowID> = []   // queue-owned: reported as resting off their frame
+    private var lastSeen: [WindowID: Rect] = [:]   // queue-owned: each window's frame as last read
+    private var unverified: Set<WindowID> = []     // queue-owned: last written as an animation step
+    private var snapsToSteps = false            // queue-owned: this app rounds sizes (terminal cells)
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
 
     /// Moving average of this app's resize time (ms).
@@ -213,11 +225,14 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
     private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool)], _ dones: [@Sendable (UInt64, Int) -> Void]) {
         let t0 = nowNS()
-        var finals: [(WindowID, Rect, AXUIElement, Int)] = []
+        var finals: [(WindowID, Rect, AXUIElement, Int, Rect?)] = []   // …, its frame before
         // Moves first: they're cheap, and shouldn't wait behind another window's resize.
         let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool)? in
             guard let el = elements[wid] else { return nil }
             if lastApplied[wid] == req.rect {
+                // An animation's last steps round to its target: nothing to write, but the
+                // frame is a resting one now, and is checked as one.
+                if req.final, unverified.remove(wid) != nil { finals.append((wid, req.rect, el, generation[wid] ?? 0, lastSeen[wid])) }
                 return nil
             }
             return (wid, req.rect, el, req.final)
@@ -230,10 +245,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         if !work.isEmpty {
             // Move only when the size is unchanged. AXEnhancedUserInterface is read once per app
             // and toggled once per drain.
-            if enhancedUI == nil { enhancedUI = bool(axApp, "AXEnhancedUserInterface") == true }
-            let eui = enhancedUI == true
-            if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
-            for (wid, rect, el, final) in work {
+            quietly { for (wid, rect, el, final) in work {
                 runPriority()
                 let previous = lastApplied[wid]
                 let sizeChanged = previous == nil || previous!.width != rect.width || previous!.height != rect.height
@@ -252,9 +264,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 lastApplied[wid] = rect
                 let g = (generation[wid] ?? 0) + 1
                 generation[wid] = g
-                if final { finals.append((wid, rect, el, g)) }
-            }
-            if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+                if final { finals.append((wid, rect, el, g, lastSeen[wid])); unverified.remove(wid) } else { unverified.insert(wid) }
+            } }
             stepsSinceFinal += 1
         }
         let steps = stepsSinceFinal
@@ -262,30 +273,146 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         let elapsed = nowNS() - t0
         for done in dones { done(elapsed, steps) }
 
-        // Re-apply resting frames that didn't land.
         guard !finals.isEmpty else { return }
+        // Where they came to rest, read a few frames later, and again a moment after that
+        // if it isn't where asked (`settle`).
         let settled = finals
-        queue.asyncAfter(deadline: .now() + 0.15) { [self] in
-            for (wid, rect, el, g) in settled where generation[wid] == g {
+        queue.asyncAfter(deadline: .now() + 0.025) { [self] in
+            var off: [(WindowID, Rect, AXUIElement, Int, Rect?, Rect)] = []
+            for (wid, rect, el, g, before) in settled where generation[wid] == g {
                 guard let actual = frame(of: el) else { continue }
+                lastSeen[wid] = actual
+                if AppWorker.differ(actual, rect, by: 1) { off.append((wid, rect, el, g, before, actual)) } else { noteLanding(wid, rect, actual) }
+            }
+            guard !off.isEmpty else { return }
+            let held = off
+            queue.asyncAfter(deadline: .now() + 0.03) { [self] in
+                for (wid, rect, el, g, before, first) in held where generation[wid] == g { settle(wid, rect, el, before, first) }
+            }
+        }
+        // Re-apply resting frames that didn't land.
+        queue.asyncAfter(deadline: .now() + 0.15) { [self] in
+            for (wid, rect, el, g, _) in settled where generation[wid] == g {
+                guard let actual = frame(of: el) else { continue }
+                lastSeen[wid] = actual
                 // 4 px slack: terminals snap to whole cells.
-                if abs(actual.width - rect.width) > 4 || abs(actual.height - rect.height) > 4
-                    || abs(actual.x - rect.x) > 4 || abs(actual.y - rect.y) > 4 {
-                    setPosition(el, rect)
-                    setSize(el, rect)
-                    let wider = actual.width > rect.width + AppWorker.minSizeSlack
-                    let taller = actual.height > rect.height + AppWorker.minSizeSlack
-                    guard wider || taller, onMinSize != nil else { continue }
+                guard AppWorker.differ(actual, rect, by: 4) else { noteLanding(wid, rect, actual); continue }
+                setPosition(el, rect)
+                setSize(el, rect)
+                let wider = actual.width > rect.width + AppWorker.minSizeSlack
+                let taller = actual.height > rect.height + AppWorker.minSizeSlack
+                queue.asyncAfter(deadline: .now() + 0.3) { [self] in
+                    guard generation[wid] == g, let now = frame(of: el) else { return }
+                    lastSeen[wid] = now
+                    noteLanding(wid, rect, now)
                     // Still bigger after the second try: that's its minimum.
-                    queue.asyncAfter(deadline: .now() + 0.3) { [self] in
-                        guard generation[wid] == g, let now = frame(of: el) else { return }
-                        let w = now.width > rect.width + AppWorker.minSizeSlack ? now.width : nil
-                        let h = now.height > rect.height + AppWorker.minSizeSlack ? now.height : nil
-                        if w != nil || h != nil { onMinSize?(wid, w, h) }
-                    }
+                    let w = wider && now.width > rect.width + AppWorker.minSizeSlack ? now.width : nil
+                    let h = taller && now.height > rect.height + AppWorker.minSizeSlack ? now.height : nil
+                    if w != nil || h != nil { onMinSize?(wid, w, h) }
                 }
             }
         }
+    }
+
+    private static func differ(_ a: Rect, _ b: Rect, by px: Double) -> Bool {
+        abs(a.x - b.x) > px || abs(a.y - b.y) > px || abs(a.width - b.width) > px || abs(a.height - b.height) > px
+    }
+
+    /// Tells main when a window rests off the frame asked for, and when it's back on it.
+    private func noteLanding(_ wid: WindowID, _ asked: Rect, _ actual: Rect) {
+        if AppWorker.differ(actual, asked, by: 0.5) { offTarget.insert(wid) } else if offTarget.remove(wid) == nil { return }
+        onLanded?(wid, asked, actual)
+    }
+
+    /// `first` was read shortly after asking for `rect`, `before` is the frame it had. Not
+    /// where asked, unchanged since `first`, and a size other than before: the app took the
+    /// request at once and holds the window there. Report it; if it's bigger than asked,
+    /// that's its minimum. A size still as before says nothing (at its limit already, or an
+    /// app that hasn't started resizing), and one still changing is an app animating its
+    /// own frame: both are left to the later check.
+    private func settle(_ wid: WindowID, _ rect: Rect, _ el: AXUIElement, _ before: Rect?, _ first: Rect) {
+        guard let now = frame(of: el) else { return }
+        lastSeen[wid] = now
+        guard AppWorker.differ(now, rect, by: 1) else { return noteLanding(wid, rect, now) }
+        guard !AppWorker.differ(now, first, by: 0.5), let before,
+              abs(now.width - before.width) > 0.5 || abs(now.height - before.height) > 0.5 else { return }
+        noteLanding(wid, rect, now)
+        guard onMinSize != nil else { return }
+        var w = now.width > rect.width + 4 ? now.width : nil
+        var h = now.height > rect.height + 4 ? now.height : nil
+        guard w != nil || h != nil else { return }
+        // A few pixels over may be a terminal rounding to whole cells, not a minimum:
+        // ask for less and see whether it can.
+        let slightW = w != nil && now.width <= rect.width + AppWorker.minSizeSlack
+        let slightH = h != nil && now.height <= rect.height + AppWorker.minSizeSlack
+        if slightW || slightH {
+            if !snapsToSteps {
+                let less = Rect(x: now.x, y: now.y,
+                                width: slightW ? max(50, now.width - 2 * AppWorker.minSizeSlack) : now.width,
+                                height: slightH ? max(50, now.height - 2 * AppWorker.minSizeSlack) : now.height)
+                quietly { setSize(el, less) }
+                if let got = frame(of: el),
+                   (slightW && got.width < now.width - 4) || (slightH && got.height < now.height - 4) {
+                    snapsToSteps = true
+                }
+                quietly { setPosition(el, rect); setSize(el, rect) }
+            }
+            if snapsToSteps {
+                if slightW { w = nil }
+                if slightH { h = nil }
+            }
+        }
+        if w != nil || h != nil { onMinSize?(wid, w, h) }
+    }
+
+    /// Run AX writes with AXEnhancedUserInterface off (it makes apps animate their own frames).
+    private func quietly(_ writes: () -> Void) {
+        if enhancedUI == nil { enhancedUI = bool(axApp, "AXEnhancedUserInterface") == true }
+        let eui = enhancedUI == true
+        if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+        writes()
+        if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+    }
+
+    /// Checks a minimum that's only supposed (another window's, or one a resize ran into): asks
+    /// `wid` for less, after the frames already queued, and reports the frame it took (nil if
+    /// that can't be told). A real minimum shows nothing; a window that shrank stays so, for
+    /// the caller to lay out again.
+    func askForLess(_ wid: WindowID, width: Double?, height: Double?, done: @escaping @Sendable (Rect?) -> Void) {
+        afterFrames { [self] in
+            guard let el = elements[wid], let was = frame(of: el) else { return done(nil) }
+            let less = Rect(x: was.x, y: was.y, width: width ?? was.width, height: height ?? was.height)
+            quietly { setSize(el, less) }
+            if let got = frame(of: el), got.width < was.width - 1 || got.height < was.height - 1 {
+                return done(tookLess(wid, was, got))
+            }
+            // No change at once: an app that resizes late may still take it.
+            let g = generation[wid]
+            queue.asyncAfter(deadline: .now() + 0.25) { [self] in
+                done(generation[wid] == g ? tookLess(wid, was, frame(of: el)) : nil)
+            }
+        }
+    }
+
+    /// `askForLess`'s answer: a window that shrank is written again by the next layout.
+    private func tookLess(_ wid: WindowID, _ was: Rect, _ got: Rect?) -> Rect? {
+        guard let got else { return nil }
+        lastSeen[wid] = got
+        if got.width < was.width - 1 || got.height < was.height - 1 {
+            lastApplied[wid] = nil
+            generation[wid] = (generation[wid] ?? 0) + 1
+        }
+        return got
+    }
+
+    /// Run `work` on this app's queue after the frames already queued.
+    private func afterFrames(_ work: @escaping () -> Void) {
+        lock.lock()
+        deferred.append(work)
+        let schedule = !drainScheduled
+        drainScheduled = true
+        lock.unlock()
+        if schedule { queue.async { [self] in drain() } }
     }
 
     /// Place a just-created window into its reserved slot, ahead of the full rescan.
@@ -345,13 +472,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             if raise, let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
             if let done { DispatchQueue.main.async { done() } }
         }
-        guard afterFrames else { return urgent(work) }
-        lock.lock()
-        deferred.append(work)
-        let schedule = !drainScheduled
-        drainScheduled = true
-        lock.unlock()
-        if schedule { queue.async { [self] in drain() } }
+        if afterFrames { self.afterFrames(work) } else { urgent(work) }
     }
 
     /// A tab replaced `old` at the same frame: `rect` counts as applied, so nothing is written

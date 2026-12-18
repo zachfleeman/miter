@@ -1,9 +1,9 @@
-"""The border hides behind floating windows, following the window order as it changes: after focusing tile T the cut
-matches the order; a click into T puts it over floating window F (no cut); F
-brought forward with no focus change or event
-(the app orders it front itself) gets cut out; a click into T puts T back on top (no cut).
-Checked with Miter's geometry self-check, no screen capture. Test windows
-only. Run under `caffeinate -di`.
+"""The border stays directly above the focused window as the window order changes: after
+focusing tile T; after a click into T puts it over floating window F (the border comes with
+it); when F is brought forward with no focus change or event (the app orders it front
+itself: F is then in front of the border); when T raises itself the same way (the border
+follows within the recheck). The order is read by this process; no screen capture. Test
+windows only. Run under `caffeinate -di`.
 """
 import os, re, subprocess, sys, tempfile, time
 
@@ -54,24 +54,25 @@ try:
     time.sleep(0.6)
     daemon.ctl("focus", f); time.sleep(0.6)
     daemon.ctl("focus", t); time.sleep(0.8)
-    o = order(); ff = frames()[f]; holes, (drawn_in, cut_out), line = border_state()
-    want = [ff] if o.index(f) < o.index(t) else []
-    check("focus T: the cut matches the order (F cut out only if F is in front)",
-          [h for h in holes if h in want] == want and len(holes) == len(want) and drawn_in == 0 and cut_out == 0, f"order {o[:3]}, {line}")
+    def seen(): return f"order {order()[:3]}, border {daemon.border_of(t)}, {daemon.border_check()}"
+    check("focus T: its border is directly above it", daemon.border_right(t), seen())
     spot = (tf[0] + tf[2] - 120, tf[1] + tf[3] // 2)                                 # T's right side, clear of F
     daemon.wmtool("click", *spot); time.sleep(0.7)
-    o = order(); holes, (drawn_in, cut_out), line = border_state()
-    check("click into T: T on top, nothing cut", o.index(t) < o.index(f) and not holes and drawn_in == 0 and cut_out == 0,
-          f"order {o[:3]}, {line}")
+    o = order()
+    check("click into T: T on top, its border with it (over F)", o.index(t) < o.index(f) and daemon.border_right(t), seen())
     open(bcmd, "a").write("front 0\n"); time.sleep(0.7)
-    o = order(); ff = frames()[f]; holes, (drawn_in, cut_out), line = border_state()
-    check("F brought forward by its app, no focus change or event: cut out within the recheck",
-          o.index(f) < o.index(t) and any(h == ff for h in holes) and drawn_in == 0 and cut_out == 0, f"order {o[:3]}, {line}")
+    o = order(); st = daemon.stack(); stacked = [w for w, _, _, _ in st]; ring = daemon.border_of(t, st)
+    check("F brought forward by its app, no focus change or event: in front of T's border",
+          o.index(f) < o.index(t) and ring and stacked.index(f) < stacked.index(ring[0]) and daemon.border_right(t), seen())
     check("...and T still has the keyboard", front(apid)[0] == apid, f"front {front(apid)}")
+    open(acmd, "a").write("front 0\n"); time.sleep(0.9)
+    o = order()
+    check("T brought forward by its app the same way: its border follows within the recheck",
+          o.index(t) < o.index(f) and daemon.border_right(t), seen())
+    open(bcmd, "a").write("front 0\n"); time.sleep(0.5)
     daemon.wmtool("click", *spot); time.sleep(0.7)
-    o = order(); holes, (drawn_in, cut_out), line = border_state()
-    check("click into T again: T on top, the cut goes", o.index(t) < o.index(f) and not holes and drawn_in == 0 and cut_out == 0,
-          f"order {o[:3]}, {line}")
+    o = order()
+    check("click into T again: T on top, its border with it", o.index(t) < o.index(f) and daemon.border_right(t), seen())
 finally:
     for w in ids: daemon.ctl("close", w)
     time.sleep(0.8)

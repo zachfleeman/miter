@@ -2,16 +2,24 @@
 // (polled, so any script can drive it). Prints machine-readable lines.
 //
 //   helper <count> <cmdfile> [--quiet [--resizable]] [--slow-resize <ms>] [--min <W>x<H>]
+//          [--min-all] [--max <W>x<H>] [--snap <px>] [--late-resize <ms>]
 //
 //   default        titled windows, so a tiling WM manages them
 //   --quiet        borderless floating panels, which tiling WMs ignore
 //   --slow-resize  block the main thread on every size change, like a heavy app
 //   --min          give window 0 a minimum size (like Music's 980 px width)
+//   --min-all      give every window that minimum
+//   --max          give window 0 a maximum size (a window that won't fill its tile)
+//   --snap         round every size up to a multiple of this (like a terminal's cells)
+//   --late-resize  apply size changes this long after they're asked for (moves stay prompt)
 //   --at           open the windows at this top-left point (global, AX coordinates)
 //
 // Commands, one per line appended to <cmdfile>:
 //   move <idx> <x> <y>   setFrameOrigin (AppKit coordinates)
 //   report               print each window's frame as the app sees it
+//   min <idx> <W> <H>    change a window's minimum size
+//   sheet <idx>          put a sheet on a window
+//   child <idx>          attach a child window above a window
 //   stop                 quit
 
 import AppKit
@@ -42,6 +50,37 @@ var minSize: NSSize? = nil
 if let i = args.firstIndex(of: "--min"), i + 1 < args.count {
     let p = args[i + 1].split(separator: "x").compactMap { Double($0) }
     if p.count == 2 { minSize = NSSize(width: p[0], height: p[1]) }
+}
+
+var maxSize: NSSize? = nil
+if let i = args.firstIndex(of: "--max"), i + 1 < args.count {
+    let p = args[i + 1].split(separator: "x").compactMap { Double($0) }
+    if p.count == 2 { maxSize = NSSize(width: p[0], height: p[1]) }
+}
+var snap = 0.0
+if let i = args.firstIndex(of: "--snap"), i + 1 < args.count { snap = Double(args[i + 1]) ?? 0 }
+
+var lateMS = 0.0
+if let i = args.firstIndex(of: "--late-resize"), i + 1 < args.count { lateMS = Double(args[i + 1]) ?? 0 }
+
+/// A window that rounds its size up to whole steps (keeping its top-left corner) and/or
+/// applies size changes late.
+final class OddWindow: NSWindow {
+    override func setFrame(_ r: NSRect, display flag: Bool) {
+        var r = r
+        if snap > 0 {
+            let w = (r.width / snap).rounded(.up) * snap, h = (r.height / snap).rounded(.up) * snap
+            r = NSRect(x: r.minX, y: r.maxY - h, width: w, height: h)
+        }
+        guard lateMS > 0, r.size != frame.size else { return super.setFrame(r, display: flag) }
+        // The move now, the size later (top-left kept).
+        super.setFrame(NSRect(x: r.minX, y: r.maxY - frame.height, width: frame.width, height: frame.height), display: flag)
+        let size = r.size
+        DispatchQueue.main.asyncAfter(deadline: .now() + lateMS / 1000) { self.resizeNow(size) }
+    }
+    private func resizeNow(_ size: NSSize) {
+        super.setFrame(NSRect(x: frame.minX, y: frame.maxY - size.height, width: size.width, height: size.height), display: true)
+    }
 }
 
 /// A window that reports itself to Accessibility as a dialog (like Xcode's
@@ -97,6 +136,7 @@ if let lateRegular {
     }
 }
 var windows: [NSWindow] = []
+var attached: [NSWindow] = []   // sheets and child windows, kept alive
 var openPanel: NSOpenPanel?
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -120,7 +160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ? (args.contains("--resizable") ? [.borderless, .resizable] : [.borderless])
                 : [.titled, .closable, .miniaturizable, .resizable]
             if plainFirst > 0 { style = [.borderless] }
-            let w = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+            let w = snap > 0 || lateMS > 0 ? OddWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+                                           : NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
             if plainFirst > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + plainFirst) {
                     w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -137,7 +178,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 w.makeFirstResponder(kv)
             }
             if slowResizeMS > 0 { w.contentView = SlowContent() }
-            if i == 0, let minSize { w.minSize = minSize }
+            if i == 0 || args.contains("--min-all"), let minSize { w.minSize = minSize }
+            if i == 0, let maxSize { w.maxSize = maxSize }
             if quiet {
                 w.level = .floating
                 w.collectionBehavior = [.ignoresCycle, .stationary]
@@ -174,6 +216,11 @@ func startCommandPoller() {
                               let y = Double(parts[3]), i < windows.count else { return }
                         windows[i].setFrameOrigin(NSPoint(x: x, y: y))
                         emit("MOVED idx=\(i) t=\(nowNS())")
+                    case "min":
+                        guard parts.count == 4, let i = Int(parts[1]), let mw = Double(parts[2]),
+                              let mh = Double(parts[3]), i < windows.count else { return }
+                        windows[i].minSize = NSSize(width: mw, height: mh)
+                        emit("MIN idx=\(i) t=\(nowNS())")
                     case "report":
                         for (i, w) in windows.enumerated() {
                             let f = w.frame
@@ -232,6 +279,21 @@ func startCommandPoller() {
                         d.backgroundColor = .systemPurple
                         windows.append(d)
                         emit("HIDDENDIALOG idx=\(windows.count - 1) wid=\(d.windowNumber) t=\(nowNS())")
+                    case "sheet":   // sheet <idx>: a sheet on that window (a window of its own, attached above it)
+                        guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
+                        let s = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+                        s.isReleasedWhenClosed = false
+                        attached.append(s)
+                        windows[i].beginSheet(s) { _ in }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { emit("SHEET wid=\(s.windowNumber) t=\(nowNS())") }
+                    case "child":   // child <idx>: a borderless child window kept above it (as popovers are)
+                        guard parts.count == 2, let i = Int(parts[1]), i < windows.count else { return }
+                        let f = windows[i].frame
+                        let c = NSWindow(contentRect: NSRect(x: f.midX - 100, y: f.midY - 60, width: 200, height: 120), styleMask: .borderless, backing: .buffered, defer: false)
+                        c.isReleasedWhenClosed = false; c.backgroundColor = .systemOrange
+                        attached.append(c)
+                        windows[i].addChildWindow(c, ordered: .above)
+                        emit("CHILD wid=\(c.windowNumber) t=\(nowNS())")
                     case "leveldialog":   // leveldialog <level>: a dialog shown at that window level (8 = modal panel)
                         guard parts.count == 2, let lv = Int(parts[1]) else { return }
                         let d = DialogWindow(contentRect: NSRect(x: 500, y: 400, width: 480, height: 300),
@@ -256,7 +318,9 @@ func startCommandPoller() {
                     case "axshow":
                         app.hideFromAX = false; emit("AXSHOWN t=\(nowNS())")
                     case "stop":
+                        for s in attached { s.sheetParent?.endSheet(s) }    // a sheet holds up terminate
                         app.terminate(nil)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) }
                     default:
                         emit("UNKNOWN \(line)")
                     }

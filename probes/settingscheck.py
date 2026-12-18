@@ -36,7 +36,7 @@ def miter_pid():
     return int(subprocess.run(["pgrep", "-f", re.escape(daemon.BIN)], capture_output=True, text=True).stdout.split()[0])
 def owned():
     return [tuple(l.split()) for l in daemon.wmtool("owned", miter_pid()).splitlines()]
-def border_windows(): return [w for w in owned() if w[1] == "1"]
+def border_windows(): return [w for w in owned() if w[1] == "0"]   # borders are on their windows' level (settings closed here)
 
 daemon.build()
 daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
@@ -70,7 +70,7 @@ try:
 
     mark = len(log())
     text = open(CONF).read()
-    text = re.sub(r"(?m)^radius = \d+", "radius = 6", text, count=1)
+    text = re.sub(r"(?m)^radius = .*$", "radius = 6", text, count=1)
     open(CONF, "w").write(text)                     # an edit made in an editor
     check("an edit to the file applies by itself (watcher)", wait(lambda: "config file changed: reloading" in log()[mark:], 2.5))
     time.sleep(0.3)
@@ -78,7 +78,7 @@ try:
     check("...border radius 6", "border 5.0/6.0" in cfg, cfg)
     check("...still exactly one border window", len(border_windows()) == 1, f"{owned()}")
     mark = len(log())
-    text = re.sub(r"(?m)^radius = \d+", "radius = 7", open(CONF).read(), count=1)
+    text = re.sub(r"(?m)^radius = .*$", "radius = 7", open(CONF).read(), count=1)
     open(CONF + ".tmp", "w").write(text); os.replace(CONF + ".tmp", CONF)   # how many editors save
     check("a save that replaces the file (rename) applies too", wait(lambda: "config file changed: reloading" in log()[mark:], 2.5))
     time.sleep(0.3)

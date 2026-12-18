@@ -10,16 +10,13 @@ public enum MasterStack {
         guard ids.count > 1 else { return [first: a.rounded] }
         let rest = Array(ids.dropFirst())
         func min(_ w: WindowID) -> MinSize { minSize?(w) ?? .zero }
-        let widths = distribute(a.width - gap, want: [ratio, 1 - ratio],
-                                min: [min(first).width, rest.map { min($0).width }.max() ?? 0])
-        let mw = widths[0]
-        var out: [WindowID: Rect] = [first: Rect(x: a.x, y: a.y, width: mw, height: a.height).rounded]
-        let heights = distribute(a.height - gap * Double(rest.count - 1),
-                                 want: Array(repeating: 1, count: rest.count), min: rest.map { min($0).height })
-        var y = a.y
+        // Minimums that don't fit overlap, on screen (see `place`).
+        let cols = place(a.width, gap: gap, want: [ratio, 1 - ratio],
+                         min: [min(first).width, rest.map { min($0).width }.max() ?? 0])
+        var out: [WindowID: Rect] = [first: Rect(x: a.x + cols[0].start, y: a.y, width: cols[0].length, height: a.height).rounded]
+        let rows = place(a.height, gap: gap, want: Array(repeating: 1, count: rest.count), min: rest.map { min($0).height })
         for (i, w) in rest.enumerated() {
-            out[w] = Rect(x: a.x + mw + gap, y: y, width: widths[1], height: heights[i]).rounded
-            y += heights[i] + gap
+            out[w] = Rect(x: a.x + cols[1].start, y: a.y + rows[i].start, width: cols[1].length, height: rows[i].length).rounded
         }
         return out
     }

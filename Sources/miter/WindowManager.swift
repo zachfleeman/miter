@@ -194,11 +194,25 @@ final class WindowManager {
     private var dragging = Set<WindowID>()
     private lazy var border: Border? = makeBorder()
     private func makeBorder() -> Border? {
-        config.border ? Border(width: config.borderWidth, radius: config.borderRadius, colors: config.borderColors, angle: config.borderAngle) : nil
+        config.border ? Border(width: config.borderWidth, radius: config.borderRadius, colors: config.borderColors, angle: config.borderAngle, ordered: WindowManager.bordersOrdered) : nil
     }
     static let scratchpad = -1              // Managed.workspace of scratchpad windows
     /// Minimum sizes learned from windows that refused to shrink.
     private var minSizes: [WindowID: MinSize] = [:]
+    /// The last minimum learned per app (bundle id): a new window starts from it, unchecked.
+    private var appMinSizes: [String: MinSize] = [:]
+    /// Windows whose minimum is only supposed (their app's, or one a resize ran into):
+    /// checked the first time it shapes the layout (`checkMinimums`).
+    private var unchecked: Set<WindowID> = []
+    /// A resize held by minimum sizes, repeated if a check finds one of them gone.
+    private var heldResize: (wid: WindowID, px: Double, axis: Orientation?, at: UInt64)?
+    /// Where tiles rest when that isn't their tile (a size the app wouldn't take).
+    private var actualFrames: [WindowID: Rect] = [:]
+    /// The last frame each such tile was asked for and where it rested: asked for that size
+    /// again, it is expected to rest the same way (until the worker says).
+    private var restedAs: [WindowID: (asked: Rect, actual: Rect)] = [:]
+    private var askedAt: [WindowID: UInt64] = [:]     // when each window was last asked for less
+    private var framedAt: [WindowID: UInt64] = [:]    // when each tile's frame last changed (or was put back)
     /// Parked floating windows' frames to come back to, saved at once (a crash mustn't strand them).
     private var parkedFrames: [WindowID: SavedState.ParkedFrame] = [:]
     private var corners: [WindowID: CGFloat] = [:]
@@ -366,6 +380,9 @@ final class WindowManager {
         }
         worker.onMinSize = { [weak self] wid, w, h in
             DispatchQueue.main.async { self?.learnMinSize(wid, width: w, height: h) }
+        }
+        worker.onLanded = { [weak self] wid, asked, actual in
+            DispatchQueue.main.async { self?.landed(wid, asked: asked, actual: actual) }
         }
         workers[pid] = worker
         installObserver(worker)
@@ -540,6 +557,19 @@ final class WindowManager {
     private var homeSpaces = Set<UInt64>()
     private var away: Bool { !SkyLight.currentSpaces(displays.map(\.id)).isSubset(of: homeSpaces) }
 
+    /// A test daemon (`--test`) closes only windows opened while it runs and test programs'
+    /// own (those beside an `--allow-exec` program): never one the user had open.
+    private func mayClose(_ wid: WindowID, _ m: Managed) -> Bool {
+        guard WindowManager.testDaemon, openBefore.contains(wid) else { return true }
+        guard let exe = NSRunningApplication(processIdentifier: m.pid)?.executableURL?.resolvingSymlinksInPath().path else { return false }
+        return WindowManager.testDirs.contains { exe.hasPrefix($0) }
+    }
+    private static let testDaemon = CommandLine.arguments.contains("--test")
+    private static let testDirs: [String] = zip(CommandLine.arguments, CommandLine.arguments.dropFirst())
+        .filter { $0.0 == "--allow-exec" }
+        .map { URL(fileURLWithPath: $0.1).resolvingSymlinksInPath().deletingLastPathComponent().path + "/" }
+    private let openBefore: Set<WindowID> = testDaemon ? existingWindowIDs() : []
+
     /// App windows (see `appLayers`) that exist at all (on any Space, minimised too).
     nonisolated static func existingWindowIDs() -> Set<WindowID> {
         let list = CGWindowListCopyWindowInfo([], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -637,6 +667,12 @@ final class WindowManager {
                 continue
             }
             windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
+            // Its app's other windows wouldn't go below this: start from it, and check.
+            if !floating, minSizes[w.wid] == nil, let bid = worker.bundleID, let seed = appMinSizes[bid] {
+                let room = home.visible.inset(by: config.outerGap)
+                minSizes[w.wid] = MinSize(width: min(seed.width, room.width), height: min(seed.height, room.height))
+                unchecked.insert(w.wid)
+            }
             // Parked before a restart (or crash): it comes back to where it was, not the corner.
             if floating, isOffscreen(w.frame), savedPlace(w.wid, pid: pid) != nil,
                let p = restored.parked?[String(w.wid)], p.pid == pid {
@@ -701,6 +737,21 @@ final class WindowManager {
             }
             log("+ window \(w.wid) \(worker.name) \(floating ? (ruled ? "floating (rule)" : "floating") : "tiled")")
         }
+        // A tile that left its place with no write of ours (an app restoring its own frame as
+        // it launches): written again. Not during a drag, nor more than once a second.
+        if NSEvent.pressedMouseButtons == 0, !away, !screenUnreliable {
+            let now = nowNS()
+            for w in found where current.contains(w.wid) {
+                guard let m = windows[w.wid], !m.floating, isShowing(m), anims[w.wid] == nil, !dragging.contains(w.wid),
+                      let rest = restingFrame(w.wid), let since = framedAt[w.wid], now &- since > 1_000_000_000,
+                      abs(w.frame.x - rest.x) > 4 || abs(w.frame.y - rest.y) > 4
+                        || abs(w.frame.width - rest.width) > 4 || abs(w.frame.height - rest.height) > 4 else { continue }
+                framedAt[w.wid] = now
+                log("  \(w.wid) \(worker.name) left its tile by itself (\(Int(w.frame.x)),\(Int(w.frame.y)) \(Int(w.frame.width))x\(Int(w.frame.height))); putting it back")
+                worker.invalidate(w.wid)
+                touched.insert(m.display)
+            }
+        }
         let gone = current.subtracting(found.map(\.wid)).subtracting(keep).subtracting(tabbedOld)
         for wid in gone { if let d = windows[wid]?.display { touched.insert(d) } }
         removeWindows(Array(gone), relayout: false, why: "not in \(worker.name)'s window list")
@@ -733,6 +784,9 @@ final class WindowManager {
         if let r = lastFrames.removeValue(forKey: old) { lastFrames[new] = r }
         if let r = shown.removeValue(forKey: old) { shown[new] = r }
         if let r = minSizes.removeValue(forKey: old) { minSizes[new] = r }
+        if unchecked.remove(old) != nil { unchecked.insert(new) }
+        actualFrames[old] = nil
+        restedAs[old] = nil
         if let r = parkedFrames.removeValue(forKey: old) { parkedFrames[new] = r }
         openedAt[old] = nil
         anims[old] = nil
@@ -759,11 +813,18 @@ final class WindowManager {
             spaces[m.display]?.remove(wid)
             if zoomed[m.display] == wid { zoomed[m.display] = nil }
             lastFrames[wid] = nil
+            actualFrames[wid] = nil
+            restedAs[wid] = nil
+            askedAt[wid] = nil
+            framedAt[wid] = nil
             minSizes[wid] = nil
+            unchecked.remove(wid)
+            rechecked.remove(wid)
             anims[wid] = nil
             shown[wid] = nil
             parkedFrames[wid] = nil
             corners[wid] = nil
+            levels[wid] = nil
             openedAt[wid] = nil
             touched.insert(m.display)
             if focused == wid { focused = nil }
@@ -854,6 +915,7 @@ final class WindowManager {
     /// free for the new window it's opening.
     private func layout(_ which: Set<CGDirectDisplayID>, instantFor instantApp: String? = nil, animated: Bool = true) {
         floatingCache = nil
+        overlapCache.removeAll()
         guard !which.isEmpty else { return }
         var perApp: [pid_t: [(WindowID, Rect)]] = [:]
         for d in displays where which.contains(d.id) {
@@ -864,6 +926,10 @@ final class WindowManager {
             }
             for (wid, rect) in frames {
                 guard let pid = windows[wid]?.pid else { continue }   // placeholder slot
+                if lastFrames[wid] != rect {
+                    actualFrames[wid] = expectedRest(wid, asked: rect)   // the worker reports where it lands
+                    framedAt[wid] = nowNS()
+                }
                 if dragging.contains(wid) { lastFrames[wid] = rect; continue }   // don't fight the user
                 lastFrames[wid] = rect
                 if anims[wid]?.to == rect { continue }   // already heading there
@@ -923,6 +989,7 @@ final class WindowManager {
         }
         for d in displays where which.contains(d.id) {
             if let z = zoomed[d.id], let m = windows[z] { workers[m.pid]?.raise(z) }
+            checkMinimums(d)
         }
     }
 
@@ -977,8 +1044,116 @@ final class WindowManager {
         if let height { new.height = max(old.height, min(height, room.height)) }
         guard new != old else { return }
         minSizes[wid] = new
+        unchecked.remove(wid)
+        if let bid = workers[m.pid]?.bundleID { appMinSizes[bid] = new }
         log("\(wid) \(name(wid)) won't go below \(Int(new.width))×\(Int(new.height)); laying out around it")
         layout([m.display])
+        stateChanged()
+        // Once more when it has settled, by asking: an app caught mid-way through moving
+        // its own window can look held (see CLAUDE.md).
+        if rechecked.insert(wid).inserted {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.minSizes[wid] != nil, let d = self.displays.first(where: { $0.id == self.windows[wid]?.display }) else { return }
+                self.unchecked.insert(wid)
+                self.checkMinimums(d)
+            }
+        }
+    }
+    private var rechecked: Set<WindowID> = []
+
+    /// Asks each unchecked window whose minimum shapes the layout for the size it would
+    /// have without it (`AppWorker.askForLess`): a real minimum shows nothing.
+    private func checkMinimums(_ d: Display) {
+        guard !unchecked.isEmpty, zoomed[d.id] == nil else { return }
+        let frames = tileFrames(d)
+        for wid in unchecked where frames[wid] != nil && anims[wid] == nil && !dragging.contains(wid) {
+            guard let m = windows[wid], let rect = frames[wid], let supposed = minSizes[wid] else { unchecked.remove(wid); continue }
+            minSizes[wid] = nil
+            let free = tileFrames(d)[wid] ?? rect
+            minSizes[wid] = supposed
+            let width = free.width < rect.width - 1 ? free.width : nil
+            let height = free.height < rect.height - 1 ? free.height : nil
+            guard width != nil || height != nil else { continue }       // not in the way yet
+            unchecked.remove(wid)
+            // Not on every repeat of a held key: each question is a resize request to the app.
+            let now = nowNS()
+            if let last = askedAt[wid], now - last < 1_000_000_000 { continue }
+            askedAt[wid] = now
+            log("  asking \(wid) \(name(wid)) whether it still won't go below \(Int(supposed.width))×\(Int(supposed.height))")
+            workers[m.pid]?.askForLess(wid, width: width, height: height) { [weak self] got in
+                DispatchQueue.main.async { self?.minimumChecked(wid, askedWidth: width, askedHeight: height, got: got) }
+            }
+        }
+    }
+
+    private func minimumChecked(_ wid: WindowID, askedWidth: Double?, askedHeight: Double?, got: Rect?) {
+        guard let got, let m = windows[wid], var min = minSizes[wid] else { return }
+        let old = min
+        // It took less: its minimum is what it stopped at, or none if it went all the way.
+        if let w = askedWidth, got.width < old.width - 4 { min.width = got.width > w + AppWorker.minSizeSlack ? got.width : 0 }
+        if let h = askedHeight, got.height < old.height - 4 { min.height = got.height > h + AppWorker.minSizeSlack ? got.height : 0 }
+        guard min != old else {
+            // Smaller than its tile after the question (the tile was more than its minimum): put it back.
+            if let t = lastFrames[wid], got.width < t.width - 1 || got.height < t.height - 1 { layout([m.display]) }
+            return
+        }
+        minSizes[wid] = min == .zero ? nil : min
+        if let bid = workers[m.pid]?.bundleID { appMinSizes[bid] = min == .zero ? nil : min }
+        log("\(wid) \(name(wid)) goes below \(Int(old.width))×\(Int(old.height)) after all (now \(Int(min.width))×\(Int(min.height)))")
+        shown[wid] = got
+        actualFrames[wid] = nil
+        if let h = heldResize, nowNS() - h.at < 1_000_000_000 {
+            heldResize = nil
+            log("  " + handleResize(h.px, h.axis, h.wid))          // the resize it was holding
+        } else {
+            layout([m.display])
+        }
+        stateChanged()
+    }
+
+    /// A tile came to rest at `actual` after `asked` was sent (or back on it).
+    private func landed(_ wid: WindowID, asked: Rect, actual: Rect) {
+        guard let m = windows[wid], !m.floating, lastFrames[wid] == asked else { return }
+        let off = actual != asked ? actual : nil
+        restedAs[wid] = off.map { (asked, $0) }
+        guard actualFrames[wid] != off else { return }
+        actualFrames[wid] = off
+        overlapCache[m.display] = nil
+        if wid == focused { updateBorder() } else { refreshBorderHoles() }
+    }
+
+    /// Where a tile rests: in its tile, unless its app wouldn't take that frame.
+    private func restingFrame(_ wid: WindowID) -> Rect? { actualFrames[wid] ?? lastFrames[wid] }
+
+    /// Where `wid` will rest if asked for `rect`, when that's known not to be `rect`: it
+    /// rested off a frame of this size before (so the border is right on its first paint).
+    private func expectedRest(_ wid: WindowID, asked rect: Rect) -> Rect? {
+        guard let r = restedAs[wid], r.asked.width == rect.width, r.asked.height == rect.height else { return nil }
+        return Rect(x: rect.x + r.actual.x - r.asked.x, y: rect.y + r.actual.y - r.asked.y, width: r.actual.width, height: r.actual.height)
+    }
+
+    /// Whether tiles on `d` overlap as they rest (minimums that don't fit, or a window that
+    /// didn't take its tile's size): then one can be in front of another's border, and focus raises.
+    private func tilesOverlap(_ d: CGDirectDisplayID) -> Bool {
+        if let known = overlapCache[d] { return known }
+        let tree = trees[d]
+        let tiles = (tree?.windowIDs ?? []).filter { $0 != zoomed[d] }.compactMap { w in restingFrame(w).map { (w, $0.cg.insetBy(dx: 0.5, dy: 0.5)) } }
+        var found = false
+        outer: for (i, a) in tiles.enumerated() {
+            for b in tiles[(i + 1)...] where a.1.intersects(b.1) && tree?.stack(of: a.0)?.contains(b.0) != true {
+                found = true
+                break outer
+            }
+        }
+        overlapCache[d] = found
+        return found
+    }
+    private var overlapCache: [CGDirectDisplayID: Bool] = [:]
+
+    /// Whether a tile on `d` can be over another tile's border: overlapping tiles, or a
+    /// gap narrower than the border.
+    private func tilesCanCover(_ d: CGDirectDisplayID) -> Bool {
+        tilesOverlap(d) || (config.border && config.innerGap < config.borderWidth)
     }
 
     /// Tile frames for workspace `ws` (default: the showing one) of display `d`.
@@ -1022,6 +1197,7 @@ final class WindowManager {
             }
         }
         for (pid, batch) in moving { workers[pid]?.submit(batch, final: false) }
+        defer { if !landed.isEmpty, anims.isEmpty, !unchecked.isEmpty { for d in displays { checkMinimums(d) } } }
         if let f = focused, landed.values.contains(where: { $0.contains { $0.0 == f } }) { updateBorder() }
         else if !landed.isEmpty, anims.isEmpty { updateInactiveBorders() }   // the others' borders come back
         for (pid, batch) in landed {
@@ -1159,7 +1335,7 @@ final class WindowManager {
             return
         }
         focused = target
-        workers[m.pid]?.focus(target, raise: zoomed[m.display] != nil)
+        workers[m.pid]?.focus(target, raise: zoomed[m.display] != nil || tilesOverlap(m.display))
         updateBorder()
         applyBorder()
         log("mouse → focus \(target) \(workers[m.pid]?.name ?? "")")
@@ -1191,7 +1367,7 @@ final class WindowManager {
         let dragged = dragging
         dragging.removeAll()
         for wid in dragged {
-            guard let m = windows[wid], !m.floating, let tile = lastFrames[wid],
+            guard let m = windows[wid], !m.floating, let tile = restingFrame(wid),
                   let b = SkyLight.bounds(wid) else { continue }
             let t0 = nowNS()
             var touched: Set<CGDirectDisplayID> = [m.display]
@@ -1413,12 +1589,14 @@ final class WindowManager {
 
         case .close:
             guard let f = focused, let m = windows[f] else { break }
+            guard mayClose(f, m) else { what = "close \(f): refused (open before this test daemon started)"; break }
             lastCloseAt = nowNS()
             workers[m.pid]?.close(f)
             what = "close \(f)"
 
         case .closeWindow(let wid):
             guard let m = windows[wid] else { what = "close \(wid): not managed"; break }
+            guard mayClose(wid, m) else { what = "close \(wid): refused (open before this test daemon started)"; break }
             lastCloseAt = nowNS()
             workers[m.pid]?.close(wid)
             what = "close \(wid)"
@@ -1502,6 +1680,8 @@ final class WindowManager {
 
         case .retile:
             minSizes.removeAll()          // relearned if they still apply
+            appMinSizes.removeAll()
+            unchecked.removeAll()
             for (wid, m) in windows { workers[m.pid]?.invalidate(wid) }
             for pid in workers.keys { rescan(pid) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.layoutAll() }
@@ -1611,9 +1791,19 @@ final class WindowManager {
         }
         // resize_window_by has no axis: try width, then height.
         let axes: [Orientation] = axis.map { [$0] } ?? [.horizontal, .vertical]
-        let done = axes.first { tree.resize(f, by: px, axis: $0, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
+        var held = false
+        let done = axes.first {
+            let outcome = tree.tryResize(f, by: px, axis: $0, in: d.visible, gap: config.innerGap, outer: config.outerGap)
+            if outcome == .held { held = true }
+            return outcome == .moved
+        }
+        if done == nil, held {
+            // Minimum sizes hold it: check they're still true; if one isn't, this runs again.
+            unchecked.formUnion(tree.windowIDs.filter { minSizes[$0] != nil })
+            heldResize = (f, px, axis, nowNS())
+        }
         layout([m.display])
-        return "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done == nil ? " (no divider)" : "")"
+        return "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done != nil ? "" : held ? " (held: a minimum size is in the way)" : " (no divider)")"
     }
 
     private func handleMoveToScratchpad() -> String {
@@ -1787,6 +1977,8 @@ final class WindowManager {
         guard let m = windows[wid], let d = displays.first(where: { $0.id == m.display }) else { return }
         anims[wid] = nil
         lastFrames[wid] = nil
+        actualFrames[wid] = nil
+        overlapCache[m.display] = nil
         if m.floating {
             let pid = m.pid
             workers[m.pid]?.park(wid, display: d.frame, others: displays.filter { $0.id != d.id }.map(\.frame)) { [weak self] r in
@@ -1898,6 +2090,7 @@ final class WindowManager {
             }
         }
         for (key, m) in restored.minSizes ?? [:] { if let wid = WindowID(key), alive(wid) { minSizes[wid] = m } }
+        appMinSizes = restored.appMinSizes ?? [:]
         for set in spaces.values { applyWorkspaceLayouts(set) }
         if stale > 0 { log("ignored \(stale) saved tile(s) of processes no longer running") }
         guard !expected.isEmpty else { return }
@@ -1954,6 +2147,7 @@ final class WindowManager {
         }
         s.layouts = layouts
         s.minSizes = Dictionary(uniqueKeysWithValues: minSizes.map { (String($0.key), $0.value) })
+        s.appMinSizes = appMinSizes
         var parked = Dictionary(uniqueKeysWithValues: parkedFrames.map { (String($0.key), $0.value) })
         for (key, p) in restored.parked ?? [:] where parked[key] == nil && stillRestoring(p.pid)
             && NSRunningApplication(processIdentifier: p.pid) != nil {   // apps that haven't answered yet keep theirs
@@ -2085,7 +2279,7 @@ final class WindowManager {
             updateInactiveBorders()
             return
         }
-        let frame = lastFrames[f]?.cg
+        let frame = restingFrame(f)?.cg
             ?? shown[f]?.cg
             ?? SkyLight.bounds(f)
         borderDrawnAt = frame
@@ -2106,10 +2300,11 @@ final class WindowManager {
         focused = target
         updateBorder()
         if let m = windows[target] {
-            // Tiled windows don't overlap, so no raise unless zoomed or stacked.
+            // Tiles rarely overlap: no raise unless zoomed, stacked or overlapping.
             let stacked = trees[m.display]?.stack(of: target) != nil
             if stacked { trees[m.display]?.activate(target) }
-            workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil, afterFrames: afterFrames)
+            workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil || tilesOverlap(m.display),
+                                  afterFrames: afterFrames)
         }
     }
 
@@ -2126,7 +2321,7 @@ final class WindowManager {
         var floats = windows.filter { $0.value.floating && $0.value.display == d && isShowing($0.value) }.map(\.key)
         guard !floats.isEmpty else { return "focus floating: none showing" }
         // Front to back, last-used at the end (focused last, so on top).
-        let order = WindowManager.onScreenOrder()
+        let order = WindowManager.onScreenOrder().order
         floats.sort { (order.firstIndex(of: $0) ?? .max) > (order.firstIndex(of: $1) ?? .max) }
         if let l = lastFloating, let i = floats.firstIndex(of: l) { floats.append(floats.remove(at: i)) }
         let target = floats.removeLast()
@@ -2148,7 +2343,10 @@ final class WindowManager {
 
     /// Floating windows over the focused window's border and in front of it.
     private func borderHoles(for f: WindowID, around frame: CGRect, order: [WindowID]) -> [CGRect] {
-        framesInFront(of: f, overlapping: frame.insetBy(dx: -20, dy: -20), floatingOnly: true, order: order)
+        if WindowManager.bordersOrdered { return [] }     // the window order does it
+        // Tiles count only when they overlap: beside each other, none is over another's ring.
+        let tiles = windows[f].map { tilesCanCover($0.display) } ?? false
+        return framesInFront(of: f, overlapping: frame.insetBy(dx: -20, dy: -20), floatingOnly: !tiles, order: order)
     }
 
     /// Is a floating window showing on `f`'s display? Only those can be in front of the
@@ -2166,7 +2364,7 @@ final class WindowManager {
 
     /// A showing window's frame: its tile, or where the WindowServer shows it (floating).
     private func shownFrame(_ wid: WindowID, _ m: Managed) -> CGRect? {
-        m.floating ? SkyLight.bounds(wid) : lastFrames[wid]?.cg
+        m.floating ? SkyLight.bounds(wid) : restingFrame(wid)?.cg
     }
 
     /// Frames of showing windows on `wid`'s display that are in front of it and overlap `area`.
@@ -2185,7 +2383,7 @@ final class WindowManager {
     private func refreshBorderHoles() {
         recutBorder()
         for w in holesSettle { w.cancel() }
-        holesSettle = [0.05, 0.2].map { delay in
+        holesSettle = (WindowManager.bordersOrdered ? [0.025, 0.06, 0.2] : [0.05, 0.2]).map { delay in
             let work = DispatchWorkItem { [weak self] in self?.recutBorder() }
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
             return work
@@ -2195,7 +2393,10 @@ final class WindowManager {
 
     private func recutBorder() {
         guard let border, let f = focused, borderFadedFor == nil, borderDrawnAt != nil else { return }
-        guard floatingShowing(with: f) || (config.border && config.inactiveBorder) else {
+        // Cut-outs: only floating windows and overlapping tiles can be over the ring. Ordered:
+        // always looked at (a window that's focused is raised over its border).
+        guard WindowManager.bordersOrdered || floatingShowing(with: f) || (config.border && config.inactiveBorder)
+                || (windows[f].map { tilesCanCover($0.display) } ?? false) else {
             border.setHoles([])
             return
         }
@@ -2203,7 +2404,7 @@ final class WindowManager {
         if orderReading { orderStale = true; return }
         orderReading = true
         WindowManager.listQueue.async { [weak self] in
-            let order = WindowManager.onScreenOrder()
+            let (order, owners) = WindowManager.onScreenOrder()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.orderReading = false
@@ -2212,10 +2413,45 @@ final class WindowManager {
                 guard let f = self.focused, self.borderFadedFor == nil, let drawn = self.borderDrawnAt else { return }
                 self.border?.setHoles(self.borderHoles(for: f, around: drawn, order: order))
                 self.updateInactiveBorders(order: order)
+                self.checkBorderOrder(order, owners: owners)
                 self.watchHoles()
             }
         }
     }
+
+    /// Borders not directly above their windows in `order` (as just read) are put there. That
+    /// is how they get there at all: a window that's focused or raised jumps over its border,
+    /// so the border follows once the order shows it (ordering it before would be undone).
+    private func checkBorderOrder(_ order: [WindowID], owners: [WindowID: pid_t]) {
+        guard WindowManager.bordersOrdered else { return }
+        var all = inactiveBorders
+        if let border, let f = focused { all[f] = border }
+        var moved = false
+        for (wid, b) in all where b.placedFrame != nil {
+            switch borderPlace(b.windowID, over: wid, order: order, owners: owners) {
+            case nil: continue
+            case .above: orderedOver[wid] = nil; continue
+            // Windows that stayed in between after an order are attached: as near as it gets.
+            case .aboveAttached(let between) where orderedOver[wid] == between: continue
+            case .aboveAttached(let between): orderedOver[wid] = between
+            case .off: break
+            }
+            b.order(above: wid, level: level(of: wid))
+            moved = true
+        }
+        orderedOver = orderedOver.filter { all[$0.key] != nil }
+        guard moved else { borderOrderRun = 0; return }
+        borderOrderRun += 1
+        if borderOrderRun > 1 { borderReorders += 1 }      // the last one didn't take, or was undone
+        if borderOrderRun <= 4 {       // see that it took
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.recutBorder() }
+        }
+    }
+    private var borderReorders = 0, borderOrderRun = 0
+    /// Per window: what was between it and its border when the border was last ordered.
+    private var orderedOver: [WindowID: [WindowID]] = [:]
+    /// Off: borders above all normal windows, with cut-outs (`--border-cutouts`, the way before).
+    static let bordersOrdered = !CommandLine.arguments.contains("--border-cutouts")
 
     // MARK: Inactive borders
 
@@ -2243,13 +2479,23 @@ final class WindowManager {
         let order = known ?? lastOrder
         for (wid, frame) in frames {
             let band = frame.insetBy(dx: -config.borderWidth, dy: -config.borderWidth)
-            let holes = framesInFront(of: wid, overlapping: band, floatingOnly: false, order: order)
+            let holes = WindowManager.bordersOrdered ? [] : framesInFront(of: wid, overlapping: band, floatingOnly: false, order: order)
             let b = inactiveBorders[wid] ?? Border(width: config.borderWidth, radius: config.borderRadius,
-                                                     colors: config.inactiveColors, angle: config.borderAngle)
+                                                     colors: config.inactiveColors, angle: config.borderAngle,
+                                                     ordered: WindowManager.bordersOrdered)
             inactiveBorders[wid] = b
             b.show(around: frame, holes: holes, corner: corner(of: wid))
         }
     }
+
+    /// A window's level (asked once per window): its border goes on the same one.
+    private func level(of wid: WindowID) -> Int {
+        if let l = levels[wid] { return l }
+        let l = SkyLight.level(wid) ?? 0
+        levels[wid] = l
+        return l
+    }
+    private var levels: [WindowID: Int] = [:]
 
     /// A window's corner radius as the WindowServer draws it (asked once per window).
     private func corner(of wid: WindowID) -> CGFloat? {
@@ -2264,8 +2510,11 @@ final class WindowManager {
     private func watchHoles() {
         guard holesWatch == nil, let f = focused, let m = windows[f], let drawn = borderDrawnAt else { return }
         let reach = drawn.insetBy(dx: -20, dy: -20)
+        let tiles = tilesCanCover(m.display)      // then a tile can come in front with no event, too
         let near = windows.contains { wid, w in
-            wid != f && w.floating && w.display == m.display && isShowing(w) && (SkyLight.bounds(wid)?.intersects(reach) ?? false)
+            guard wid != f, w.display == m.display, isShowing(w) else { return false }
+            if w.floating { return SkyLight.bounds(wid)?.intersects(reach) ?? false }
+            return tiles && (restingFrame(wid)?.cg.intersects(reach) ?? false)
         }
         // Inactive borders can be cut by any showing floating window.
         let inactiveNear = config.inactiveBorder && windows.contains { $0.value.floating && isShowing($0.value) }
@@ -2280,10 +2529,33 @@ final class WindowManager {
     }
     private var holesWatch: Timer?
 
-    /// Normal-layer windows on screen, front to back.
-    nonisolated static func onScreenOrder() -> [WindowID] {
+    /// App windows on screen (see `appLayers`) and our borders, front to back.
+    nonisolated static func onScreenOrder() -> (order: [WindowID], owners: [WindowID: pid_t]) {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        return list.compactMap { ($0[kCGWindowLayer as String] as? Int) == 0 ? $0[kCGWindowNumber as String] as? WindowID : nil }
+        var order: [WindowID] = [], owners: [WindowID: pid_t] = [:]
+        for w in list where appLayers.contains(w[kCGWindowLayer as String] as? Int ?? -1) {
+            guard let wid = w[kCGWindowNumber as String] as? WindowID else { continue }
+            order.append(wid)
+            owners[wid] = w[kCGWindowOwnerPID as String] as? pid_t
+        }
+        return (order, owners)
+    }
+
+    /// Where a border is in the window order, relative to its window.
+    private enum BorderPlace: Equatable {
+        case above                    // directly
+        case aboveAttached([WindowID]) // with the window's own sheets or child windows in between
+        case off(String)              // behind it, or other windows in between
+    }
+
+    private func borderPlace(_ border: WindowID, over wid: WindowID, order: [WindowID], owners: [WindowID: pid_t]) -> BorderPlace? {
+        guard let i = order.firstIndex(of: border), let j = order.firstIndex(of: wid) else { return nil }
+        if i + 1 == j { return .above }
+        if i > j { return .off("behind its window") }
+        let between = Array(order[(i + 1)..<j])
+        // A sheet or a child window stays directly above its parent: the border can't get between.
+        if let pid = windows[wid]?.pid, between.allSatisfy({ windows[$0] == nil && owners[$0] == pid }) { return .aboveAttached(between) }
+        return .off("\(between.count) window(s) between it and its window")
     }
 
     private func name(_ wid: WindowID) -> String { windows[wid].flatMap { workers[$0.pid]?.name } ?? "" }
@@ -2380,6 +2652,7 @@ final class WindowManager {
             + "colors \(c.borderColors.map(\.hex).joined(separator: ",")) at \(c.borderAngle)°, curve \(c.animationCurveName), master \(c.masterRatio), "
             + "layouts \(c.workspaceLayouts.keys.sorted().map { "\($0 + 1):\(c.workspaceLayouts[$0]!)" }.joined(separator: ","))")
         if let border { p(border.debugSummary) }
+        if let border, let f = focused, let line = borderCheck(border, around: f) { p(line) }
         if !inactiveBorders.isEmpty {
             p("inactive borders: " + inactiveBorders.keys.sorted().map { "\($0) \(inactiveBorders[$0]!.debugSummary.replacingOccurrences(of: "border: ", with: ""))" }.joined(separator: " | "))
         }
@@ -2403,6 +2676,33 @@ final class WindowManager {
         }
         fflush(stdout)
         return out.joined(separator: "\n")
+    }
+
+    /// For `dump`: how far the border is from the focused window's real frame, how much of the
+    /// ring is over windows in front of that window or under windows behind it (both must be
+    /// 0), and where the ring is in the window order. All read from the WindowServer.
+    private func borderCheck(_ border: Border, around f: WindowID) -> String? {
+        guard let real = SkyLight.bounds(f), let placed = border.placedFrame else { return nil }
+        let off = max(abs(real.minX - placed.minX), abs(real.minY - placed.minY), abs(real.maxX - placed.maxX), abs(real.maxY - placed.maxY))
+        let (order, owners) = WindowManager.onScreenOrder()
+        guard let mine = order.firstIndex(of: f) else { return nil }
+        let ring = order.firstIndex(of: border.windowID)          // nil: above them all (cut-outs)
+        let others = windows.compactMap { wid, m -> (at: Int, frame: CGRect)? in
+            guard wid != f, isShowing(m), let i = order.firstIndex(of: wid), let r = SkyLight.bounds(wid) else { return nil }
+            return (i, r.insetBy(dx: 16, dy: 16))                   // clear of its rounded corners
+        }
+        let drawn = border.drawnSamples
+        let over = drawn.filter { p in others.contains { $0.at < mine && (ring ?? -1) < $0.at && $0.frame.contains(p) } }.count
+        let under = drawn.filter { p in others.contains { o in o.at > mine && (ring.map { $0 > o.at } ?? false) && o.frame.contains(p) } }.count
+        let place: String
+        switch borderPlace(border.windowID, over: f, order: order, owners: owners) {
+        case nil: place = "above all windows"
+        case .above: place = "directly above its window"
+        case .aboveAttached(let between): place = "above its window and the \(between.count) attached to it"
+        case .off(let how): place = how
+        }
+        return "border check: \(Int(off.rounded())) px off the window's real frame; ring over windows in front: \(over) of \(drawn.count) samples; "
+            + "under windows behind: \(under); in the window order: \(place) (order calls: \(Border.orderSummary); \(borderReorders) repeated)"
     }
 
     // MARK: AX observers
@@ -2431,6 +2731,30 @@ final class WindowManager {
         return wid
     }
 
+    /// A floating window that moved by itself (or that we moved): its border goes along. Its
+    /// frame is read a little later (another process sees it about a frame after the app set
+    /// it), off the main thread, once per burst of notifications.
+    private func followFloating(_ wid: WindowID) {
+        for w in floatFollow[wid] ?? [] { w.cancel() }
+        floatFollow[wid] = [0.03, 0.15].map { delay in
+            let work = DispatchWorkItem { [weak self] in
+                let b = SkyLight.bounds(wid)
+                DispatchQueue.main.async {
+                    guard let self, let b, let m = self.windows[wid], m.floating, self.isShowing(m),
+                          NSEvent.pressedMouseButtons & 1 == 0 else { return }
+                    let r = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
+                    guard self.shown[wid] != r else { return }
+                    self.shown[wid] = r
+                    if wid == self.focused { self.updateBorder() }
+                }
+            }
+            WindowManager.listQueue.asyncAfter(deadline: .now() + delay, execute: work)
+            return work
+        }
+        floatFollow = floatFollow.filter { windows[$0.key] != nil }
+    }
+    private var floatFollow: [WindowID: [DispatchWorkItem]] = [:]
+
     fileprivate func handle(_ notification: String, element: AXUIElement, worker: AppWorker) {
         switch notification {
         case kAXWindowMovedNotification, kAXWindowResizedNotification:
@@ -2441,6 +2765,7 @@ final class WindowManager {
             // can be a round trip to the app (every animation step lands here): skip it otherwise.
             guard pressed || windows.values.contains(where: \.floating) else { return }
             guard let wid = windowID(of: element) else { return }
+            if windows[wid]?.floating == true, !pressed { followFloating(wid) }
             if windows[wid]?.floating == true, wid != focused { refreshBorderHoles() }
             guard pressed, let m = windows[wid] else { return }
             // The border steps aside until mouse-up.
@@ -2463,6 +2788,8 @@ final class WindowManager {
                     self?.scheduleRescan(worker.pid)   // a background app switched windows (a tab)
                 }
             }
+            // A sheet coming up raises its window over the border, with no other event.
+            if let f = focused, windows[f]?.pid == worker.pid { refreshBorderHoles() }
             checkOnScreen()
         case kAXWindowCreatedNotification:
             if let bid = worker.bundleID, let slot = slots[bid]?.first,

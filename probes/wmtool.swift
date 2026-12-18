@@ -92,11 +92,32 @@ guard let cmd = args.first else { print("usage: see header"); exit(2) }
 let n = args.dropFirst().compactMap(Double.init)
 
 switch cmd {
-case "list":
+case "list":   // normal-layer windows, front to back (Miter's own left out: its borders)
     for w in windowList([.optionOnScreenOnly, .excludeDesktopElements]) where (w[kCGWindowLayer as String] as? Int) == 0 {
+        if (w[kCGWindowOwnerName as String] as? String)?.lowercased() == "miter" { continue }
         let b = bounds(w)
         print(w[kCGWindowNumber as String]!, w[kCGWindowOwnerPID as String]!, (w[kCGWindowOwnerName as String] as? String ?? "?").replacingOccurrences(of: " ", with: "_"),
               Int(b.minX), Int(b.minY), Int(b.width), Int(b.height))
+    }
+
+case "stack":   // every window on layers 0-8, front to back: wid pid owner layer x y w h
+    for w in windowList([.optionOnScreenOnly, .excludeDesktopElements]) where (0...8).contains(w[kCGWindowLayer as String] as? Int ?? -1) {
+        let b = bounds(w)
+        print(w[kCGWindowNumber as String]!, w[kCGWindowOwnerPID as String]!, (w[kCGWindowOwnerName as String] as? String ?? "?").replacingOccurrences(of: " ", with: "_"),
+              w[kCGWindowLayer as String]!, Int(b.minX), Int(b.minY), Int(b.width), Int(b.height))
+    }
+
+case "orderwatch":   // orderwatch <ms> <a> <b>: polls the window order; prints each change in how many
+    // windows lie between a and b (a in front: positive; "a=-1"/"b=-1": not on screen), with uptime ns
+    let end = DispatchTime.now().uptimeNanoseconds + UInt64(n[0] * 1e6)
+    let (a, b) = (Int(n[1]), Int(n[2]))
+    var last = ""
+    while DispatchTime.now().uptimeNanoseconds < end {
+        let ids = windowList([.optionOnScreenOnly, .excludeDesktopElements]).compactMap { $0[kCGWindowNumber as String] as? Int }
+        let (i, j) = (ids.firstIndex(of: a), ids.firstIndex(of: b))
+        let s = i == nil ? "a=-1" : j == nil ? "b=-1" : "\(j! - i!)"
+        if s != last { print("ORD t=\(DispatchTime.now().uptimeNanoseconds) \(s)"); last = s }
+        usleep(1000)
     }
 
 case "owned":   // owned <pid>: that app's on-screen windows on every layer: wid layer alpha x y w h
@@ -221,6 +242,16 @@ case "axlist":   // axlist <pid>: the app's AX windows, as miter's discovery see
         print(wid, attr(w, "AXRole"), attr(w, "AXSubrole"), "min", attr(w, "AXMinimized"), "fs", attr(w, "AXFullScreen"),
               "main", attr(w, "AXMain"), "modal", attr(w, "AXModal"), "id", attr(w, "AXIdentifier"), "titlelen", String(describing: attr(w, "AXTitle")).count,
               "size", attr(w, "AXSize"), "pos", attr(w, "AXPosition"))   // no titles (privacy)
+    }
+
+case "axattrs":   // axattrs <pid>: the AX attribute names of the app's first window
+    let app = AXUIElementCreateApplication(pid_t(args[1])!)
+    var v: CFTypeRef?
+    AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
+    if let w = (v as? [AXUIElement])?.first {
+        var names: CFArray?
+        AXUIElementCopyAttributeNames(w, &names)
+        print(((names as? [String]) ?? []).sorted().joined(separator: " "))
     }
 
 case "raise":   // raise <pid> <wid>: AX raise one window, report the result

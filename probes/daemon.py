@@ -151,11 +151,26 @@ def _restore_on_exit():
         restore_user_daemon()
 
 
+def users_own_running():
+    """Is the Miter that's running the user's login item (and nothing else)? Restarting it
+    for nothing loses its layout if the screen happens to be locked."""
+    pids = running().split()
+    if len(pids) != 1 or not os.path.exists(AGENT):
+        return False
+    import plistlib
+    with open(AGENT, "rb") as f:
+        program = plistlib.load(f).get("ProgramArguments", [None])[0]
+    cmd = subprocess.run(["ps", "-o", "command=", "-p", pids[0]], capture_output=True, text=True).stdout.strip()
+    return bool(program) and BIN != program and (cmd == program or cmd.startswith(program + " ")) and "--test" not in cmd
+
+
 def restore_user_daemon():
     """Leave one quiet daemon running, as the user runs it: the login item
     (launchd) if it's installed, else the app started directly."""
     global _restored
     _restored = True
+    if users_own_running():
+        return          # nothing to put back (a test that stopped early): don't restart it
     if running():
         ctl("workspace", 1); time.sleep(0.3)        # back to the user's workspace
     stop(check=False)
@@ -186,10 +201,53 @@ def post(*args, timeout=5):
 
 # wmtool subcommands that need the Accessibility grant (AX reads or posted
 # events) run through the daemon; the rest (window lists) run directly.
-NEEDS_GRANT = {"presspair", "axwatch", "greenbutton", "rightclick", "releasemods", "click", "axlist", "raise", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
+NEEDS_GRANT = {"axattrs", "presspair", "axwatch", "greenbutton", "rightclick", "releasemods", "click", "axlist", "raise", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
 
 
 def wmtool(*args, timeout=15):
     if args and args[0] in NEEDS_GRANT:
         return post(*args, timeout=timeout)
     return subprocess.run([WM, *map(str, args)], capture_output=True, text=True).stdout
+
+
+def stack():
+    """Windows on layers 0-8, front to back, as this (another) process reads them:
+    [(wid, owner, layer, (x, y, w, h))]."""
+    out = []
+    for l in wmtool("stack").splitlines():
+        p = l.split()
+        out.append((int(p[0]), p[2], int(p[3]), tuple(map(int, p[4:8]))))
+    return out
+
+
+def border_of(wid, st=None):
+    """(Miter's border window around `wid`, how many windows lie between the two) or None.
+    0 between: the border is directly above its window, so whatever is in front of the
+    window is in front of the border."""
+    st = st or stack()
+    ids = [w for w, _, _, _ in st]
+    if wid not in ids:
+        return None
+    x, y, w, h = next(f for i, _, _, f in st if i == wid)
+    for i, owner, _, (bx, by, bw, bh) in st:
+        m = x - bx
+        if owner.lower() == "miter" and 0 < m <= 20 and by == y - m and bw == w + 2 * m and bh == h + 2 * m:
+            return i, ids.index(wid) - ids.index(i) - 1
+    return None
+
+
+def border_check():
+    """`ctl dump`'s self-check of the focused window's border, read from the WindowServer:
+    {"off": px from the real frame, "over": ring samples over windows in front, "under":
+    ring samples under windows behind, "samples": n, "place": where it is in the window order,
+    "calls": how often Miter has ordered a border}."""
+    out = subprocess.run([BIN, "ctl", "dump"], capture_output=True, text=True, timeout=5).stdout
+    m = re.search(r"border check: (\d+) px off .*?: (\d+) of (\d+) samples; under windows behind: (\d+); in the window order: ([^(]*)\(order calls: (\d+)", out)
+    return {"off": int(m[1]), "over": int(m[2]), "samples": int(m[3]), "under": int(m[4]), "place": m[5].strip(), "calls": int(m[6])} if m else None
+
+
+def border_right(wid):
+    """Is the focused window `wid`'s border where it belongs: on its frame, directly above it
+    in the window order (read here), none of the ring over or under another window?"""
+    b, place = border_check(), border_of(wid)
+    return bool(b and place and b["off"] <= 1 and b["over"] == 0 and b["under"] == 0 and b["samples"] > 0 and place[1] == 0)

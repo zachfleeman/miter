@@ -41,14 +41,36 @@ symbol and a 0 return don't mean the call worked.
   without raising, using 0x0d key-change records) worked but was
   fragile and slow (~20 ms extra per focus); it was removed after commit
   fb2ef28 — see git history before reviving it.
-- **Border**: our own window at level normal+1 (above all normal windows
-  without ordering calls; ordering costs ~7 ms and fails for background
-  apps). So windows in front of the focused one must be *cut out* of the
-  ring (filled ring minus rounded rects at the windows' corner radius). Cuts are
-  recomputed after focus changes, clicks and window changes (now, +50,
-  +200 ms) and every 250 ms while a floating window is near the border,
-  because apps can reorder windows with no event. It fades out while
-  windows animate or are dragged (another process can't keep pace).
+- **Border**: our own window, put directly above the focused window in the
+  window order, at that window's level (0, or 3/8 for panels and modal
+  dialogs): whatever is in front of the window is then in front of its
+  ring, floating windows and overlapping tiles included, with nothing to
+  cut out. A window that's focused or raised jumps over its border, and an
+  order made before that is undone, so the border is ordered only once the
+  window order (read on `listQueue` at once and 25, 60 and 200 ms after
+  focus changes, clicks and window changes, and every 250 ms while a
+  floating window or an overlapping tile is near) shows it isn't directly
+  above. In between (about 20 ms after a focus change) the ring is where
+  it was in the order: only visible where another window crosses it.
+  Only AppKit's `order(.above, relativeTo:)` does this, on the main thread
+  (0.3 ms median, p90 1.1, 11 ms at worst over 459 calls); `SLSOrderWindow`
+  on an AppKit window returns 0 and changes nothing. Ordering makes AppKit
+  keep the window below the menu bar (`RingWindow` refuses). Inactive
+  borders are ordered the same way, each above its own window.
+  A window's sheets and child windows stay directly above it, so its border
+  ends up above them too: unmanaged windows of the same app still in
+  between after an order are accepted (it used to re-order on every check;
+  seen on Shapr3D, which at times keeps a panel of its own over its window).
+  A sheet coming up raises its window over the border and sends only a
+  focused-window notification: that rechecks the order as well.
+  `--border-cutouts` is the way before (level normal+1, windows in front
+  cut out of the ring); no test covers it any more, and the login item
+  doesn't pass it. The border fades out
+  while windows animate or are dragged (another process can't keep pace).
+  It goes around the window's real frame, which isn't always its tile
+  (next section); a floating window that moves by itself is followed (its
+  frame is read on `listQueue` 30 and 150 ms after the last move
+  notification: other processes see it late; the border is ~30 ms behind).
 - Window corner radius: `SLSWindowIteratorGetResolvedCornerRadii` (via
   `SLSWindowQueryWindows`; returns two doubles) — 16 px for every app
   window, dialog and panel on macOS 27 (12 on earlier releases). ~25 µs,
@@ -104,9 +126,8 @@ symbol and a 0 return don't mean the call worked.
   10–26 ms during a workspace switch or an app activation. The SLS list
   calls (`SLSCopyWindowsWithOptionsAndTags`) are 2–5× cheaper at the median
   and stall just the same. So window lists are read on `listQueue`, never on
-  the main thread in a hot path; the border is cut with the order last read
-  and recut when the new one arrives, and no order is read unless a floating
-  window is showing.
+  the main thread in a hot path. The border's place in the order is checked
+  against a read that arrives later (see Border), never one made on main.
 - Two more calls that block: `NSWorkspace.frontmostApplication` takes ~10 ms
   just after a focus change (asked on the app's queue instead, with
   `_SLPSGetFrontProcess`), and `_AXUIElementGetWindow` is a round trip to
@@ -121,6 +142,89 @@ symbol and a 0 return don't mean the call worked.
   about a frame after its owner set it (the owner reads it back at once),
   and later while an app activation is in flight. That outside view is the
   nearest thing to "on screen" that can be measured without capture.
+
+## Windows that won't take their tile's size
+
+Apps refuse sizes: a minimum (in the log: Music 980 px wide, Shapr3D and
+Bambu Studio 1000, Preview 708), a maximum, or sizes rounded to steps
+(terminal cells). A window's AX attributes don't say (`wmtool axattrs`
+lists them); the way to know is to ask for a size and read what came back.
+Everything below is checked on test windows (`probes/mincheck.py`); learning
+a minimum, the held resize, the per-app memory and the border were also run
+once on Music, Shapr3D, Bambu Studio and Preview (2026-12-18), which found
+the next two points.
+
+- **An animation's last steps round to its target**, so the final request
+  writes nothing: it is still read back as a resting frame (`unverified`).
+  Before, a minimum first met at the end of an animated resize was never
+  learned (Music stayed 384 px off screen until the next layout).
+- **A tile that left its place by itself** (Shapr3D restored its own frame
+  seconds into launching, on top of its neighbour) is written again when a
+  rescan of its app reads a frame that isn't where it rests: not during a
+  drag, at most once a second per window, and only once its frame has been
+  the same for a second (a rescan can run ahead of a write).
+- **Where a tile really is**: each resting frame is read back on the app's
+  queue 25 ms after it was sent and, if it isn't the frame asked for, again
+  30 ms later (`settle`). Not where asked, unchanged between the two reads,
+  *and* a size other than the one before the request: the app took the
+  request at once and holds the window there. Main is told (`onLanded`) and
+  keeps the frame in `actualFrames`; the border and the overlap test use
+  it, and nothing on main reads the WindowServer for it.
+  A size still as before proves nothing (already at its limit, or an app
+  that hasn't started resizing), and one still changing is an app animating
+  itself: both wait for the old check (re-sent at 150 ms, read at 450 ms).
+- Asked again for a size it rested off before, a tile is expected to rest
+  the same way (`restedAs`), so after a workspace switch the border is
+  painted once, in the right place, before the worker has answered.
+- **Minimums**: held there and bigger than asked is a minimum: learned
+  50–70 ms after the window appears (it took 450 ms+, overlapping its
+  neighbour meanwhile). Each learned minimum is asked once more 1 s later.
+- **Asking for less** (`askForLess`): set a size below the supposed
+  minimum, at the window's place, and read it back, at once and, if
+  nothing changed, 250 ms later (an app that resizes late). A window that
+  keeps its frame has the minimum, and nothing shows; one that shrank has
+  no such minimum, and the layout runs again. Used for the 1 s re-check,
+  for a minimum taken from the app's other windows, and when a resize is
+  held by minimums (the resize is repeated if one turns out gone). At most
+  once a second per window: resize keys repeat, and each question is a
+  resize request (Music takes ~100 ms). Minimums used to only grow until
+  `retile`.
+- **A few pixels over** (up to 24) may be an app rounding up to whole
+  steps: it is asked for 48 px less; if it shrinks, the app rounds
+  (remembered per app) and slight overshoots are never minimums for it.
+  Before, anything up to 24 px over was ignored, minimum or not.
+- **Per app**: the last minimum learned for a bundle id (`appMinSizes` in
+  `state.json`, kept across boots, unlike the rest) starts that app's next
+  window, unchecked: it is asked for less the first time the minimum
+  shapes the layout. Apps without a bundle id get none.
+- **Minimums that don't fit** (`place` in LayoutCore): each tile keeps the
+  larger of its share and its minimum, spread from one edge to the other
+  and overlapping, all on screen. They used to shrink in proportion: every
+  window then overflowed its tile, the last one off screen. Directional
+  focus goes by the tiles' centres, so overlapping tiles stay reachable;
+  tiles exactly on top of each other go by id.
+- When tiles overlap as they rest (that, or a window that won't shrink),
+  focus raises the window (AXRaise) and the border's 250 ms recheck runs
+  for them as for floating windows; otherwise neither is done. A gap
+  narrower than the border counts as overlapping for the recheck.
+- A resize that minimums hold does nothing on screen (there is nowhere for
+  the divider to go); the reply and the log say `held` instead of
+  `no divider`.
+- A window that won't grow to its tile leaves the rest of the tile empty;
+  the border is around the window.
+- Not followed: a window that changes its own frame later with no rescan
+  of its app (rescans come with its window, focus and launch events): its
+  border stays where it last rested until then. An app more than ~400 ms
+  late with a resize can still be taken to have a minimum, as before.
+- A held mouse button while a layout moves windows is taken for a drag
+  (seen once in a real-app run: the split followed Bambu Studio's frame).
+  Not fixed.
+- `ctl dump` has a `border check` line, all read from the WindowServer:
+  how far the border is from the focused window's real frame, how many
+  ring samples lie over windows in front of it or under windows behind it
+  (all 0), where the ring is in the window order (`directly above its
+  window`, or `above its window and the N attached to it`), and what the
+  order calls cost.
 
 ## Performance: where the time goes (measured 2026-12-17, from the command's start)
 
@@ -154,6 +258,23 @@ symbol and a 0 return don't mean the call worked.
   repeats, worst at 0; timer 9%).
 - Tried, worse: placing the border before sending the focus request (focus
   4–7 ms later, border no sooner).
+- Reading resting frames back (previous section) changed none of this
+  (2026-12-18, the commit before against it, same session): windows land
+  +18.9 ms after a switch in both (126 switches each; runs of 30 differ
+  by ±1.5), the border +21.7 and +21.3; same-app focus border +10.1–10.2
+  and +9.8–10.2; a key 8 ms after a switch waits 0.9–3.5 and 1.0–2.2 ms.
+- Ordered borders (2026-12-18; see Border above): without Miter running, a
+  normal-level window of ours ordered above another app's window stayed
+  directly above it and behind anything raised in front (5/5 each, also
+  for a background app's window), and the target jumped over it when
+  raised itself (0/5). In Miter, read by another process 300 ms after each
+  of 360 focus changes, clicks, switches and self-raises (tiles, a floating
+  window, a modal-level dialog, inactive borders, overlapping tiles): 360
+  directly above. Against cut-outs in the same build: border at
+  +9.9–10.8 and +9.5–10.4 ms (same app), +22.2–23.0 and +23.2–23.6 (other
+  app); a key 8 ms after a switch waits the same, and so does one 20 or
+  30 ms after a focus or switch key, where the order call falls (median
+  0.2–0.6 ms, p90 1.2–3.7, max 5.1 in both; 30 pairs × 2 runs each).
 - No SkyLight write reaches another app's window, in any form tried: tags,
   level, sublevel, alpha, transform, order, move (plain and in
   transactions); adding one to a Space of our own fails; movement and
@@ -222,6 +343,21 @@ symbol and a 0 return don't mean the call worked.
 
 - `swift test` (LayoutCore, ConfigText); `caffeinate -di python3
   probes/regress.py` and `probes/*check.py` end to end.
+- Borders are checked in the window order as the test process reads it
+  (`wmtool stack`, `daemon.border_of`/`border_right`), not by Miter's word.
+  `wmtool list` leaves Miter's own windows out.
+- `probes/mincheck.py` covers the previous section's behaviour. Its
+  helper flags: `--min`, `--min-all`, `--max`, `--snap` (rounds sizes up)
+  and the `min` command (changes a minimum while running). `sheet` and
+  `child` attach a sheet or a child window to a test window.
+  `HelperApp.app` is the helper as a bundle: only a bundle gives a process
+  a bundle id (an Info.plist embedded in the binary doesn't).
+- A test daemon (`--test`) refuses `ctl close` for a window that was open
+  before it started, unless it's a test program's (one beside an
+  `--allow-exec` program): a test's cleanup once closed the user's terminal
+  (a reused variable name held every window id on screen).
+  `restore_user_daemon` does nothing when the login item is already the
+  one running: restarting it on a locked screen wiped its layout.
 - **Run under `caffeinate -di`**: a sleeping display breaks AX mid-run.
   It keeps a display awake but doesn't wake or unlock one, and on a locked
   screen every AX window list is empty: a Miter stopped there leaves its

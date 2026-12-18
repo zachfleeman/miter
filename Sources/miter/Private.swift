@@ -67,6 +67,16 @@ enum SkyLight {
         return getWindowBounds(cid, wid, &r) == 0 ? r : nil
     }
 
+    typealias GetLevelFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Int32>) -> Int32
+    private static let getWindowLevel = sym("SLSGetWindowLevel", GetLevelFn.self)
+
+    /// The window level of `wid` (0 normal, 3 floating, 8 modal panel).
+    static func level(_ wid: CGWindowID) -> Int? {
+        guard let getWindowLevel else { return nil }
+        var level: Int32 = 0
+        return getWindowLevel(cid, wid, &level) == 0 ? Int(level) : nil
+    }
+
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
     typealias GetFrontFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>) -> Int32
     private static let getFrontProcess = sym("_SLPSGetFrontProcess", GetFrontFn.self)

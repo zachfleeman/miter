@@ -338,13 +338,60 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(f[1]!.width == 200)
 }
 
-@Test func minimumsThatDontFitShareTheShortfall() {
+@Test func minimumsThatDontFitOverlapOnScreen() {
     let d = Dwindle()
     d.insert(1, splitting: nil); d.insert(2, splitting: 1)
     d.minSize = { _ in MinSize(width: 600) }
     let f = d.frames(in: screen)
-    #expect(f[1]!.width == 500 && f[2]!.width == 500)
-    #expect(f.values.allSatisfy { $0.width > 0 && $0.height > 0 })
+    #expect(f[1] == Rect(x: 0, y: 0, width: 600, height: 800))       // each keeps its minimum,
+    #expect(f[2] == Rect(x: 400, y: 0, width: 600, height: 800))     // from opposite edges
+    // One that needs the whole width leaves the other its share, on top of it.
+    d.minSize = { $0 == 1 ? MinSize(width: 1000) : MinSize(width: 150) }
+    let g = d.frames(in: screen)
+    #expect(g[1] == Rect(x: 0, y: 0, width: 1000, height: 800))
+    #expect(g[2] == Rect(x: 500, y: 0, width: 500, height: 800))
+}
+
+@Test func placeFitsOrOverlaps() {
+    let fit = place(1000, gap: 10, want: [1, 1], min: [0, 700])
+    #expect(fit[0].start == 0 && fit[0].length == 290 && fit[1].start == 300 && fit[1].length == 700)
+    let over = place(900, gap: 0, want: [1, 1, 1], min: [400, 400, 400])
+    #expect(over.map(\.length) == [400, 400, 400])
+    #expect(over.map(\.start) == [0, 250, 500])                      // first at the start, last at the end
+    #expect(place(500, gap: 0, want: [1], min: [800])[0].length == 500)
+}
+
+@Test func masterStackMinimumsThatDontFitStayOnScreen() {
+    let f = MasterStack.frames([1, 2, 3], in: screen, ratio: 0.5, minSize: { _ in MinSize(width: 700, height: 500) })
+    for r in f.values { #expect(r.x >= 0 && r.maxX <= 1000 && r.y >= 0 && r.maxY <= 800 && r.width == 700) }
+    #expect(f[2]!.height == 500 && f[3]!.height == 500 && f[2]!.y == 0 && f[3]!.maxY == 800)
+}
+
+@Test func tilesOnTopOfEachOtherAreReachable() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1)
+    d.minSize = { _ in MinSize(width: 1000) }                       // both need the whole width
+    let f = d.frames(in: screen)
+    #expect(f[1] == f[2])
+    #expect(Navigation.neighbor(of: 1, in: f, direction: .right) == 2)
+    #expect(Navigation.neighbor(of: 2, in: f, direction: .left) == 1)
+    #expect(Navigation.neighbor(of: 2, in: f, direction: .right) == nil)
+    // Overlapping but offset: by position, as ever.
+    d.minSize = { _ in MinSize(width: 600) }
+    let g = d.frames(in: screen)
+    #expect(Navigation.neighbor(of: 1, in: g, direction: .right) == 2)
+    #expect(Navigation.neighbor(of: 2, in: g, direction: .left) == 1)
+}
+
+@Test func heldResizeIsToldFromNoDivider() {
+    let d = Dwindle()
+    d.insert(1, splitting: nil)
+    #expect(d.tryResize(1, by: 50, axis: .horizontal, in: screen) == .noDivider)
+    d.insert(2, splitting: 1)
+    d.minSize = { $0 == 2 ? MinSize(width: 500) : nil }
+    #expect(d.tryResize(1, by: 50, axis: .horizontal, in: screen) == .held)
+    #expect(d.tryResize(1, by: 50, axis: .vertical, in: screen) == .noDivider)
+    #expect(d.tryResize(1, by: -50, axis: .horizontal, in: screen) == .moved)
 }
 
 @Test func storedRatioComesBackWhenTheMinimumGoes() {

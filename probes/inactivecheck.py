@@ -1,7 +1,8 @@
 """Inactive borders (settings.border.inactive_enabled): every showing window
-but the focused one gets one, around its own frame; a floating window in
-front is cut out of it; they follow focus, go with the workspace, and go
-when turned off. Geometry self-check, no screen capture. Test windows only.
+but the focused one gets one, around its own frame and directly above it in
+the window order (so a floating window in front covers it); they follow
+focus, go with the workspace, and go when turned off. The order is read by
+this process; no screen capture. Test windows only.
 Run under `caffeinate -di`.
 """
 import os, re, subprocess, sys, tempfile, time
@@ -41,7 +42,7 @@ def inactive():
             out[int(m[1])] = (tuple(int(v) for v in m.group(2, 3, 4, 5)), holes, int(m[7]), int(m[8]))
     return out
 def miter_pid(): return int(subprocess.run(["pgrep", "-f", re.escape(daemon.BIN)], capture_output=True, text=True).stdout.split()[0])
-def border_windows(): return [l for l in daemon.wmtool("owned", miter_pid()).splitlines() if l.split()[1] == "1" and float(l.split()[2]) > 0]
+def border_windows(): return [l for l in daemon.wmtool("owned", miter_pid()).splitlines() if l.split()[1] == "0" and float(l.split()[2]) > 0]   # layer 3 has the parking cover
 
 daemon.build()
 daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
@@ -62,15 +63,18 @@ try:
     fr = frames(); ib = inactive()
     check("every showing window but the focused one has an inactive border", set(ib) == {b, c, f}, f"{sorted(ib)}")
     check("...each around its own frame", all(ib[w][0] == fr[w] for w in ib), f"{ {w: (ib[w][0], fr[w]) for w in ib} }")
-    o = [int(l.split()[0]) for l in daemon.wmtool("list").splitlines()]
-    f_front = o.index(f) < o.index(b)
-    check("F, brought in front of B with no event, is cut out of B's border",
-          f_front and fr[f] in ib[b][1], f"F in front: {f_front}, B holes {ib[b][1]}")
-    check("...the cut outlines are exact", all(v[2] == 0 and v[3] == 0 for v in ib.values()), f"{ {w: v[2:] for w, v in ib.items()} }")
+    st = daemon.stack(); o = [w for w, _, _, _ in st]
+    rings = {w: daemon.border_of(w, st) for w in (b, c, f)}
+    check("...and directly above it in the window order", all(r and r[1] == 0 for r in rings.values()), f"{rings}")
+    check("F, brought in front of B with no event, is in front of B's border",
+          o.index(f) < o.index(b) and rings[b] and o.index(f) < o.index(rings[b][0]), f"{[w for w in o if w in (f, b) or (rings[b] and w == rings[b][0])]}")
+    check("the focused window's border is directly above it too", daemon.border_right(a), f"{daemon.border_of(a)}, {daemon.border_check()}")
     check("one border window each, plus the focused one", len(border_windows()) == 1 + len(ib), f"{len(border_windows())}")
     daemon.ctl("focus", b); time.sleep(1.2)
     ib = inactive()
     check("focus moves: B loses its inactive border, A gets one", b not in ib and a in ib, f"{sorted(ib)}")
+    st = daemon.stack(); rings = {w: daemon.border_of(w, st) for w in (a, b, c, f)}
+    check("...every border directly above its window again", all(r and r[1] == 0 for r in rings.values()), f"{rings}")
     daemon.ctl("workspace", 6); time.sleep(1.0)
     check("another workspace: no inactive borders", inactive() == {} and len(border_windows()) <= 1, f"{border_windows()}")
     daemon.ctl("workspace", 7); time.sleep(1.2)

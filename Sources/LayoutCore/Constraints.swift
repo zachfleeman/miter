@@ -28,3 +28,25 @@ public func distribute(_ total: Double, want: [Double], min: [Double]) -> [Doubl
         for i in short { fixed[i] = true; out[i] = min[i] }
     }
 }
+
+/// Lays parts out along `total` with `gap` between them, none below its `min`.
+/// If the minimums don't fit, each part keeps the larger of its share and its minimum and
+/// they overlap, spread from the start to the end: nothing is squeezed or pushed outside.
+public func place(_ total: Double, gap: Double, want: [Double], min: [Double]) -> [(start: Double, length: Double)] {
+    let n = want.count
+    guard n > 0, total > 0 else { return Array(repeating: (0, 0), count: n) }
+    let room = total - gap * Double(n - 1)
+    if min.reduce(0, +) <= room {
+        var at = 0.0
+        return distribute(room, want: want, min: min).map { length in
+            defer { at += length + gap }
+            return (at, length)
+        }
+    }
+    let wantSum = want.reduce(0) { $0 + Swift.max(0, $1) }
+    return (0..<n).map { i in
+        let share = wantSum > 0 ? room * Swift.max(0, want[i]) / wantSum : room / Double(n)
+        let length = Swift.min(total, Swift.max(min[i], share))
+        return (n > 1 ? (total - length) * Double(i) / Double(n - 1) : 0, length)
+    }
+}

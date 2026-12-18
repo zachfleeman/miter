@@ -49,6 +49,14 @@ public enum Navigation {
                 best = wid
             }
         }
+        if best == nil {
+            // Tiles exactly on top of each other (minimums as big as the display): by id.
+            let same = frames.filter { $0.key != current && $0.value == from }.keys.sorted()
+            switch direction {
+            case .right, .down: best = same.first { $0 > current }
+            case .left, .up: best = same.last { $0 < current }
+            }
+        }
         return best
     }
 }

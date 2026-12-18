@@ -1,8 +1,16 @@
 import AppKit
 import ConfigText
 
-/// Active-window border: a gradient ring drawn by our own window in the gap around the
-/// focused window. Windows in front of the focused one are cut out of the ring.
+/// Stays where it's put: ordering a window makes AppKit keep it below the menu bar, 2 px off
+/// for a window that touches it.
+private final class RingWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+/// A window's border: a gradient ring drawn by our own window in the gap around it. The
+/// ring's window sits directly above that window in the window order (`order(above:)`), so
+/// whatever is in front of the window is in front of the ring. (Or, with `ordered` off, above
+/// all normal windows, with the windows in front cut out of the ring.)
 @MainActor
 final class Border {
     private let window: NSWindow
@@ -14,17 +22,20 @@ final class Border {
     /// The focused window's corner radius.
     private var corner: CGFloat = 16
 
-    init(width: Double, radius: Double?, colors: [HexColor], angle: Double) {
+    private let ordered: Bool
+
+    init(width: Double, radius: Double?, colors: [HexColor], angle: Double, ordered: Bool) {
         self.width = width
         self.radius = radius
-        window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        self.ordered = ordered
+        window = RingWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
-        // Above normal windows, so no ordering call per focus change (see CLAUDE.md).
-        window.level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)
+        // Not ordered: above all normal windows.
+        if !ordered { window.level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1) }
         window.collectionBehavior = [.ignoresCycle, .stationary, .fullScreenAuxiliary]
         let v = NSView()
         v.wantsLayer = true
@@ -46,6 +57,28 @@ final class Border {
         let r = angle * .pi / 180
         let dx = cos(r) / 2, dy = sin(r) / 2
         return (CGPoint(x: 0.5 - dx, y: 0.5 - dy), CGPoint(x: 0.5 + dx, y: 0.5 + dy))
+    }
+
+    /// Our window's id.
+    var windowID: CGWindowID { CGWindowID(window.windowNumber) }
+
+    /// Puts the ring directly above `target` (at `level`, the target's). Repeating it is
+    /// harmless. Only AppKit's call does this: raw SkyLight ordering is ignored for an
+    /// AppKit window (see CLAUDE.md).
+    func order(above target: CGWindowID, level: Int) {
+        guard ordered, window.isVisible else { return }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        if window.level.rawValue != level { window.level = NSWindow.Level(rawValue: level) }
+        window.order(.above, relativeTo: Int(target))
+        Border.costs.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6)
+        if Border.costs.count > 2000 { Border.costs.removeFirst(1000) }
+    }
+    private static var costs: [Double] = []
+    /// For `dump`: what the last order calls cost (a WindowServer round trip on the main thread).
+    static var orderSummary: String {
+        guard !costs.isEmpty else { return "none" }
+        let s = costs.sorted()
+        return String(format: "%d, median %.2f ms, p90 %.2f, max %.1f", s.count, s[s.count / 2], s[s.count * 9 / 10], s[s.count - 1])
     }
 
     /// Remove the border window for good.
@@ -81,17 +114,32 @@ final class Border {
         hidden = false
     }
 
+    /// The frame the ring is around (nil while hidden).
+    var placedFrame: CGRect? { hidden ? nil : placed }
+
+    /// Points along the straight parts of the ring's centre line, in the layer's coordinates.
+    private func samplePoints(_ outer: CGRect) -> [CGPoint] {
+        let mid = CGRect(origin: .zero, size: outer.size).insetBy(dx: width / 2, dy: width / 2)
+        var pts: [CGPoint] = []
+        for x in stride(from: mid.minX + ringRadius, to: mid.maxX - ringRadius, by: 3) { pts += [CGPoint(x: x, y: mid.minY), CGPoint(x: x, y: mid.maxY)] }
+        for y in stride(from: mid.minY + ringRadius, to: mid.maxY - ringRadius, by: 3) { pts += [CGPoint(x: mid.minX, y: y), CGPoint(x: mid.maxX, y: y)] }
+        return pts
+    }
+
+    /// Sample points where the ring is drawn, in AX coordinates.
+    var drawnSamples: [CGPoint] {
+        guard !hidden, let frame = placed, let path = mask.path else { return [] }
+        let outer = frame.insetBy(dx: -width, dy: -width)
+        return samplePoints(outer).filter { path.contains($0) }.map { CGPoint(x: outer.minX + $0.x, y: outer.maxY - $0.y) }
+    }
+
     /// For `miter ctl dump`: the holes, and a check that the ring is drawn outside them and cut inside.
     var debugSummary: String {
         if hidden { return "border: hidden" }
         guard let frame = placed, let path = mask.path else { return "border: not placed" }
         let outer = frame.insetBy(dx: -width, dy: -width)
-        let b = CGRect(origin: .zero, size: outer.size)
         var drawnInHole = 0, cutOutside = 0, samples = 0
-        let mid = b.insetBy(dx: width / 2, dy: width / 2)
-        var pts: [CGPoint] = []
-        for x in stride(from: mid.minX + ringRadius, to: mid.maxX - ringRadius, by: 3) { pts += [CGPoint(x: x, y: mid.minY), CGPoint(x: x, y: mid.maxY)] }
-        for y in stride(from: mid.minY + ringRadius, to: mid.maxY - ringRadius, by: 3) { pts += [CGPoint(x: mid.minX, y: y), CGPoint(x: mid.maxX, y: y)] }
+        let pts = samplePoints(outer)
         let locals = placedHoles.map { CGRect(x: $0.minX - outer.minX, y: outer.maxY - $0.maxY, width: $0.width, height: $0.height) }
         for p in pts {
             samples += 1

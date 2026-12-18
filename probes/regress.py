@@ -195,13 +195,8 @@ def main():
 
     # 6. Extras: border, master-stack, scratchpad
     def border_frame():
-        own = os.getpid()
-        out = run("swift", "-e", "import CoreGraphics; for w in (CGWindowListCopyWindowInfo([.optionOnScreenOnly], "
-                  "kCGNullWindowID) as! [[String:Any]]) where (w[kCGWindowOwnerName as String] as? String)?.lowercased() == \"miter\" "
-                  "&& (w[kCGWindowLayer as String] as? Int) == 1 { let b = w[kCGWindowBounds as String] as! [String:Any]; "
-                  "print(b[\"X\"]!, b[\"Y\"]!, b[\"Width\"]!, b[\"Height\"]!) }")
-        rows = [tuple(int(float(v)) for v in l.split()) for l in out.splitlines() if l.strip()]
-        return rows[0] if rows else None
+        part = run(f"{PROBES}/bordertool", "snap").split(" | ")[0].split()
+        return None if not part or part[0] == "none" else tuple(int(float(v)) for v in part[:4])
     def around(bf, f):
         return bf and all(abs(x - y) <= 4 for x, y in zip(bf, (f[0] - 2, f[1] - 2, f[2] + 4, f[3] + 4)))
     ctl("focus", b); time.sleep(0.4)

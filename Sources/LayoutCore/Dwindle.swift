@@ -197,30 +197,39 @@ public final class Dwindle {
 
     // MARK: Resize
 
+    public enum ResizeOutcome: Sendable { case moved, held, noDivider }
+
     /// Grows `w` by `pixels` (negative shrinks) along `axis` by moving the nearest
-    /// divider of that orientation. False if there is none.
+    /// divider of that orientation. False if there is none, or minimum sizes hold it.
     @discardableResult
     public func resize(_ w: WindowID, by pixels: Double, axis: Orientation,
                        in area: Rect, gap: Double = 0, outer: Double? = nil) -> Bool {
-        guard let root else { return false }
-        let (node, _, handled) = resize(w, pixels, axis, root, area.inset(by: outer ?? gap), gap)
+        tryResize(w, by: pixels, axis: axis, in: area, gap: gap, outer: outer) == .moved
+    }
+
+    /// `resize`, telling a divider held by minimum sizes (`held`) from none at all.
+    public func tryResize(_ w: WindowID, by pixels: Double, axis: Orientation,
+                          in area: Rect, gap: Double = 0, outer: Double? = nil) -> ResizeOutcome {
+        guard let root else { return .noDivider }
+        var held = false
+        let (node, _, handled) = resize(w, pixels, axis, root, area.inset(by: outer ?? gap), gap, &held)
         if handled { self.root = node }     // else keep the stored ratios
-        return handled
+        return handled ? .moved : held ? .held : .noDivider
     }
 
     private func resize(_ w: WindowID, _ px: Double, _ axis: Orientation, _ node: Node,
-                        _ area: Rect, _ gap: Double) -> (Node, Bool, Bool) {
+                        _ area: Rect, _ gap: Double, _ held: inout Bool) -> (Node, Bool, Bool) {
         switch node {
         case .leaf, .stack:
             return (node, node.holds(w), false)
         case .split(let o, let r, let a, let b):
             let (aRect, bRect) = childRects(o, r, area, gap, a, b)
-            let (na, aHas, aDone) = resize(w, px, axis, a, aRect, gap)
-            let (nb, bHas, bDone) = resize(w, px, axis, b, bRect, gap)
+            let (na, aHas, aDone) = resize(w, px, axis, a, aRect, gap, &held)
+            let (nb, bHas, bDone) = resize(w, px, axis, b, bRect, gap, &held)
             guard aHas || bHas else { return (node, false, false) }
             if aDone || bDone || o != axis { return (.split(o, ratio: r, first: na, second: nb), true, aDone || bDone) }
             let span = (o == .horizontal ? area.width : area.height) - gap
-            guard span > 0 else { return (node, true, false) }
+            guard span > 0 else { held = true; return (node, true, false) }
             let delta = (aHas ? px : -px) / span
             // Start from the drawn divider (a minimum may hold it off the ratio).
             let shown = (o == .horizontal ? aRect.width : aRect.height) / span
@@ -228,26 +237,26 @@ public final class Dwindle {
             // Pinned by minimums: keep the ratio and move the next divider out.
             let moved = childRects(o, ratio, area, gap, na, nb).0
             if abs((o == .horizontal ? moved.width - aRect.width : moved.height - aRect.height)) < 1 {
+                held = true
                 return (.split(o, ratio: ratio, first: na, second: nb), true, false)
             }
             return (.split(o, ratio: ratio, first: na, second: nb), true, true)
         }
     }
 
-    /// Splits the room `r` to the first child, each at least its minimum.
+    /// Splits the room `r` to the first child, each at least its minimum (overlapping
+    /// if the minimums don't fit; see `place`).
     private func childRects(_ o: Orientation, _ r: Double, _ area: Rect, _ gap: Double,
                             _ a: Node, _ b: Node) -> (Rect, Rect) {
         let horizontal = o == .horizontal
-        let room = (horizontal ? area.width : area.height) - gap
         let ma = minimum(a, gap: gap), mb = minimum(b, gap: gap)
-        let parts = distribute(room, want: [r, 1 - r],
-                               min: horizontal ? [ma.width, mb.width] : [ma.height, mb.height])
-        let first = parts[0], second = parts[1]
+        let p = place(horizontal ? area.width : area.height, gap: gap, want: [r, 1 - r],
+                      min: horizontal ? [ma.width, mb.width] : [ma.height, mb.height])
         return horizontal
-            ? (Rect(x: area.x, y: area.y, width: first, height: area.height),
-               Rect(x: area.x + first + gap, y: area.y, width: second, height: area.height))
-            : (Rect(x: area.x, y: area.y, width: area.width, height: first),
-               Rect(x: area.x, y: area.y + first + gap, width: area.width, height: second))
+            ? (Rect(x: area.x + p[0].start, y: area.y, width: p[0].length, height: area.height),
+               Rect(x: area.x + p[1].start, y: area.y, width: p[1].length, height: area.height))
+            : (Rect(x: area.x, y: area.y + p[0].start, width: area.width, height: p[0].length),
+               Rect(x: area.x, y: area.y + p[1].start, width: area.width, height: p[1].length))
     }
 
     // MARK: Stacks
