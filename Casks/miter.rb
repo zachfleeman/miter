@@ -1,6 +1,6 @@
 cask "miter" do
-  version "0.1.7"
-  sha256 "b3eedaea0b52dc51069d3badd417c3e76fed8ccc3c073ef62badecb0d9b04eed"
+  version "0.1.8"
+  sha256 "4a0676e4566095f3af9a28ac397b6a07f0ac2b728af8f4d2bff0354a3ad9d2db"
 
   url "https://github.com/zachfleeman/miter/releases/download/v#{version}/Miter-#{version}.zip"
   name "Miter"
