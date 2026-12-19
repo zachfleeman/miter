@@ -9,6 +9,8 @@ struct DiscoveredWindow: Sendable {
     let resizable: Bool
     let title: String
     var dialog = false       // managed, always floating
+    /// The minimum size the app gives the WindowServer (NSWindow minSize and the like), read once.
+    var minSize: CGSize? = nil
 }
 
 /// Dialog subroles: managed as floating windows, never tiled.
@@ -72,31 +74,45 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     var wid: CGWindowID = 0
                     // May fail transiently; a later rescan picks it up.
                     guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { continue }
-                    if roleTimedOut(w) {
-                        stuck.insert(wid); seen.insert(wid)   // ask again later
+                    // Everything about the window in one round trip (one call per attribute was ~10).
+                    var axErr = AXError.success
+                    var batch = AppWorker.failBatch.load() > 0 ? nil : attributes(w, AppWorker.discoverAttrs, error: &axErr)
+                    if batch == nil, AppWorker.failBatch.load() > 0 { axErr = .failure }
+                    if batch == nil, axErr == .cannotComplete {
+                        stuck.insert(wid); seen.insert(wid)   // didn't answer: ask again later
                         continue
                     }
-                    let subrole = string(w, kAXSubroleAttribute) ?? ""
-                    let dialog = dialogSubroles.contains(subrole)
-                        || dialogIdentifiers.contains(string(w, "AXIdentifier") ?? "")
-                    guard string(w, kAXRoleAttribute) == (kAXWindowRole as String),
+                    // The batched call refused for another reason: one attribute at a time, as before.
+                    if batch == nil { batch = AppWorker.discoverAttrs.map { name -> AnyObject? in
+                        var v: CFTypeRef?
+                        return AXUIElementCopyAttributeValue(w, name as CFString, &v) == .success ? v : nil
+                    } }
+                    guard let a = batch else { continue }
+                    let role = a[0] as? String, subrole = a[1] as? String ?? ""
+                    let minimized = (a[3] as? NSNumber)?.boolValue == true, fullscreen = (a[4] as? NSNumber)?.boolValue == true
+                    let dialog = dialogSubroles.contains(subrole) || dialogIdentifiers.contains(a[2] as? String ?? "")
+                    guard role == (kAXWindowRole as String),
                           subrole == (kAXStandardWindowSubrole as String) || dialog,
-                          bool(w, kAXMinimizedAttribute) != true,
-                          bool(w, "AXFullScreen") != true,
-                          let frame = frame(of: w) else {
-                        skipped[wid] = "\(string(w, kAXRoleAttribute) ?? "?")/\(string(w, kAXSubroleAttribute) ?? "?")"
-                            + (bool(w, kAXMinimizedAttribute) == true ? " minimised" : "")
-                            + (bool(w, "AXFullScreen") == true ? " fullscreen" : "")
+                          !minimized, !fullscreen,
+                          let frame = AppWorker.rect(a[5], a[6]) else {
+                        skipped[wid] = "\(role ?? "?")/\(a[1] as? String ?? "?")" + (minimized ? " minimised" : "") + (fullscreen ? " fullscreen" : "")
                         continue
                     }
                     var settable: DarwinBoolean = false
                     AXUIElementIsAttributeSettable(w, kAXSizeAttribute as CFString, &settable)
                     AXUIElementSetMessagingTimeout(w, AppWorker.messagingTimeout)
+                    // Carried on every scan once read. An app that sets it as it shows the window gets it
+                    // to the WindowServer ~250 ms later: read again on the window's first few scans.
+                    if limits[wid] == nil, limitReads[wid, default: 0] < 6 {
+                        limitReads[wid, default: 0] += 1
+                        limits[wid] = SkyLight.sizeLimits(wid)?.min
+                    }
                     elements[wid] = w
                     lastSeen[wid] = frame
                     seen.insert(wid)
                     found.append(DiscoveredWindow(wid: wid, frame: frame, resizable: settable.boolValue,
-                                                  title: string(w, kAXTitleAttribute) ?? "", dialog: dialog))
+                                                  title: a[7] as? String ?? "", dialog: dialog,
+                                                  minSize: limits[wid]))
                 }
             }
             for gone in Set(elements.keys).subtracting(seen) {
@@ -113,6 +129,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 offTarget.remove(gone)
                 lastSeen[gone] = nil
                 unverified.remove(gone)
+                limits[gone] = nil
+                limitReads[gone] = nil
             }
             let focused = focusedWindowID()
             DispatchQueue.main.async { done(found, focused, skipped, stuck) }
@@ -525,6 +543,10 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     }
 
     private var parkedFrom: [WindowID: Rect] = [:]   // queue-owned: frames before parking
+    private var limits: [WindowID: CGSize] = [:]     // queue-owned: each window's published minimum
+    private var limitReads: [WindowID: Int] = [:]
+    /// Tests (`simulate-fault ax-batch`): the batched read of a window's attributes is refused.
+    nonisolated static let failBatch = AtomicCount()
 
     /// Park a floating window off-screen, remembering where it was.
     /// `remembered` gets the frame it will come back to (for the parking journal).
@@ -605,18 +627,31 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     }
 
     private func frame(of el: AXUIElement) -> Rect? {
-        var pv: CFTypeRef?, sv: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &pv) == .success,
-              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sv) == .success else { return nil }
-        var p = CGPoint.zero, s = CGSize.zero
-        AXValueGetValue(pv as! AXValue, .cgPoint, &p)
-        AXValueGetValue(sv as! AXValue, .cgSize, &s)
-        return Rect(x: p.x, y: p.y, width: s.width, height: s.height)
+        guard let a = attributes(el, [kAXPositionAttribute as String, kAXSizeAttribute as String]) else { return nil }
+        return AppWorker.rect(a[0], a[1])
     }
 
-    private func roleTimedOut(_ el: AXUIElement) -> Bool {
-        var v: CFTypeRef?
-        return AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v) == .cannotComplete
+    static let discoverAttrs = [kAXRoleAttribute, kAXSubroleAttribute, "AXIdentifier", kAXMinimizedAttribute, "AXFullScreen",
+                                kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute] as [String]
+
+    /// Several attributes in one round trip; an attribute that errs is nil. Nil if the app
+    /// didn't answer.
+    private func attributes(_ el: AXUIElement, _ names: [String], error: UnsafeMutablePointer<AXError>? = nil) -> [AnyObject?]? {
+        var raw: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &raw)
+        error?.pointee = err
+        guard err == .success, let values = raw as? [AnyObject], values.count == names.count else { return nil }
+        return values.map { v in
+            if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { return nil }
+            return v
+        }
+    }
+
+    private static func rect(_ pos: AnyObject?, _ size: AnyObject?) -> Rect? {
+        guard let pos, let size, CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var p = CGPoint.zero, s = CGSize.zero
+        guard AXValueGetValue(pos as! AXValue, .cgPoint, &p), AXValueGetValue(size as! AXValue, .cgSize, &s) else { return nil }
+        return Rect(x: p.x, y: p.y, width: s.width, height: s.height)
     }
 
     private func string(_ el: AXUIElement, _ attr: String) -> String? {

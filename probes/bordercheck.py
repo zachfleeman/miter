@@ -15,7 +15,8 @@ TMP = tempfile.mkdtemp(); LOG = f"{TMP}/daemon.log"
 def ctl(*a): subprocess.run([BIN, "ctl", *map(str, a)], capture_output=True, timeout=5)
 def snap():
     out = subprocess.run([BT, "snap"], capture_output=True, text=True).stdout.strip()
-    bpart, wpart = out.split(" | ")
+    bpart, _, wpart = out.partition("|")            # no windows on screen: nothing after the bar
+    bpart, wpart = bpart.strip(), wpart.strip()
     border = None if bpart == "none" else tuple(float(x) for x in bpart.split())
     wins = {}
     for t in wpart.split():

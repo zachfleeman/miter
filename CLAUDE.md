@@ -29,9 +29,62 @@ symbol and a 0 return don't mean the call worked.
   writes (it makes apps animate their own frames).
 - Titled windows can't leave the screen entirely: a ~1 px strip stays.
   Hidden workspaces park windows at a display corner; `ParkingCover` paints
-  the wallpaper over the strip (from the image file, no capture).
+  the wallpaper over the strip (from the image file, no capture). With
+  `hide_in_space` (off by default for now) they go into a Space of Miter's
+  own instead (`SpaceHider`, through the "bridged operations" below):
+  checked 2026-12-19 on test windows of other processes, a frame set while
+  hidden lands, activating the app or the app ordering its window front or
+  making it key doesn't bring it back, four windows of two apps leave within
+  0.1 ms of each other 4.8 ms after the call and come back 3.3 ms after,
+  order and key window unchanged; a sheet or child window goes with its
+  window; the hidden window stays in the WindowServer's all-windows list
+  (not the on-screen one) and in AX; when Miter dies they come back by
+  themselves. Each hide is checked 150 ms later and a window still on
+  screen is parked instead; a window coming back isn't taken for closed for
+  800 ms (`spaceShownAt`); quitting shows everything and leaves the Space to
+  go with the process (destroying one with a window still in it is untested).
+  Shows are sent before hides: sampled every 1 ms from another process over
+  20 switches (research/08-exec `_switchwatch.py`), the outgoing windows left
+  in the same sample the incoming ones came, 4–14 ms after the key, never a
+  moment with neither. A window whose tile changed while hidden comes back
+  once the WindowServer has its new frame (read every 2 ms off main, at most
+  80 ms: the app's AX reply comes first, and shown then a grown window came
+  back at its old size for 13 ms): at its tile, where it rested before, or
+  still for 12 ms after leaving where it was (an app that rounds or holds a
+  minimum; "where it was" is its last frame from Miter, else where Miter
+  found it, `foundAt`), 20 ms if it never moved. A display's incoming
+  windows, ready or not, wait for the last of them (`revealReady`) and the
+  switch keeps its outgoing windows (`heldHides`): all in one flush.
+  Whatever waits is shown after 120 ms anyway (a frozen app), on any path,
+  not only a switch; a reveal re-checks that its workspace still shows;
+  the border stays where it is until the window shows. Measured
+  (research/08-exec `_switchwatch4.py`, from another process, 1 ms; two
+  windows outgoing, two apps incoming): every incoming window shows in one
+  sample with the outgoing ones leaving in it, at its settled frame,
+  19-36 ms after the key (a plain window, one rounding to 23 px, one held at
+  its 1300 px minimum), 124-126 ms with a frozen app (at its old frame,
+  resized when it thawed); the first switch after a restart 11-26 ms; the
+  ring moves after its window shows (4-14 ms later); two switches 15 ms
+  apart leave nothing hidden on screen. After a restart a rounding window's
+  ring stayed around its tile (7-14 px off) until 478 ms, likely the 450 ms
+  landing check (its size didn't change, which proves nothing; `restedAs`
+  isn't kept across restarts): not looked into. Windows come back to the
+  display's home desktop, not whichever macOS desktop is showing. If no
+  window of a batch goes, hiding is off for the rest of the run: windows
+  still hidden are parked first (the write lands while hidden) and come
+  out of our Space at the corner 0.2 s later, never in view. Test-only
+  faults force both fallbacks (`ctl simulate-fault space-hide|ax-batch
+  on|off`, `--test`).
+  A hang: a watchdog thread ends Miter when main hasn't answered for 10 s
+  while windows are hidden (launchd relaunches it; the windows come back as
+  it dies). Not tested: two displays, real apps, a lock or fullscreen Space
+  during a crash, a second macOS desktop.
+  Tested by `probes/spacecheck.py` and the suite with `MITER_TEST_SPACES=1`.
 - **Focus** = set `AXMain`, then `_SLPSSetFrontProcessWithOptions`
-  (0x200 user-generated) + two `SLPSPostEventRecordTo` make-key records.
+  (0x200 user-generated) + two `SLPSPostEventRecordTo` make-key records
+  (their point is −1,000,000 in four doubles at 0x10-0x2F, as yabai writes
+  it since #2816: the 0xFF/NaN fill before can be sanitized, ended file
+  drags and dropped Chromium app shims, per alt-tab and Loop).
   Make-key alone doesn't switch between two windows of one app. Costs:
   AXMain ~0.8 ms, make-key ~6.9 ms; end to end, see Performance.
 - **macOS only puts another app's window in front by focusing it.** So
@@ -140,6 +193,18 @@ symbol and a 0 return don't mean the call worked.
   reusing old ids: their saved tiles were dropped and they were tiled on
   the workspace showing (the user's three, on test workspace 9). A saved
   tile now goes to another window only when the saved owner's pid differs.
+- Lock signals: besides `CGSSessionScreenIsLocked` and the notifications,
+  loginwindow keeps darwin notify states any process can read at any time
+  (`com.apple.sessionagent.shieldWindowIsShowing`, `…screenIsLocked`; per its
+  log set 64 and 129 ms after a lock, while `CGSSessionScreenIsLocked` can
+  stay unset through the password delay). Seen on two real locks
+  (2026-12-19, polled every 100 ms from another process): the shield and
+  `CGSSessionScreenIsLocked` were set in the same poll, `screenIsLocked` up
+  to a second later; with the display awake again but still locked all
+  three stayed set; at unlock all three cleared in the same poll. So the
+  keys give no earlier signal than `CGSSessionScreenIsLocked` (both of those
+  locks came with the display sleeping; the password-delay case is unseen):
+  not used, only logged on every `screen:` line.
 - A window in native fullscreen has its tile saved too (`fullscreen` in
   `state.json`): after a restart it comes back to it, not as a new window.
 - **Native tabs** (Ghostty, Finder, Safari…): AX and the on-screen list
@@ -251,6 +316,20 @@ the next two points.
 - Asked again for a size it rested off before, a tile is expected to rest
   the same way (`restedAs`), so after a workspace switch the border is
   painted once, in the right place, before the worker has answered.
+- **Published limits**: the minimum an app gives the WindowServer (NSWindow
+  minSize, content limits, Auto Layout's) is read with
+  `SLSWindowIteratorGetConstraints` (min, max, current) on the app's queue
+  (~0.24 ms) and laid out around from the start, then checked like any
+  supposed minimum. An app that sets it as it shows the window gets it to
+  the WindowServer ~250 ms later (the test helper does), after Miter has
+  learned it by trial; so it's read on a window's first six scans, and one
+  that arrives late still counts. What's published is the smaller of the
+  app's minimum and the window's size then (a window made smaller than its
+  minimum gives its own size: checked 2026-12-19 from another process), so
+  it's a lower bound, the whole minimum for windows made at least that big
+  (Music publishes 980×600, its learned minimum). Resize increments aren't
+  published, nor limits an app enforces only while resizing. System
+  Settings publishes a maximum of 740×inf.
 - **Minimums**: held there and bigger than asked is a minimum: learned
   50–70 ms after the window appears (it took 450 ms+, overlapping its
   neighbour meanwhile). Each learned minimum is asked once more 1 s later.
@@ -306,7 +385,12 @@ the next two points.
   ring samples lie over windows in front of it or under windows behind it
   (all 0), where the ring is in the window order (`directly above its
   window`, or `above its window and the N attached to it`), and what the
-  order calls cost.
+  order calls cost. The follower's connection also takes the focused
+  window's 808 (reordered, ~15 ms after a raise): its place is re-checked
+  at once, not at the next of the 25/60/200 ms reads (still there).
+- `miter doctor` warns while macOS's own edge-drag tiling is on
+  (`com.apple.WindowManager` EnableTilingByEdgeDrag/Top/OptionAccelerator;
+  a key that isn't there means on): it moves windows Miter tiles.
 
 ## Displays: workspaces shared across them
 
@@ -403,10 +487,9 @@ workspace key acted on the display in use: nothing reached the external one.
   operation back to Space 1 returns it in 1.3 ms. When the caller is killed
   (SIGKILL) during the hold the window comes back by itself. The plain
   `SLSSpaceAddWindowsAndRemoveFromSpaces` is still refused (-1342177280).
-  Not yet known: whether a frame set while hidden lands, what activating the
-  app does, many windows at once, sheets/tabs/dialogs, a lock and wake.
-  Not used yet: workspaces still park in a corner. Probes and notes:
-  research/06-fable (`foreign_space.py`).
+  Used behind `hide_in_space` (see "Titled windows can't leave the screen"
+  above, where what was checked since is listed). Probes and notes:
+  research/06-fable (`foreign_space.py`, `space_experiments.py`).
 - Other SkyLight writes reach no other app's window, in any form tried: tags,
   level, sublevel, alpha, transform, order, move (plain and in
   transactions); adding one to a Space of our own fails; movement and
@@ -447,7 +530,8 @@ workspace key acted on the display in use: nothing reached the external one.
   process-wide: a client hanging up before the reply killed Miter
   (`SO_NOSIGPIPE` on the accepted socket wasn't enough).
 - `ctl exec` runs only programs passed with `--allow-exec`. Test-only
-  commands (`settings snapshot`, `simulate-sleep/wake`) need `--test`. The
+  commands (`settings snapshot`, `simulate-sleep/wake`, `simulate-hang`,
+  `simulate-fault`) need `--test`. The
   login item passes neither.
 - Config writes: section names must be dotted bare names; keys and values
   are quoted (newlines can't escape a string). Numbers must be finite and
@@ -525,7 +609,10 @@ workspace key acted on the display in use: nothing reached the external one.
   on the right. Every other test runs with `mode = "per_display"`
   (`TEST_SECTION_SETTINGS`), starts on the main display (`ctl display main`),
   and the harness puts every display back on the workspace it showed before
-  handing back (`restore_user_daemon`): a plain `workspace 1` at clean-up
+  handing back, and the window that was focused (`USER_SHOWING`: read from
+  the user's own Miter as a run stops it, applied once it runs again; it used
+  to come from the first test daemon, or nothing under suite.py, and the user
+  was left on workspace 1): a plain `workspace 1` at clean-up
   acts on whichever display has focus, and with the user's window on the
   external display that was the external one. Tests that read "the
   workspace showing" take the main display's line of the dump, not the last.

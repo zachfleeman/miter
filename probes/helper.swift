@@ -44,6 +44,15 @@ if let i = args.firstIndex(of: "--at"), i + 1 < args.count {
 }
 var openDelay = 0.0   // --delay <s>: open the windows this long after launch (a slow app)
 if let i = args.firstIndex(of: "--delay"), i + 1 < args.count { openDelay = Double(args[i + 1]) ?? 0 }
+// --present-after <ms>: made (minimum size and all) that long before it's shown, as a window from a nib is
+var presentAfter = 0.0
+// --size WxH: content size to open at (default 420x320)
+var openSize: NSSize? = nil
+if let i = args.firstIndex(of: "--size"), i + 1 < args.count {
+    let p = args[i + 1].split(separator: "x").compactMap { Double($0) }
+    if p.count == 2 { openSize = NSSize(width: p[0], height: p[1]) }
+}
+if let i = args.firstIndex(of: "--present-after"), i + 1 < args.count { presentAfter = Double(args[i + 1]) ?? 0 }
 var plainFirst = 0.0  // --plain-first <s>: open borderless, become a normal window later (no AX event)
 if let i = args.firstIndex(of: "--plain-first"), i + 1 < args.count { plainFirst = Double(args[i + 1]) ?? 0 }
 var minSize: NSSize? = nil
@@ -180,7 +189,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func openWindows() {
         let colors: [NSColor] = [.systemRed, .systemBlue, .systemGreen, .systemOrange]
         for i in 0..<count {
-            var rect = NSRect(x: 120 + i * 60, y: 120 + i * 40, width: 420, height: 320)
+            let openW: CGFloat = openSize?.width ?? 420, openH: CGFloat = openSize?.height ?? 320
+            var rect = NSRect(x: CGFloat(120 + i * 60), y: CGFloat(120 + i * 40), width: openW, height: openH)
             if let origin {   // AX (top-left) → AppKit (bottom-left of the primary screen)
                 let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
                 rect.origin = NSPoint(x: origin.x + Double(i * 60), y: primaryHeight - origin.y - Double(i * 40) - 352)
@@ -214,7 +224,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 w.level = .floating
                 w.collectionBehavior = [.ignoresCycle, .stationary]
             }
-            w.orderFrontRegardless()
+            if presentAfter > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + presentAfter / 1000) { w.orderFrontRegardless() }
+            } else {
+                w.orderFrontRegardless()
+            }
             if origin != nil { w.setFrame(w.frameRect(forContentRect: rect), display: true) }   // AppKit moved it on open
             windows.append(w)
             emit("WIN idx=\(i) wid=\(w.windowNumber) t=\(nowNS())")

@@ -83,6 +83,9 @@ struct Config {
     /// The file this config is read from and written to.
     var file = Config.defaultPath
     var hotReload = true          // reload when the file changes
+    /// Hidden workspaces' windows go to a Space of Miter's own instead of a display corner
+    /// (SpaceHider; macOS 26+). Read at start.
+    var hideInSpace = false
 
     /// ~/.config/miter/config.toml, or the legacy ~/.config/macwm one if only it exists.
     static let defaultPath: String = {
@@ -127,6 +130,8 @@ struct Config {
             switch (section, key) {
             case ("settings", "focus_follows_mouse"):
                 c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
+            case ("settings", "hide_in_space"):
+                c.hideInSpace = value.bool ?? c.hideInSpace
             case ("settings", "hot_reload"):
                 c.hotReload = value.bool ?? c.hotReload
             case ("virtual_workspaces", "default_workspace_count"):

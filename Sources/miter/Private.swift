@@ -37,6 +37,23 @@ enum SkyLight {
     private static let advance = sym("SLSWindowIteratorAdvance", AdvanceFn.self)
     private static let radii = sym("SLSWindowIteratorGetResolvedCornerRadii", RadiiFn.self)
 
+    typealias ConstraintsFn = @convention(c) (CFTypeRef, UnsafeMutablePointer<CGSize>, UnsafeMutablePointer<CGSize>, UnsafeMutablePointer<CGSize>) -> Void
+    private static let constraints = sym("SLSWindowIteratorGetConstraints", ConstraintsFn.self)
+
+    /// The minimum and maximum frame size the app gives the WindowServer for `wid` (NSWindow
+    /// minSize/maxSize, content limits, Auto Layout's), nil if it gives none. A maximum of 100000
+    /// means none. Limits an app enforces only while resizing aren't here. ~0.24 ms: not on main.
+    static func sizeLimits(_ wid: CGWindowID) -> (min: CGSize, max: CGSize)? {
+        guard let query, let copyWindows, let advance, let constraints,
+              let q = query(cid, [wid] as CFArray, 0)?.takeRetainedValue(),
+              let it = copyWindows(q)?.takeRetainedValue(), advance(it) else { return nil }
+        var mn = CGSize.zero, mx = CGSize.zero, cur = CGSize.zero
+        constraints(it, &mn, &mx, &cur)
+        guard mn.width.isFinite, mn.height.isFinite, mn.width >= 0, mn.height >= 0, mn.width < 100_000, mn.height < 100_000,
+              mn.width > 1 || mn.height > 1 || mx.width < 100_000 || mx.height < 100_000 else { return nil }
+        return (mn, mx)
+    }
+
     /// The corner radius the WindowServer draws `wid` with (16 for app windows on macOS 27).
     static func cornerRadius(_ wid: CGWindowID) -> CGFloat? {
         guard let query, let copyWindows, let advance, let radii,
@@ -103,13 +120,17 @@ enum SkyLight {
         guard let setFrontProcess, let postEventRecord else { return false }
         var psn = ProcessSerialNumber()
         guard GetProcessForPID(pid, &psn) == 0 else { return false }
-        // Event-record layout from Hammerspoon issue #370.
+        // Event-record layout from Hammerspoon issue #370, the point as yabai writes it now.
         var e1 = [UInt8](repeating: 0, count: 0x100)
         e1[0x04] = 0xf8
         e1[0x08] = 0x01
         e1[0x3a] = 0x10
         withUnsafeBytes(of: wid.littleEndian) { for (i, b) in $0.enumerated() { e1[0x3c + i] = b } }
-        for i in 0x20..<0x30 { e1[i] = 0xff }
+        // A point far off screen, −1,000,000 in four doubles (as yabai since #2816): the NaN
+        // (0xff) fill used before can be sanitized into content, and dropped Chromium app shims.
+        for off in stride(from: 0x10, to: 0x30, by: 8) {
+            withUnsafeBytes(of: (-1_000_000.0).bitPattern.littleEndian) { for (i, b) in $0.enumerated() { e1[off + i] = b } }
+        }
         var e2 = e1
         e2[0x08] = 0x02
         guard setFrontProcess(&psn, wid, 0x200) == 0 else { return false }   // kCPSUserGenerated
@@ -120,3 +141,23 @@ enum SkyLight {
 }
 
 func nowNS() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+
+@_silgen_name("notify_register_check")
+private func notify_register_check(_ name: UnsafePointer<CChar>, _ token: UnsafeMutablePointer<Int32>) -> UInt32
+@_silgen_name("notify_get_state")
+private func notify_get_state(_ token: Int32, _ state: UnsafeMutablePointer<UInt64>) -> UInt32
+
+/// A darwin notify key's state, read at any time (notify_register_check once, then notify_get_state).
+final class NotifyState: @unchecked Sendable {
+    private var token: Int32 = -1
+    let name: String
+    init(_ name: String) {
+        self.name = name
+        if notify_register_check(name, &token) != 0 { token = -1 }
+    }
+    var isSet: Bool {
+        guard token >= 0 else { return false }
+        var state: UInt64 = 0
+        return notify_get_state(token, &state) == 0 && state != 0
+    }
+}

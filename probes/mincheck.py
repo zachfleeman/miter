@@ -365,6 +365,23 @@ def main():
     check("ten held resizes ask the slow app once", asks == 1 and all("held" in o for o in outs), f"{asks} question(s) in {burst:.2f} s")
     close([a2, m4], c19, c20)
 
+    # 9. A minimum the app gives the WindowServer before the window shows (as a nib's): laid out
+    #    around from the start, nothing to learn (SLSWindowIteratorGetConstraints).
+    ctl("workspace", W2); time.sleep(0.5)
+    c31, (pp1,) = helper(1, "pubplain")
+    mark = len(log())
+    # Made at its minimum, as apps make windows: macOS publishes the smaller of the minimum and the
+    # window's size (one made smaller than its minimum gives its own size: a lower bound).
+    c32, (pp2,) = helper(1, "pubmin", ["--min", f"{big}x400", "--size", f"{big}x400", "--present-after", "700"])
+    time.sleep(1.6)
+    new = log()[mark:]
+    f = frames()
+    check("a minimum published before the window shows is read, not learned, and nothing overlaps",
+          re.search(rf"window {pp2}: its app says at least {big}", new) is not None and re.search(rf"{pp2} \S+ won't go below", new) is None
+          and pp1 in f and pp2 in f and overlap(f[pp1], f[pp2]) == 0,
+          " | ".join(l.strip()[:110] for l in new.splitlines() if str(pp2) in l and ("says" in l or "below" in l)) or "no line")
+    close([pp1, pp2], c31, c32)
+
     ctl("workspace", 1); ctl("ffm", "on")
     left = [w for w in (a, m, m2, n, o, p, q, s1, s2, k1, k2, x1, g1, g2, r1, r2, l1, l2, l3, l4, l5, l6, o2, m3, n2, a2, m4) if w in frames()]
     check("test windows cleaned up", not left, f"left: {left}" if left else "")

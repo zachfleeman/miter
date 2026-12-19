@@ -80,7 +80,7 @@ final class Hotkeys {
         guard let b = bindings.first(where: { $0.key == key && $0.mods == mods }) else { return false }
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         if !isRepeat { Hotkeys.recordDelivery(event.timestamp, posted: event.getIntegerValueField(.eventSourceUnixProcessID) != 0) }
-        if !isRepeat || b.repeats { manager.run(b.command) }
+        if !isRepeat || b.repeats { manager.run(b.command, from: "key") }
         return true
     }
 

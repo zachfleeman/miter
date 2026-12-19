@@ -44,6 +44,8 @@ persistent_workspaces = 5
 multi_display = "group"
 
 [virtual_workspaces]
+# hide_in_space (in [settings]): hidden workspaces' windows go into a Space of Miter's own
+# instead of a display corner (macOS 26+; new, off by default; takes effect when Miter starts).
 # "global": workspaces are numbered once across displays, each on one display, and a
 # workspace's key goes to it wherever it is (like Hyprland). "per_display": every
 # display has its own 1-10.

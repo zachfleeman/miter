@@ -101,6 +101,28 @@ case "list":   // normal-layer windows, front to back (Miter's own left out: its
         print(w[kCGWindowNumber as String]!, w[kCGWindowOwnerPID as String]!, (w[kCGWindowOwnerName as String] as? String ?? "?").replacingOccurrences(of: " ", with: "_"),
               Int(b.minX), Int(b.minY), Int(b.width), Int(b.height))
     }
+    // WMTOOL_HIDDEN_FAR=1 (tests with Miter's hide_in_space): a window hidden in a Space of Miter's
+    // own (on no Space, not on screen) is listed far off screen, as a parked one is listed at its corner.
+    if ProcessInfo.processInfo.environment["WMTOOL_HIDDEN_FAR"] == "1" {
+        typealias MainConnFn = @convention(c) () -> Int32
+        typealias SpacesFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+        let sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+        let cid = unsafeBitCast(dlsym(sl, "SLSMainConnectionID")!, to: MainConnFn.self)()
+        let spacesFor = unsafeBitCast(dlsym(sl, "SLSCopySpacesForWindows")!, to: SpacesFn.self)
+        typealias OrderedInFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Bool>) -> Int32
+        let orderedIn = unsafeBitCast(dlsym(sl, "SLSWindowIsOrderedIn")!, to: OrderedInFn.self)
+        let on = Set(windowList([.optionOnScreenOnly]).compactMap { $0[kCGWindowNumber as String] as? Int })
+        for w in windowList([.excludeDesktopElements]) where (w[kCGWindowLayer as String] as? Int) == 0 {
+            guard let id = w[kCGWindowNumber as String] as? Int, !on.contains(id),
+                  (w[kCGWindowOwnerName as String] as? String)?.lowercased() != "miter",
+                  let sp = spacesFor(cid, 7, [id] as CFArray)?.takeRetainedValue() as? [NSNumber], sp.isEmpty else { continue }
+            var inOrder = false                     // ordered out (an app hiding it, closing it) isn't this
+            guard orderedIn(cid, UInt32(id), &inOrder) == 0, inOrder else { continue }
+            let b = bounds(w)
+            print(id, w[kCGWindowOwnerPID as String]!, (w[kCGWindowOwnerName as String] as? String ?? "?").replacingOccurrences(of: " ", with: "_"),
+                  -100000, -100000, Int(b.width), Int(b.height))
+        }
+    }
 
 case "stack":   // every window on layers 0-8, front to back: wid pid owner layer x y w h alpha
     for w in windowList([.optionOnScreenOnly, .excludeDesktopElements]) where (0...8).contains(w[kCGWindowLayer as String] as? Int ?? -1) {
@@ -291,6 +313,29 @@ case "axlist":   // axlist <pid>: the app's AX windows, as miter's discovery see
               "main", attr(w, "AXMain"), "modal", attr(w, "AXModal"), "id", attr(w, "AXIdentifier"), "titlelen", String(describing: attr(w, "AXTitle")).count,
               "size", attr(w, "AXSize"), "pos", attr(w, "AXPosition"))   // no titles (privacy)
     }
+
+case "axframe":   // axframe <pid> <wid> <x> <y> <w> <h>: set that window's frame over AX (size, position, size);
+    // prints the AX errors and what AX reads back
+    let app = AXUIElementCreateApplication(pid_t(args[1])!)
+    AXUIElementSetMessagingTimeout(app, 1)
+    var v: CFTypeRef?
+    AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
+    let target = CGWindowID(args[2])!
+    guard let w = ((v as? [AXUIElement]) ?? []).first(where: { var id: CGWindowID = 0; _ = _AXUIElementGetWindow($0, &id); return id == target }) else {
+        print("window \(target) not in the app's AX list"); break
+    }
+    var size = CGSize(width: n[4], height: n[5]), pos = CGPoint(x: n[2], y: n[3])
+    let sv = AXValueCreate(.cgSize, &size)!, pv = AXValueCreate(.cgPoint, &pos)!
+    let e1 = AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
+    let e2 = AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+    let e3 = AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
+    var gp: CFTypeRef?, gs: CFTypeRef?
+    AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &gp)
+    AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &gs)
+    var rp = CGPoint.zero, rs = CGSize.zero
+    if let gp { AXValueGetValue(gp as! AXValue, .cgPoint, &rp) }
+    if let gs { AXValueGetValue(gs as! AXValue, .cgSize, &rs) }
+    print("set errors \(e1.rawValue) \(e2.rawValue) \(e3.rawValue); AX reads \(Int(rp.x)),\(Int(rp.y)) \(Int(rs.width))x\(Int(rs.height))")
 
 case "axattrs":   // axattrs <pid>: the AX attribute names of the app's first window
     let app = AXUIElementCreateApplication(pid_t(args[1])!)

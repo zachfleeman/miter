@@ -43,7 +43,7 @@ final class StatusBar: NSObject {
         // Where the pointer is, in the button (an event's own location may not be in this window).
         guard !wantsMenu, let win = button.window,
               let ws = workspace(at: button.convert(win.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil).x) else { return popMenu() }
-        manager.run(.switchWorkspace(ws))
+        manager.run(.switchWorkspace(ws), from: "menu bar")
     }
 
     /// The workspace whose number is at `x` in the button (nearest, within the gaps).

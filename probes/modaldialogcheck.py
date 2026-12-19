@@ -47,7 +47,8 @@ try:
     check("...and kept while showing (not 'left the screen')", re.search(rf"- window {dlg} ", log()) is None)
     before = frames().get(dlg)
     daemon.ctl("workspace", 9); time.sleep(0.8)
-    check("...parked with its workspace", before and not on_screen(frames()[dlg]), f"{frames().get(dlg)}")
+    # Parked at a corner, or (hide_in_space) not on screen at all.
+    check("...parked with its workspace", before and (dlg not in frames() or not on_screen(frames()[dlg])), f"{frames().get(dlg)}")
     daemon.ctl("workspace", 8); time.sleep(0.8)
     check("...and back where it was", frames().get(dlg) == before, f"{frames().get(dlg)} vs {before}")
 finally:

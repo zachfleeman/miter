@@ -5,7 +5,7 @@ own Accessibility grant; the test process doesn't. Anything that needs the
 grant, like posting mouse and key events, runs through the daemon:
 `miter ctl exec wmtool ...` starts wmtool as a child of Miter.app.
 """
-import atexit, os, re, subprocess, time, uuid
+import atexit, json, os, re, subprocess, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -66,6 +66,9 @@ TEST_WORKSPACE = 9
 USER_CONFIG = os.path.expanduser("~/.config/miter/config.toml")
 # Settings the tests rely on, whatever the user's config says.
 TEST_SETTINGS = {}
+if os.environ.get("MITER_TEST_SPACES") == "1":     # hidden workspaces in a Space of Miter's, not a corner
+    TEST_SETTINGS["hide_in_space"] = "true"
+    os.environ["WMTOOL_HIDDEN_FAR"] = "1"           # wmtool list: such a window far off screen
 # The same, in other sections: (section, key) -> value. The border checks need it on.
 # Tests were written for workspaces per display; globalcheck.py covers shared ones.
 TEST_SECTION_SETTINGS = {("settings.border", "enabled"): "true", ("virtual_workspaces", "mode"): '"per_display"'}
@@ -143,9 +146,21 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=T
     return False
 
 
+# What the user's own Miter showed when a run stopped it, put back once it runs again. A file:
+# under probes/suite.py the test that stops it isn't the process that brings it back.
+USER_SHOWING = f"/tmp/miter-test-user-showing-{os.getuid()}.json"
+
+
 def stop(timeout=5, check=True):
     if check and _restored:
         require_session()          # about to stop the user's own Miter
+    if users_own_running():
+        try:
+            focused = re.search(r"(?m)^focused: (\d+)", subprocess.run([BIN, "ctl", "dump"], capture_output=True, text=True, timeout=5).stdout)
+            with open(USER_SHOWING, "w") as f:
+                json.dump({"showing": showing_now(), "focused": int(focused[1]) if focused else None}, f)
+        except Exception:
+            pass
     ctl("quit")
     end = time.time() + timeout
     while time.time() < end and running():
@@ -240,6 +255,24 @@ def restore_user_daemon():
         time.sleep(1)
     else:
         start(USER_LOG, verbose=False, allow_wmtool=False)
+    _put_back_user_showing()
+
+
+def _put_back_user_showing():
+    """The user's displays on the workspaces they showed, and their window focused, as before the run."""
+    if session_problem() or not running():
+        return          # not at a locked or sleeping screen: kept for the next run's hand-back
+    try:
+        with open(USER_SHOWING) as f:
+            saved = json.load(f)
+        os.remove(USER_SHOWING)
+    except Exception:
+        return
+    for i, ws in saved.get("showing") or []:
+        ctl("display", i); time.sleep(0.2)
+        ctl("workspace", ws); time.sleep(0.3)
+    if saved.get("focused"):
+        ctl("focus", saved["focused"]); time.sleep(0.2)
 
 
 def post(*args, timeout=5):
@@ -259,7 +292,7 @@ def post(*args, timeout=5):
 
 # wmtool subcommands that need the Accessibility grant (AX reads or posted
 # events) run through the daemon; the rest (window lists) run directly.
-NEEDS_GRANT = {"hold", "axattrs", "presspair", "axwatch", "greenbutton", "rightclick", "releasemods", "click", "axlist", "raise", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
+NEEDS_GRANT = {"hold", "axattrs", "axframe", "presspair", "axwatch", "greenbutton", "rightclick", "releasemods", "click", "axlist", "raise", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
 
 
 def wmtool(*args, timeout=15):

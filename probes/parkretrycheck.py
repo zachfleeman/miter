@@ -43,7 +43,11 @@ try:
     open(cmd, "a").write("freeze 5\n"); time.sleep(0.4)            # the app stops answering
     mark = len(log())
     daemon.ctl("workspace", 8); time.sleep(1.5)
-    check("switched away while the app was busy: the window didn't move", showing(frame(w)) > 500, f"{frame(w)}")
+    if os.environ.get("MITER_TEST_SPACES") == "1":
+        # Hidden in Miter's Space: no AX write, so a busy app doesn't hold it on screen.
+        check("switched away while the app was busy: hidden at once all the same (hide_in_space)", showing(frame(w)) <= 2, f"{frame(w)}")
+    else:
+        check("switched away while the app was busy: the window didn't move", showing(frame(w)) > 500, f"{frame(w)}")
     ok = wait(lambda: showing(frame(w)) <= 2, 14)                   # thawed at 5 s
     check("once the app answers, it's parked after all", ok, f"{frame(w)}; {re.findall(r'parking .*', log()[mark:])[:3]}")
     daemon.ctl("workspace", 9); time.sleep(0.8)

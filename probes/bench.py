@@ -90,7 +90,8 @@ def bench(name):
 
     # New terminal window: keypress → new window first visible / settled.
     key, mods = WMS[name]["new"]
-    first, settled = [], []
+    first, settled, opened = [], [], []
+    terminals_before = {int(l.split()[0]) for l in wm("list").splitlines() if l.split()[2] == "Ghostty"}
     wm("frontmost-to", h1); time.sleep(0.4)
     for i in range(5):
         before = set(int(l.split()[0]) for l in wm("list").splitlines())
@@ -100,9 +101,10 @@ def bench(name):
         visible = [float(p[0]) for p in new if len(p) >= 7 and float(p[6]) > 0]
         if visible:
             first.append(min(visible)); settled.append(max(float(p[0]) for p in new))
-            wid = int(new[0][1])
-            gpid = pid_of("Ghostty.app/Contents/MacOS/ghostty")
-            wm("close", gpid, wid)
+        # Close every window this key opened, through Miter (a test copy closes only windows opened
+        # after it started). A posted click on Ghostty's close button left them all open (2026-12-19).
+        for wid in sorted({int(p[1]) for p in new}):
+            opened.append(wid); daemon.ctl("close", wid)
         time.sleep(1.2)
         wm("frontmost-to", h1); time.sleep(0.3)
     r["new_visible"], r["new_settled"] = first, settled
@@ -114,6 +116,10 @@ def bench(name):
     r["idle"] = rows[-1] if rows else None
 
     for c in (c1, c2): open(c, "a").write("stop\n")
+    now = {int(l.split()[0]) for l in wm("list").splitlines() if l.split()[2] == "Ghostty"}
+    still = sorted({w for w in opened if w in now} | (now - terminals_before))
+    for w in still: daemon.ctl("close", w)
+    if still: print(f"closed {len(still)} terminal window(s) left open: {still}", flush=True)
     time.sleep(1.2)
     return r
 
@@ -127,7 +133,9 @@ def main():
     try:
         for n in names: results[n] = bench(n)
     finally:
-        stop_all()
+        # Not stop_all() first: restore_user_daemon puts every display back on the workspace it
+        # showed (through the test copy) before stopping it; stopped already, the test's workspace
+        # 8 was saved and the user's Miter came back on it.
         daemon.restore_user_daemon()
     print("\n" + "-" * 100)
     for label, key in [("focus change (Option+H/L)", "focus"), ("workspace switch, all windows settled", "workspace"),

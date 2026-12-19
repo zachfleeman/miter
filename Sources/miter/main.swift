@@ -140,7 +140,7 @@ CtlSocket.listen { text in
     }
     if !testMode {
         switch cmd {
-        case .snapshotSettings, .simulateScreen, .simulateLock, .simulateDisplay:
+        case .snapshotSettings, .simulateScreen, .simulateLock, .simulateDisplay, .simulateHang, .simulateFault:
             let msg = "refused '\(text)': test-only (start with --test)"
             print(msg); return msg
         default: break
@@ -165,7 +165,7 @@ CtlSocket.listen { text in
         let msg = "refused 'ctl exec \(argv[0])': not allowed (start with --allow-exec <path>)"
         print(msg); return msg
     }
-    return manager.run(cmd)
+    return manager.run(cmd, from: "ctl")
 }
 
 @MainActor func startManaging() {

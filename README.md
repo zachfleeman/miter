@@ -107,7 +107,10 @@ aren't supported.
   one; new windows open on the display in use. `mode = "per_display"` gives every
   display its own 1–10 instead. Hidden windows are parked just off the bottom
   corner; a thin wallpaper-coloured strip covers the sliver macOS keeps on screen.
-  Quitting brings every parked window back.
+  With `[settings] hide_in_space = true` (macOS 26+, new; read when Miter starts)
+  they go into a Space of Miter's own instead: nothing at the corner, a switch is one operation for every
+  window, and if Miter crashes or hangs they come back by themselves.
+  Quitting brings every hidden window back.
 - **Menu bar:** the workspaces with windows (and 1–N with
   `persistent_workspaces`), the ones showing in bold, the one in use brightest;
   with several displays, grouped by display left to right (`multi_display`).

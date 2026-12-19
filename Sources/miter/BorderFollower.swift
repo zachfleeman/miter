@@ -57,6 +57,9 @@ final class BorderFollower: @unchecked Sendable {
     private var started = false
     /// Called on the main queue when the followed window changed size (not followed here).
     nonisolated(unsafe) var onResized: ((UInt32) -> Void)?
+    /// Called on the main queue when the followed window changed place in the window order (808),
+    /// ~15 ms after a raise: the border's place is checked at once, not at the next poll.
+    nonisolated(unsafe) var onReordered: ((UInt32) -> Void)?
 
     var available: Bool { api != nil }
 
@@ -75,7 +78,7 @@ final class BorderFollower: @unchecked Sendable {
             }
             api.portOptions(mp, 0x40)
             CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(nil, mp, 0), .defaultMode)
-            for ev: UInt32 in [806, 807] { _ = api.register(c, { ev, data, len, _ in BorderFollower.shared.event(ev, data, len) }, ev, nil) }
+            for ev: UInt32 in [806, 807, 808] { _ = api.register(c, { ev, data, len, _ in BorderFollower.shared.event(ev, data, len) }, ev, nil) }
             os_unfair_lock_lock(&lock); cid2 = c; os_unfair_lock_unlock(&lock)
             ready.signal()
             CFRunLoopRun()
@@ -130,6 +133,11 @@ final class BorderFollower: @unchecked Sendable {
         let wid = data.loadUnaligned(as: UInt32.self)
         os_unfair_lock_lock(&lock)
         guard wid == target, target != 0, ring != 0 else { os_unfair_lock_unlock(&lock); return }
+        if ev == 808 {
+            os_unfair_lock_unlock(&lock)
+            DispatchQueue.main.async { BorderFollower.shared.onReordered?(wid) }
+            return
+        }
         var r = CGRect.zero
         guard api.bounds(api.mainCid, wid, &r) == 0 else { os_unfair_lock_unlock(&lock); return }
         if abs(r.width - size.width) > 0.5 || abs(r.height - size.height) > 0.5 {
