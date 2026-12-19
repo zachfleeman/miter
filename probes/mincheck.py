@@ -364,7 +364,6 @@ def main():
     ctl("workspace", 1); ctl("ffm", "on")
     left = [w for w in (a, m, m2, n, o, p, q, s1, s2, k1, k2, x1, g1, g2, r1, r2, l1, l2, l3, l4, l5, l6, o2, m3, n2, a2, m4) if w in frames()]
     check("test windows cleaned up", not left, f"left: {left}" if left else "")
-    daemon.restore_user_daemon()
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))
     print(f"daemon log: {LOG}")

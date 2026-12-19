@@ -123,7 +123,17 @@ symbol and a 0 return don't mean the call worked.
   of the same app arriving at the same frame is one tile: the new window
   is swapped into the old one's place (`replaceWindow`), with no writes.
 - Closing a window makes macOS activate the app's next window, possibly
-  on another workspace: workspace-following is suppressed for 1 s.
+  on another workspace: workspace-following is suppressed for 1 s, and
+  Miter focuses a window on its own workspace instead. Never the one it
+  just asked to close (`closing`): Shapr3D only hides it, focus goes to
+  the app in use before, and focusing the hidden window again showed it
+  again ("won't close").
+- **A close command takes the border away at once.** Apps can be slow to
+  close a window (Bambu Studio keeps it on screen ~0.57 s after its close
+  button is pressed, and doesn't answer AX meanwhile), and the border
+  stayed until the window went. If the window is still there a second
+  later (a "save changes?" question), the border is back. Closes made in
+  the app itself aren't known until the window goes.
 - A floating window opened by a background app lands behind the focused
   app: Miter focuses it (new windows get focus).
 - Focusing a window puts it in front of its own app's other windows. So
@@ -141,6 +151,19 @@ symbol and a 0 return don't mean the call worked.
   desktop only if it is one, else the first desktop a display shows later.
   It used to be whichever was showing, so after a start under a fullscreen
   app the desktop counted as "another Space".
+- **WindowServer window events reach a normal AppKit app** (not used
+  yet; measured 2026-12-18 with test windows, SIP on):
+  `SLSRegisterNotifyProc(proc, event, ctx)` after
+  `SLSRequestNotificationsForWindows(cid, wids, n)` (asked again for new
+  windows) delivers 806 moved, 807 resized, 808 reordered, 815 ordered
+  in, 816 ordered out, 811 level, 1508 front app changed, with the window
+  id first in the data. They come only while `NSApp.run()` runs the event
+  loop: pumping the run loop, or draining `SLSGetEventPort` by hand, gets
+  nothing (why an earlier probe saw none). A move, a raise with no
+  activation and a show arrive 10-18 ms after the app made them; 816
+  comes ~270 ms after a hide or close, later than AX (45-50 ms). So they
+  could replace the order polling and the floating-window frame reads,
+  not close detection.
 - CGEvent timestamps are `CLOCK_UPTIME_RAW` ns. Key events reach the tap
   in ~0.1–0.3 ms. A fresh process's *first* posted key reached its command
   ~11 ms late (0.3–0.5 ms after a no-op event first): `wmtool` warms up
@@ -399,6 +422,10 @@ the next two points.
   parked windows in the corner (the next start knows their places).
   `daemon.py` refuses to stop the running Miter while the screen is locked
   or asleep: a test can't run there anyway.
+- `probes/closeslowcheck.py`: the helper's `--close-hides` (with
+  `--yield-to <pid>`), `--close-slow <ms>` and `--close-asks`. A hidden
+  border stays in the window list, transparent: `wmtool stack` prints each
+  window's alpha last.
 - `probes/lockstartcheck.py` starts Miter at a simulated lock screen
   (`--start-locked`, `--start-dark` with the on-screen list empty too;
   both need `--test`), the helpers' AX lists emptied (`axhide`), held past

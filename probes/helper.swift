@@ -137,9 +137,38 @@ if let lateRegular {
 }
 var windows: [NSWindow] = []
 var attached: [NSWindow] = []   // sheets and child windows, kept alive
+
+/// What the close button does: `--close-hides` hides the window and the app stays (as
+/// Shapr3D); `--close-slow <ms>` keeps the app busy that long before the window goes (as
+/// Bambu Studio); `--close-asks` leaves it open (as a "save changes?" question does).
+final class CloseDelegate: NSObject, NSWindowDelegate {
+    let slowMS = args.firstIndex(of: "--close-slow").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 0
+    var active: Bool { slowMS > 0 || args.contains("--close-hides") || args.contains("--close-asks") }
+    func windowShouldClose(_ w: NSWindow) -> Bool {
+        emit("CLOSEASKED wid=\(w.windowNumber) t=\(nowNS())")
+        if args.contains("--close-hides") {
+            w.orderOut(nil)
+            // `--yield-to <pid>`: that app takes focus at once, as the app in use before does.
+            if let i = args.firstIndex(of: "--yield-to"), i + 1 < args.count, let pid = pid_t(args[i + 1]) {
+                NSRunningApplication(processIdentifier: pid)?.activate()
+            }
+            return false
+        }
+        if args.contains("--close-asks") { return false }
+        usleep(UInt32(slowMS * 1000))
+        return true
+    }
+}
+let closeDelegate = CloseDelegate()
 var openPanel: NSOpenPanel?
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// `--close-hides`: activated again, the app shows the window it hid (as a reopened app does).
+    func applicationDidBecomeActive(_ n: Notification) {
+        guard args.contains("--close-hides") else { return }
+        for w in windows where !w.isVisible { w.makeKeyAndOrderFront(nil); emit("RESHOWN wid=\(w.windowNumber) t=\(nowNS())") }
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
         if openDelay > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + openDelay) { self.openWindows() }
@@ -169,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             w.title = "probe-\(i)"
+            if closeDelegate.active { w.delegate = closeDelegate }
             w.isReleasedWhenClosed = false
             w.backgroundColor = colors[i % colors.count].withAlphaComponent(0.9)
             if slowResizeMS == 0 {

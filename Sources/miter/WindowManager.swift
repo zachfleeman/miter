@@ -159,6 +159,25 @@ final class WindowManager {
     private var suppressFollowUntil: UInt64 = 0   // ignore focus-driven switches until then
     /// When a window last closed: the app's next window activating then isn't a workspace switch.
     private var lastCloseAt: UInt64 = 0
+    /// The window a close command asked its app to close, for a second or until it's gone.
+    /// Its border goes at once (some apps take half a second to close a window) and it isn't
+    /// focused again (an app that only hides it would show it again).
+    private var closing: (wid: WindowID, at: UInt64)?
+    private func isClosing(_ wid: WindowID) -> Bool {
+        closing.map { $0.wid == wid && nowNS() &- $0.at < 1_000_000_000 } ?? false
+    }
+    private func askToClose(_ wid: WindowID, _ m: Managed) {
+        lastCloseAt = nowNS()
+        closing = (wid, lastCloseAt)
+        workers[m.pid]?.close(wid)
+        updateBorder()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) { [weak self] in
+            // Still open (the app asked something first): its border is back.
+            guard let self, self.closing?.wid == wid else { return }
+            self.closing = nil
+            self.updateBorder()
+        }
+    }
     private var zoomed: [CGDirectDisplayID: WindowID] = [:]
     private var displays: [Display] = []
     private var lastFrames: [WindowID: Rect] = [:]
@@ -875,6 +894,7 @@ final class WindowManager {
             openedAt[wid] = nil
             touched.insert(m.display)
             if focused == wid { focused = nil }
+            if closing?.wid == wid { closing = nil }
             leftThisRun.insert(wid)
             log("- window \(wid) (\(why))")
         }
@@ -944,8 +964,9 @@ final class WindowManager {
         // except just after our own switch or a close.
         if let set = spaces[m.display], m.workspace != set.active, nowNS() - lastCloseAt < 1_000_000_000 {
             // After a close, stay on this workspace.
-            let stay = set.lastFocused[set.active].flatMap { windows[$0]?.workspace == set.active ? $0 : nil }
-                ?? set.activeTree.windowIDs.first { windows[$0] != nil }
+            // Not the window being closed: its app may only have hidden it, and would show it again.
+            let stay = set.lastFocused[set.active].flatMap { windows[$0]?.workspace == set.active && !isClosing($0) ? $0 : nil }
+                ?? set.activeTree.windowIDs.first { windows[$0] != nil && !isClosing($0) }
             if let stay { focus(stay) } else { focused = nil; updateBorder(); focusDesktop() }
             log("after a close, \(name(wid)) activated a window on hidden workspace \(m.workspace + 1): staying on \(set.active + 1)")
             return
@@ -1654,15 +1675,13 @@ final class WindowManager {
         case .close:
             guard let f = focused, let m = windows[f] else { break }
             guard mayClose(f, m) else { what = "close \(f): refused (open before this test daemon started)"; break }
-            lastCloseAt = nowNS()
-            workers[m.pid]?.close(f)
+            askToClose(f, m)
             what = "close \(f)"
 
         case .closeWindow(let wid):
             guard let m = windows[wid] else { what = "close \(wid): not managed"; break }
             guard mayClose(wid, m) else { what = "close \(wid): refused (open before this test daemon started)"; break }
-            lastCloseAt = nowNS()
-            workers[m.pid]?.close(wid)
+            askToClose(wid, m)
             what = "close \(wid)"
 
         case .resize(let px, let axis, let window):
@@ -2334,7 +2353,7 @@ final class WindowManager {
     }
 
     private func borderShows(_ f: WindowID) -> Bool {
-        guard let m = windows[f] else { return false }
+        guard let m = windows[f], !isClosing(f) else { return false }
         return m.workspace == spaces[m.display]?.active || (m.workspace == WindowManager.scratchpad && scratchVisible)
     }
 
@@ -2550,7 +2569,7 @@ final class WindowManager {
         }
         var frames: [WindowID: CGRect] = [:]
         if enabled {
-            for (wid, m) in windows where wid != focused && isShowing(m) {
+            for (wid, m) in windows where wid != focused && isShowing(m) && !isClosing(wid) {
                 if let r = shownFrame(wid, m) { frames[wid] = r }
             }
         }
@@ -2837,7 +2856,8 @@ final class WindowManager {
     private func followFloating(_ wid: WindowID) {
         for w in floatFollow[wid] ?? [] { w.cancel() }
         floatFollow[wid] = [0.03, 0.15].map { delay in
-            let work = DispatchWorkItem { [weak self] in
+            // @Sendable: runs on listQueue, not as part of this main-actor function.
+            let work = DispatchWorkItem { @Sendable [weak self] in
                 let b = SkyLight.bounds(wid)
                 DispatchQueue.main.async {
                     guard let self, let b, let m = self.windows[wid], m.floating, self.isShowing(m),

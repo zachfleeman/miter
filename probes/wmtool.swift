@@ -102,11 +102,12 @@ case "list":   // normal-layer windows, front to back (Miter's own left out: its
               Int(b.minX), Int(b.minY), Int(b.width), Int(b.height))
     }
 
-case "stack":   // every window on layers 0-8, front to back: wid pid owner layer x y w h
+case "stack":   // every window on layers 0-8, front to back: wid pid owner layer x y w h alpha
     for w in windowList([.optionOnScreenOnly, .excludeDesktopElements]) where (0...8).contains(w[kCGWindowLayer as String] as? Int ?? -1) {
         let b = bounds(w)
         print(w[kCGWindowNumber as String]!, w[kCGWindowOwnerPID as String]!, (w[kCGWindowOwnerName as String] as? String ?? "?").replacingOccurrences(of: " ", with: "_"),
-              w[kCGWindowLayer as String]!, Int(b.minX), Int(b.minY), Int(b.width), Int(b.height))
+              w[kCGWindowLayer as String]!, Int(b.minX), Int(b.minY), Int(b.width), Int(b.height),
+              String(format: "%.2f", w[kCGWindowAlpha as String] as? Double ?? 1))
     }
 
 case "orderwatch":   // orderwatch <ms> <a> <b>: polls the window order; prints each change in how many

@@ -328,9 +328,6 @@ def main():
     left = [w for w in (a, b, c) if w in frames()]
     check("test windows cleaned up", not left, f"left: {left}" if left else "")
 
-    # Hand back to one quiet daemon (never leave the --verbose test daemon running).
-    daemon.restore_user_daemon()
-
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))
     print(f"daemon log: {LOG}")
