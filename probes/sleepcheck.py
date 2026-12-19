@@ -54,7 +54,9 @@ try:
     open(cmd, "a").write("axhide\n"); time.sleep(0.3)    # at the lock screen AX lists nothing
     mark = len(log())
     daemon.ctl("simulate-wake")                           # still locked
-    time.sleep(4.5)                                       # past the 3.2 s rescan
+    time.sleep(1.0)
+    daemon.ctl("retile")      # every app rescanned with AX and the WindowServer listing nothing (2026-12-18)
+    time.sleep(3.5)                                       # past the 3.2 s rescan
     check("woken but still locked: no window removed", re.search(r"- window ", log()[mark:]) is None, log()[mark:][-300:])
     open(cmd, "a").write("axshow\n"); time.sleep(0.3)
     daemon.ctl("simulate-unlock")

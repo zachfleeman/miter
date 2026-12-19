@@ -25,8 +25,9 @@ def wait(cond, secs=3.0):
 def on_screen(): return {int(l.split()[0]) for l in daemon.wmtool("list").splitlines()}
 def active_workspace():
     daemon.ctl("dump"); time.sleep(0.3)
-    m = re.findall(r"display \d+ \(.*?\)  workspace (\d+)", log())
-    return int(m[-1]) if m else None
+    # The main display's (listed first in the last dump).
+    m = re.search(r"display \d+ \(.*?\)  workspace (\d+)", log().rsplit("focused:", 1)[-1])
+    return int(m[1]) if m else None
 def border_visible(wid):
     """Is Miter's border around `wid` on screen and not transparent? None: the window is gone."""
     out = daemon.wmtool("stack")

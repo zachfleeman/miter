@@ -140,7 +140,7 @@ CtlSocket.listen { text in
     }
     if !testMode {
         switch cmd {
-        case .snapshotSettings, .simulateScreen, .simulateLock:
+        case .snapshotSettings, .simulateScreen, .simulateLock, .simulateDisplay:
             let msg = "refused '\(text)': test-only (start with --test)"
             print(msg); return msg
         default: break
@@ -174,11 +174,10 @@ let bar = statusBar ?? StatusBar()
 statusBar = bar
 bar.setTiling(true)
 manager.onTilingChanged = { bar.setTiling($0) }
-bar.persistent = config.menuBarPersistent
-manager.onWorkspacesChanged = { bar.show(active: $0, occupied: $1) }
+manager.onBarChanged = { bar.show($0) }
 let keys = Hotkeys(bindings: config.bindings)
 hotkeys = keys
-manager.onConfigReload = { keys.update($0.bindings); bar.persistent = $0.menuBarPersistent; SettingsWindow.shared.refresh($0) }
+manager.onConfigReload = { keys.update($0.bindings); SettingsWindow.shared.refresh($0) }
 manager.onOpenSettings = { SettingsWindow.shared.show(config: manager.config) }
 manager.onCloseSettings = { SettingsWindow.shared.close() }
 manager.onKey = { args in

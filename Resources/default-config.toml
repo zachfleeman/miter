@@ -39,12 +39,21 @@ vertical = 8
 [settings.ui.menu_bar]
 # Workspaces 1-5 always shown in the menu bar (click one to switch there).
 persistent_workspaces = 5
+# Several displays: "group" (each display's workspaces, left to right), "underline"
+# (one row, other displays' workspaces underlined) or "focused" (the display in use only).
+multi_display = "group"
 
 [virtual_workspaces]
+# "global": workspaces are numbered once across displays, each on one display, and a
+# workspace's key goes to it wherever it is (like Hyprland). "per_display": every
+# display has its own 1-10.
+mode = "global"
 default_workspace_count = 10
 workspace_auto_back_and_forth = false
 prevent_wrapping = false
 workspace_names = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+# { workspace = 4, display = "right" } opens workspace 5 on the right-hand display
+# (builtin, left, right, top, bottom, a display's name or UUID; a list for fallbacks).
 workspace_rules = []
 app_rules = [
   { app_id = "com.apple.finder", title_regex = "^Copy$", floating = true },
@@ -159,9 +168,16 @@ app_rules = [
 "Meta + Ctrl + Left" = "prev_window"
 "Meta + Ctrl + Right" = "next_window"
 
-# Displays.
-"Ctrl + Alt + Tab" = { focus_display = "right" }
-"Ctrl + Alt + Shift + Tab" = { focus_display = "left" }
+# Displays (Omarchy's keys): focus the next display; move the workspace in use, or the
+# focused window, to the display on that side.
+"Ctrl + Alt + Tab" = { focus_display = "next" }
+"Ctrl + Alt + Shift + Tab" = { focus_display = "prev" }
+"Meta + Shift + Alt + Left" = { move_workspace_to_display = "left" }
+"Meta + Shift + Alt + Right" = { move_workspace_to_display = "right" }
+"Meta + Shift + Alt + Up" = { move_workspace_to_display = "up" }
+"Meta + Shift + Alt + Down" = { move_workspace_to_display = "down" }
+"Meta + Ctrl + Shift + Left" = { move_window_to_display = "left" }
+"Meta + Ctrl + Shift + Right" = { move_window_to_display = "right" }
 
 # New windows: Miter presses the app's File › New Window (launching it if needed).
 # Ghostty (ghostty.org). For Terminal: "Meta + Enter" = { new_window = { app = "com.apple.Terminal" } }

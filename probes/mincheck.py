@@ -142,6 +142,10 @@ def main():
     c00, (z2,) = helper(1, "flush-b", binary=APP)
     time.sleep(0.8)
     tilew = frames()[z1][2]               # a half-display tile's width
+    tileh = frames()[z1][3]
+    # A cell size that rounds such a tile up by 4-20 px (Miter takes up to 24 px over for
+    # rounding): fixed at 37 it depended on the display's width (852 px tiles: 36 px over).
+    snap = next(n for n in range(30, 80) if 4 <= -tilew % n <= 20 and -tileh % n <= 20)
     close([z1, z2], c0, c00)
 
     # 1. A window that won't shrink to its tile: learned at once, and nothing overlaps.
@@ -243,7 +247,7 @@ def main():
     # 6. A window that rounds its size up (a terminal's cells) isn't taken for a minimum.
     ctl("workspace", W3); time.sleep(0.5)
     ctl("layout", "dwindle")
-    c6, (s1, s2) = helper(2, "snap", ["--snap", "37"])
+    c6, (s1, s2) = helper(2, "snap", ["--snap", str(snap)])
     time.sleep(1.2)
     check("a size rounded up by the app isn't learned as a minimum", not re.search(rf"({s1}|{s2}) \S+ won't go below", log()), "")
     good, b = border_ok(s1)
@@ -328,7 +332,7 @@ def main():
           f"{f.get(l3)} {f.get(l4)}")
     close([l3, l4], c13, c14)
     # 8c. Late and rounding up: not a minimum either, and the border finds its frame.
-    c15, (l5, l6) = helper(2, "latesnap", ["--snap", "37", "--late-resize", "120"])
+    c15, (l5, l6) = helper(2, "latesnap", ["--snap", str(snap), "--late-resize", "120"])
     time.sleep(2.0)
     good, b = border_ok(l5)
     check("a late-resizing app that rounds sizes up: no minimum, border on its frame",

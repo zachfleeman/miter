@@ -58,7 +58,10 @@ USER_CONFIG = os.path.expanduser("~/.config/miter/config.toml")
 # Settings the tests rely on, whatever the user's config says.
 TEST_SETTINGS = {}
 # The same, in other sections: (section, key) -> value. The border checks need it on.
-TEST_SECTION_SETTINGS = {("settings.border", "enabled"): "true"}
+# Tests were written for workspaces per display; globalcheck.py covers shared ones.
+TEST_SECTION_SETTINGS = {("settings.border", "enabled"): "true", ("virtual_workspaces", "mode"): '"per_display"'}
+if os.environ.get("MITER_TEST_MODE") in ("global", "per_display"):     # run the suite in the other mode
+    TEST_SECTION_SETTINGS[("virtual_workspaces", "mode")] = f'"{os.environ["MITER_TEST_MODE"]}"'
 
 
 def set_in_section(text, section, key, value):
@@ -77,8 +80,9 @@ def set_in_section(text, section, key, value):
     return "\n".join(lines)
 
 
-def test_config(log, settings):
-    """The user's config with [settings] entries replaced; written next to the log."""
+def test_config(log, settings, sections=None):
+    """The user's config with [settings] entries (and `sections`' (section, key) entries)
+    replaced; written next to the log."""
     text = open(USER_CONFIG).read() if os.path.exists(USER_CONFIG) else "[settings]\n"
     if "[settings]" not in text:
         text = "[settings]\n" + text
@@ -87,14 +91,14 @@ def test_config(log, settings):
         text, n = re.subn(rf"(?m)^{re.escape(k)}\s*=.*$", line, text)
         if not n:
             text = text.replace("[settings]\n", f"[settings]\n{line}\n", 1)
-    for (section, k), v in TEST_SECTION_SETTINGS.items():
+    for (section, k), v in {**TEST_SECTION_SETTINGS, **(sections or {})}.items():
         text = set_in_section(text, section, k, v)
     path = os.path.join(os.path.dirname(os.path.abspath(log)), "test-config.toml")
     open(path, "w").write(text)
     return path
 
 
-def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=TEST_WORKSPACE, settings=None):
+def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=TEST_WORKSPACE, settings=None, sections=None):
     """Start the app logging to `log`; True once it's managing windows.
     Test daemons allow `ctl exec` of wmtool (posting input) and start on
     TEST_WORKSPACE (workspace=None to stay put); the user's daemon does neither.
@@ -103,7 +107,7 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=T
     require_session()
     start_at = os.path.getsize(log) if os.path.exists(log) else 0
     if "--config" not in extra:
-        extra = list(extra) + ["--config", test_config(log, {**TEST_SETTINGS, **(settings or {})})]
+        extra = list(extra) + ["--config", test_config(log, {**TEST_SETTINGS, **(settings or {})}, sections)]
     args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else []) + list(extra)
     if allow_wmtool:
         args += ["--allow-exec", WM, "--test"]
@@ -117,7 +121,13 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=T
             with open(log) as f:
                 f.seek(start_at)
                 if "Miter running" in f.read():
+                    global _start_showing
+                    if allow_wmtool and _start_showing is None:
+                        _start_showing = showing_now()
+                        park_other_displays()
                     if allow_wmtool and workspace:
+                        # On the main display, wherever the pointer or focus was left.
+                        ctl("display", "main"); time.sleep(0.2)
                         ctl("workspace", workspace); ctl("layout", "dwindle"); time.sleep(0.4)
                     return True
         time.sleep(0.1)
@@ -164,6 +174,38 @@ def users_own_running():
     return bool(program) and BIN != program and (cmd == program or cmd.startswith(program + " ")) and "--test" not in cmd
 
 
+_start_showing = None   # each display's workspace when this run's first test daemon started
+
+
+def showing_now():
+    """[(index, workspace)] from the running daemon: index 0 is the main display, then the
+    others left to right, as `ctl display N` counts them."""
+    out = subprocess.run([BIN, "ctl", "dump"], capture_output=True, text=True, timeout=5).stdout
+    found = re.findall(r"(?m)^display (\d+) \((-?\d+),(-?\d+) .*?\)\s+workspace (\d+)", out)
+    if not found:
+        return []
+    ordered = found[:1] + sorted(found[1:], key=lambda t: (int(t[1]), int(t[2])))
+    return [(i, int(t[3])) for i, t in enumerate(ordered)]
+
+
+def park_other_displays():
+    """Displays other than the main one onto an empty workspace below the tests' 6-10, so no
+    window of the user's shows beside the test's (it would take focus, get inactive borders, and
+    with shared workspaces its workspace number isn't free). Put back by restore_user_daemon."""
+    out = subprocess.run([BIN, "ctl", "dump"], capture_output=True, text=True, timeout=5).stdout
+    used = {int(n) for n in re.findall(r"(?m)^display \d+ \(.*?\)\s+workspace (\d+)", out)}
+    used |= {int(n) for n in re.findall(r"(?m)^\s+workspace (\d+) \(hidden\)", out)}
+    used |= {int(n) for n in re.findall(r"\(workspace (\d+) on \d+\)", out)}
+    for i, _ in showing_now()[1:]:
+        free = next((n for n in range(1, 6) if n not in used), None)
+        if free is None:
+            return
+        used.add(free)
+        ctl("display", i); time.sleep(0.2)
+        ctl("workspace", free); time.sleep(0.4)
+    ctl("display", "main"); time.sleep(0.2)        # commands go to the main display again
+
+
 def restore_user_daemon():
     """Leave one quiet daemon running, as the user runs it: the login item
     (launchd) if it's installed, else the app started directly."""
@@ -172,7 +214,12 @@ def restore_user_daemon():
     if users_own_running():
         return          # nothing to put back (a test that stopped early): don't restart it
     if running():
-        ctl("workspace", 1); time.sleep(0.3)        # back to the user's workspace
+        # Every display back on the workspace it showed when the test began (a plain
+        # "workspace 1" acts on whichever display has focus, maybe the other one).
+        for i, ws in (_start_showing or [(0, 1)]):
+            ctl("display", i); time.sleep(0.2)
+            ctl("workspace", ws); time.sleep(0.3)
+        ctl("display", "main"); time.sleep(0.2)
     stop(check=False)
     if os.path.exists(AGENT):
         subprocess.run([BIN, "service", "start"], capture_output=True)
@@ -242,8 +289,9 @@ def border_check():
     ring samples under windows behind, "samples": n, "place": where it is in the window order,
     "calls": how often Miter has ordered a border}."""
     out = subprocess.run([BIN, "ctl", "dump"], capture_output=True, text=True, timeout=5).stdout
-    m = re.search(r"border check: (\d+) px off .*?: (\d+) of (\d+) samples; under windows behind: (\d+); in the window order: ([^(]*)\(order calls: (\d+)", out)
-    return {"off": int(m[1]), "over": int(m[2]), "samples": int(m[3]), "under": int(m[4]), "place": m[5].strip(), "calls": int(m[6])} if m else None
+    m = re.search(r"border check: (\d+) px off .*?: (\d+) of (\d+) samples; under windows behind: (\d+); in the window order: ([^(]*)\(order calls: (\d+|none)", out)
+    return {"off": int(m[1]), "over": int(m[2]), "samples": int(m[3]), "under": int(m[4]), "place": m[5].strip(),
+            "calls": 0 if m[6] == "none" else int(m[6])} if m else None   # "none": never had to order one
 
 
 def border_right(wid):

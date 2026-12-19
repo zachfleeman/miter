@@ -1,6 +1,7 @@
-"""Two-display check: test windows open on the second display; checks tiling
-there, the border, focus between displays, per-display workspaces, swapping
-and dragging across displays, and focus-follows-mouse across them.
+"""Two-display check, each display with its own workspaces (mode = "per_display";
+`globalcheck.py` covers shared ones): test windows open on the second display;
+checks tiling there, the border, focus between displays, per-display workspaces,
+swapping and dragging across displays, and focus-follows-mouse across them.
 
 The user's windows on the first display are only ever focused, or parked by
 switching that display to an empty workspace (and shown again at the end);
@@ -65,7 +66,7 @@ d1, d2 = sorted(ds)
 user_before = frames()
 
 daemon.stop()
-assert daemon.start(LOG, workspace=None), "daemon didn't start"
+assert daemon.start(LOG, workspace=None, sections={("virtual_workspaces", "mode"): '"per_display"'}), "daemon didn't start"
 helpers = []
 def helper(n, at, tag):
     cmd, log = f"{TMP}/{tag}.cmd", f"{TMP}/{tag}.log"
@@ -78,17 +79,21 @@ def helper(n, at, tag):
     return ids
 
 def display2_to_workspace1():
-    ctl("display", "right"); time.sleep(0.3); ctl("workspace", 1); time.sleep(0.4)
+    ctl("display", 1); time.sleep(0.3); ctl("workspace", 1); time.sleep(0.4)
 
 ids = []
 try:
     ctl("ffm", "off")
+    # The workspace display 2 shows now (the user's windows there come back with it at the end).
+    found = re.findall(r"(?m)^display \d+ \((-?\d+),.*?\)\s+workspace (\d+)", dump())
+    start2 = max(found, key=lambda t: int(t[0]))[1] if len(found) > 1 else "1"
     display2_to_workspace1()            # start from a known state
     a, b, c = helper(3, (d2[0] + 100, d2[1] + 150), "h2"); ids += [a, b, c]
     time.sleep(1)
     fr = frames()
     check("windows opened on display 2 tile inside it", all(inside(fr[w], d2) for w in (a, b, c)), str({w: fr[w] for w in (a, b, c)}))
-    users = [w for w in user_before if w in fr and on_screen_area(user_before[w]) > 0]
+    # The user's windows showing on display 1 (any on display 2 are parked when it switches).
+    users = [w for w in user_before if w in fr and inside(user_before[w], d1)]
     check("user's windows on display 1 untouched", all(fr.get(w) == user_before[w] for w in users))
 
     ctl("focus", a); expect_focus({a}, "focus A")
@@ -169,10 +174,10 @@ finally:
     time.sleep(0.8)
     for cmd in helpers: open(cmd, "a").write("stop\n")
     time.sleep(0.8)
-    ctl("display", "left"); time.sleep(0.3)
+    ctl("display", "main"); time.sleep(0.3)
     ctl("workspace", 1); time.sleep(0.5)
-    display2_to_workspace1()
-    ctl("display", "left"); time.sleep(0.3)
+    ctl("display", 1); time.sleep(0.3); ctl("workspace", globals().get("start2", "1")); time.sleep(0.5)
+    ctl("display", "main"); time.sleep(0.3)
     ctl("ffm", "on")
     daemon.restore_user_daemon()
     back = lambda: all(frames().get(w) == user_before[w] for w in user_before if w in frames())

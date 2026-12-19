@@ -231,7 +231,18 @@ final class SettingsModel: ObservableObject {
         // A dwindle-only rule is the default: drop it.
         rules.removeAll { $0.keys.sorted() == ["layout", "workspace"] && $0["layout"]?.string == "bsp" }
         set("virtual_workspaces", "workspace_rules",
-            .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: ["workspace", "layout"]) }, multiline: !rules.isEmpty))
+            .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: ["workspace", "layout", "display"]) }, multiline: !rules.isEmpty))
+    }
+
+    /// The display workspace `i` opens on (shared workspaces); nil: any.
+    func setDisplay(_ display: String?, workspace i: Int) {
+        var rules = config.rawWorkspaceRules.compactMap(\.table)
+        let index = rules.firstIndex { ($0["workspace"]?.number).map(Int.init) == i }
+        if let index { rules[index]["display"] = display.map { .string($0) } }
+        else if let display { rules.append(["workspace": .number(Double(i)), "display": .string(display)]) }
+        rules.removeAll { $0.keys.sorted() == ["workspace"] }
+        set("virtual_workspaces", "workspace_rules",
+            .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: ["workspace", "layout", "display"]) }, multiline: !rules.isEmpty))
     }
 }
 
@@ -460,6 +471,27 @@ private struct WorkspacesPane: View {
                 }
             }
             Section {
+                Toggle(isOn: Binding(get: { c.globalWorkspaces },
+                                     set: { model.set("virtual_workspaces", "mode", .string($0 ? "global" : "per_display")) })) {
+                    Text("Share workspaces across displays")
+                    Text(c.globalWorkspaces
+                         ? "Numbered once, like Hyprland: each workspace is on one display, and its key goes there. A display that connects shows the lowest free one."
+                         : "Every display has its own 1 to \(c.workspaceCount); workspace keys act on the display in use.")
+                }
+                Picker(selection: Binding(get: { c.menuBarDisplays },
+                                          set: { model.set("settings.ui.menu_bar", "multi_display", .string($0.rawValue)) })) {
+                    Text("Grouped by display").tag(Config.BarDisplays.group)
+                    Text("One row, other displays underlined").tag(Config.BarDisplays.underline)
+                    Text("Display in use only").tag(Config.BarDisplays.focused)
+                } label: {
+                    Text("Menu bar with several displays")
+                    Text("Which workspaces are on which display.")
+                }
+                .disabled(!c.globalWorkspaces)
+            } header: {
+                Text("Displays")
+            }
+            Section {
                 ForEach(0..<c.workspaceCount, id: \.self) { i in
                     HStack(spacing: 12) {
                         Text("\(i + 1)")
@@ -478,16 +510,39 @@ private struct WorkspacesPane: View {
                             Image(systemName: "sidebar.left").help("Master and stack").tag(LayoutMode.master)
                         }
                         .pickerStyle(.segmented).labelsHidden().frame(width: 90)
+                        DisplayPicker(value: c.workspaceDisplays[i]?.first) { model.setDisplay($0, workspace: i) }
+                            .disabled(!c.globalWorkspaces)
                     }
                 }
             } header: {
-                Text("Names and starting layouts")
+                Text("Names, starting layouts and displays")
             } footer: {
-                Text("Names: app rules can refer to a workspace by its name (press Return to save). Layout: dwindle or master and stack; cycle_layout switches it while you work.")
+                Text("Names: app rules can refer to a workspace by its name (press Return to save). Layout: dwindle or master and stack; cycle_layout switches it while you work. Display: where the workspace opens, and where it goes when that display connects (shared workspaces).")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// A workspace's display: any, built-in, left, right, or a connected display by name.
+private struct DisplayPicker: View {
+    let value: String?
+    let set: (String?) -> Void
+
+    var body: some View {
+        let names = Array(Set(NSScreen.screens.map(\.localizedName))).sorted()
+        Picker("", selection: Binding(get: { value ?? "" }, set: { set($0.isEmpty ? nil : $0) })) {
+            Text("Any display").tag("")
+            Text("Built-in").tag("builtin")
+            Text("Left").tag("left")
+            Text("Right").tag("right")
+            ForEach(names, id: \.self) { Text($0).tag($0) }
+            if let value, !["builtin", "left", "right"].contains(value), !names.contains(value) { Text(value).tag(value) }
+        }
+        .labelsHidden()
+        .frame(width: 130)
+        .help("The display this workspace opens on")
     }
 }
 
@@ -632,6 +687,10 @@ private struct ArgEditor: View {
                 Image(systemName: "arrow.down").tag("down")
                 Image(systemName: "arrow.up").tag("up")
                 Image(systemName: "arrow.right").tag("right")
+                if value.name == "focus_display" {
+                    Text("Next").tag("next")
+                    Text("Previous").tag("prev")
+                }
             }
             .pickerStyle(.segmented)
         case .workspace:
@@ -1180,8 +1239,9 @@ private enum KeyGroup: CaseIterable {
         switch name {
         case "move_focus", "next_window", "prev_window", "focus_display", "toggle_focus_floating": self = .focus
         case "move_node", "resize_window_by", "resize_window_grow", "resize_window_shrink", "join_window", "unjoin_windows",
-             "move_window_to_workspace", "move_to_scratchpad": self = .move
-        case "switch_to_workspace", "next_workspace", "prev_workspace", "switch_to_last_workspace", "toggle_scratchpad": self = .workspaces
+             "move_window_to_workspace", "move_to_scratchpad", "move_window_to_display": self = .move
+        case "switch_to_workspace", "next_workspace", "prev_workspace", "switch_to_last_workspace", "toggle_scratchpad",
+             "move_workspace_to_display": self = .workspaces
         case "toggle_orientation", "toggle_window_floating", "toggle_fullscreen_within_gaps", "toggle_fullscreen",
              "toggle_stack", "cycle_layout", "close_window", "swallow": self = .layout
         case "exec", "new_window", "reload_config": self = .apps

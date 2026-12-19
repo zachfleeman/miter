@@ -528,10 +528,13 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
     /// Park a floating window off-screen, remembering where it was.
     /// `remembered` gets the frame it will come back to (for the parking journal).
-    func park(_ wid: WindowID, display: Rect, others: [Rect], remembered: (@Sendable (Rect) -> Void)? = nil) {
+    /// `carry` maps the frame it comes back to (its workspace moved to another display).
+    func park(_ wid: WindowID, display: Rect, others: [Rect], carry: (@Sendable (Rect) -> Rect)? = nil,
+              remembered: (@Sendable (Rect) -> Void)? = nil) {
         urgent { [self] in
             guard let el = elements[wid], let f = frame(of: el) else { return }
             if parkedFrom[wid] == nil { parkedFrom[wid] = f }
+            if let carry, let r = parkedFrom[wid] { parkedFrom[wid] = carry(r) }
             if let r = parkedFrom[wid] { remembered?(r) }
             let r = WindowManager.parkRect(display: display, width: f.width, height: f.height, others: others)
             setPosition(el, r)
@@ -541,11 +544,11 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     }
 
     /// Put a parked floating window back where it was; `done(false)` if that isn't known.
-    func unpark(_ wid: WindowID, done: (@Sendable (Bool) -> Void)? = nil) {
+    func unpark(_ wid: WindowID, carry: (@Sendable (Rect) -> Rect)? = nil, done: (@Sendable (Bool) -> Void)? = nil) {
         urgent { [self] in
             var restored = false
             if let el = elements[wid], let f = parkedFrom.removeValue(forKey: wid) {
-                setPosition(el, f)
+                setPosition(el, carry?(f) ?? f)
                 restored = true
             }
             done?(restored)

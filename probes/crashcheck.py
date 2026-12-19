@@ -24,7 +24,8 @@ def frames(): return {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) f
 def on_screen(r, d): return d[0] <= r[0] and r[0] + r[2] <= d[0] + d[2] and d[1] <= r[1] and r[1] + r[3] <= d[1] + d[3]
 
 daemon.build()
-d = max(tuple(int(x) for x in l.split()) for l in daemon.wmtool("displays").splitlines())
+# The main display (at 0,0), where test workspaces are.
+d = next(t for t in (tuple(int(x) for x in l.split()) for l in daemon.wmtool("displays").splitlines()) if t[:2] == (0, 0))
 daemon.stop(); assert daemon.start(LOG, workspace=9), "daemon didn't start"
 cmd = f"{TMP}/h.cmd"; open(cmd, "w").close()
 ids = []

@@ -28,6 +28,8 @@ struct KeyAction: Identifiable, Hashable {
         .init(name: "focus_display", title: "Focus display in direction", arg: .direction),
         .init(name: "toggle_focus_floating", title: "Toggle focus between tiles and floating", arg: .none),
         .init(name: "move_node", title: "Move window in direction", arg: .direction),
+        .init(name: "move_window_to_display", title: "Move window to display in direction", arg: .direction),
+        .init(name: "move_workspace_to_display", title: "Move workspace to display in direction", arg: .direction),
         .init(name: "join_window", title: "Join window in direction (stack)", arg: .direction),
         .init(name: "unjoin_windows", title: "Unjoin windows", arg: .none),
         .init(name: "resize_window_by", title: "Resize by pixels", arg: .amount),
@@ -67,6 +69,8 @@ struct KeyActionValue: Hashable {
     var amount = 50.0
     var command = ""
     var app = "default_browser"
+    /// `{ selector = …, wrap_around = … }` (move_workspace_to_display), kept as written.
+    var wrapAround: Bool?
 
     var action: KeyAction? { KeyAction.named(name) }
 
@@ -83,7 +87,9 @@ struct KeyActionValue: Hashable {
         name = n
         switch a.arg {
         case .none: break
-        case .direction: direction = arg.string ?? "left"
+        case .direction:   // "left", "next", 0, or { selector = "right", wrap_around = true }
+            direction = arg.string ?? arg.table?["selector"]?.string ?? arg.number.map { String(Int($0)) } ?? "left"
+            wrapAround = arg.table?["wrap_around"]?.bool
         case .workspace: workspace = Int(arg.number ?? 0)
         case .moveToWorkspace:
             if let n = arg.number { workspace = Int(n) }
@@ -105,7 +111,9 @@ struct KeyActionValue: Hashable {
         func one(_ v: TOMLEdit.Value) -> TOMLEdit.Value { .table([.init(name, v)]) }
         switch a.arg {
         case .none: return .string(name)
-        case .direction: return one(.string(direction))
+        case .direction:
+            let v: TOMLEdit.Value = Int(direction).map { .number(Double($0)) } ?? .string(direction)
+            return wrapAround.map { one(.table([.init("selector", v), .init("wrap_around", .bool($0))])) } ?? one(v)
         case .workspace: return one(.number(Double(workspace)))
         case .moveToWorkspace:
             return follow ? one(.number(Double(workspace)))

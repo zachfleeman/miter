@@ -24,7 +24,8 @@ def wait(cond, secs=3.0):
 def inside(r, d): return r[0] >= d[0] - 2 and r[0] + r[2] <= d[0] + d[2] + 2 and r[1] >= d[1] - 2 and r[1] + r[3] <= d[1] + d[3] + 2
 
 daemon.build()
-d = max(tuple(int(x) for x in l.split()) for l in daemon.wmtool("displays").splitlines())
+# The main display (at 0,0), where test workspaces are.
+d = next(t for t in (tuple(int(x) for x in l.split()) for l in daemon.wmtool("displays").splitlines()) if t[:2] == (0, 0))
 daemon.stop(); assert daemon.start(LOG), "daemon didn't start"
 cmd = f"{TMP}/h.cmd"; open(cmd, "w").close()
 subprocess.Popen([f"{HERE}/helper", "4", cmd, "--at", f"{d[0] + 100},{d[1] + 150}"],
@@ -49,7 +50,7 @@ try:
     daemon.ctl("focus", ids[2]); time.sleep(0.3); daemon.ctl("togglesplit"); time.sleep(0.6)
     shaped = restart_and_compare("resized divider and flipped split come back exactly")
     print("  shaped:", shaped)
-    check("test windows tiled on the last display, as separate tiles",
+    check("test windows tiled on the main display, as separate tiles",
           all(inside(shaped[w], d) for w in ids) and len({shaped[w] for w in ids}) == 4)
     check("logged as a restored layout", "restored the layout of" in open(LOG).read())
     daemon.ctl("ffm", "off")

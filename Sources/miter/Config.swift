@@ -57,6 +57,15 @@ struct Config {
     var masterRatio = 0.55
     /// Menu bar: workspaces 1…N always shown (0: only those with windows).
     var menuBarPersistent = 0
+    /// Workspaces are numbered once across displays (`mode = "global"`), each on one display;
+    /// false: every display has its own set (`"per_display"`).
+    var globalWorkspaces = true
+    /// workspace_rules' `display`: where a workspace opens, in order of preference (global mode).
+    var workspaceDisplays: [Int: [String]] = [:]
+    /// Menu bar with shared workspaces and several displays: each display's workspaces as a
+    /// group, all in one row with other displays' underlined, or the display in use's only.
+    enum BarDisplays: String, CaseIterable { case group, underline, focused }
+    var menuBarDisplays = BarDisplays.group
     /// [keys] and rules as written, so editors keep fields Miter doesn't use.
     var rawKeys: [(combo: String, value: TOMLValue)] = []
     var rawAppRules: [TOMLValue] = []
@@ -126,6 +135,15 @@ struct Config {
                 c.backAndForth = value.bool ?? c.backAndForth
             case ("virtual_workspaces", "prevent_wrapping"):
                 c.wrapWorkspaces = !(value.bool ?? false)
+            case ("virtual_workspaces", "mode"):
+                switch value.string {
+                case "global": c.globalWorkspaces = true
+                case "per_display": c.globalWorkspaces = false
+                default: c.unsupported.append("virtual_workspaces mode = \(describe(value))")
+                }
+            case ("settings.ui.menu_bar", "multi_display"):
+                if let o = value.string.flatMap(BarDisplays.init) { c.menuBarDisplays = o }
+                else { c.unsupported.append("menu_bar multi_display = \(describe(value))") }
             case ("settings.border", "enabled"):
                 c.border = value.bool ?? c.border
             case ("settings.border", "width"):
@@ -223,8 +241,10 @@ struct Config {
             case nil: break
             case let other?: c.unsupported.append("workspace rule for workspace \(ws + 1): layout \"\(other)\"")
             }
-            if t["display"] != nil {
-                c.unsupported.append("workspace rule for workspace \(ws + 1): display (each display has its own workspaces here)")
+            if let d = t["display"] {
+                let wanted = (d.array ?? [d]).compactMap(\.string).filter { !$0.isEmpty }
+                if wanted.isEmpty { c.unsupported.append("workspace rule for workspace \(ws + 1): display \(describe(d))") }
+                else { c.workspaceDisplays[ws] = wanted }
             }
         }
         return c
@@ -264,7 +284,19 @@ struct Config {
         switch name {
         case "move_focus": return direction(arg.string).map(Command.focus)
         case "join_window": return direction(arg.string).map(Command.join)
-        case "focus_display": return direction(arg.string).map(Command.focusDisplay)
+        case "focus_display":
+            switch arg.string {
+            case "next": return .cycleDisplay(forward: true)
+            case "prev", "previous": return .cycleDisplay(forward: false)
+            default:
+                if let n = arg.number { return .focusDisplayIndex(Int(n)) }
+                return direction(arg.string).map(Command.focusDisplay)
+            }
+        case "move_window_to_display":     // "right" or { selector = "right" }
+            return direction(arg.string ?? arg.table?["selector"]?.string).map(Command.moveToDisplay)
+        case "move_workspace_to_display":  // "right" or { selector = "right", wrap_around = true }
+            return direction(arg.string ?? arg.table?["selector"]?.string)
+                .map { .moveWorkspaceToDisplay($0, wrap: arg.table?["wrap_around"]?.bool ?? false) }
         case "move_node": return direction(arg.string).map(Command.swap)
         case "resize_window_by":
             return arg.table?["amount"]?.number.map { Command.resize(pixels: $0, axis: nil, window: nil) }

@@ -46,6 +46,13 @@ public final class WorkspaceSet {
         return old
     }
 
+    /// Calls the showing workspace `j` instead (its windows were renumbered there).
+    public func relabel(active j: Int) {
+        guard (0..<count).contains(j) else { return }
+        if previous == j { previous = nil }
+        active = j
+    }
+
     /// The workspace one step from the active one, optionally skipping empty ones and wrapping.
     public func step(forward: Bool, skipEmpty: Bool, wrap: Bool) -> Int? {
         var i = active
@@ -67,6 +74,15 @@ public final class WorkspaceSet {
         trees[from].remove(w)
         if lastFocused[from] == w { lastFocused[from] = trees[from].windowIDs.last }
         trees[j].insert(w, splitting: lastFocused[j], in: area, gap: gap)
+    }
+
+    /// Swaps workspace `i` here with workspace `j` of `other`: tiles, focus memory, layout.
+    public func exchange(_ i: Int, with other: WorkspaceSet, _ j: Int) {
+        guard (0..<count).contains(i), (0..<other.count).contains(j), !(other === self && i == j) else { return }
+        (trees[i], other.trees[j]) = (other.trees[j], trees[i])
+        (lastFocused[i], other.lastFocused[j]) = (other.lastFocused[j], lastFocused[i])
+        (modes[i], other.modes[j]) = (other.modes[j], modes[i])
+        (masterRatio[i], other.masterRatio[j]) = (other.masterRatio[j], masterRatio[i])
     }
 
     public func remove(_ w: WindowID) {

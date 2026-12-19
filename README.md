@@ -59,7 +59,9 @@ floating windows, bringing those forward), `toggle_fullscreen_within_gaps`, `tog
 `switch_to_workspace`, `move_window_to_workspace` (`follow` true/false),
 `next_workspace` / `prev_workspace` (`= true` skips empty ones),
 `switch_to_last_workspace`, `toggle_stack`, `join_window`, `unjoin_windows`,
-`focus_display`, `cycle_layout`, `toggle_scratchpad`, `move_to_scratchpad`,
+`focus_display` (a direction, `"next"`/`"prev"`, or N: 0 the main display, then left to right), `move_window_to_display`,
+`move_workspace_to_display` (a direction, or `{ selector = "right", wrap_around = true }`),
+`cycle_layout`, `toggle_scratchpad`, `move_to_scratchpad`,
 `new_window` (miter: press File › New Window in an app, e.g.
 `{ new_window = "default_browser" }`), `exec`, `swallow`, `reload_config`.
 
@@ -89,16 +91,26 @@ Rules (`[virtual_workspaces]`):
 
 A workspace is an index (0-based) or a name from `workspace_names`. Rules
 apply to windows as they open, not to ones already there or restored after a
-restart. `display` in workspace_rules isn't supported (each display has its
-own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
+restart. `display` in workspace_rules (shared workspaces only) says where a
+workspace opens: `builtin`, `left`, `right`, `top`, `bottom`, a display's name or
+UUID, or a list of them in order. The `stack`, `scrolling` and `floating` layouts
+aren't supported.
 
 ## Behaviour
 - **Animation:** 303 ms ease-out quint. Apps that resize slowly get a
   single resize instead of a stutter. New windows and workspace switches
   aren't animated.
-- **Workspaces:** each display has its own (10 by default). Hidden windows are
-  parked just off the bottom corner; a thin wallpaper-coloured strip covers the
-  sliver macOS keeps on screen. Quitting brings every parked window back.
+- **Workspaces:** 10 by default, numbered once across displays
+  (`virtual_workspaces.mode = "global"`, like Hyprland): each workspace is on one
+  display, its key goes to it wherever it is, and a workspace nobody has yet
+  opens on the display in use. A display that connects shows the lowest free
+  one; new windows open on the display in use. `mode = "per_display"` gives every
+  display its own 1–10 instead. Hidden windows are parked just off the bottom
+  corner; a thin wallpaper-coloured strip covers the sliver macOS keeps on screen.
+  Quitting brings every parked window back.
+- **Menu bar:** the workspaces with windows (and 1–N with
+  `persistent_workspaces`), the ones showing in bold, the one in use brightest;
+  with several displays, grouped by display left to right (`multi_display`).
 - **Dragging:** drop a tiled window on another to swap them, on an empty
   display to move it there, anywhere else to snap back. Dragging an edge moves
   the divider.
@@ -129,8 +141,11 @@ own workspaces); nor are the `stack`, `scrolling` and `floating` layouts.
 - **Minimum sizes:** a window that won't shrink below some size (Music) gets at
   least that, from its neighbours; every tile keeps at least 150×100.
 - **Fullscreen** (native) toggles both ways; the window returns to its tile.
-- **Displays:** focus and windows move between them; a display that drops out
-  for a moment gets its windows back when it returns.
+- **Displays:** focus, windows and whole workspaces move between them
+  (`focus_display`, `move_window_to_display`, `move_workspace_to_display`, or a
+  workspace key). A display that goes away leaves its workspaces, numbers kept, on
+  the main display; when it comes back they return to it, except one showing on
+  the other display by then.
 - **Accessibility glitches** (an app's window list going blank while its
   windows are still on screen) don't drop windows; miter retries until it's back.
 

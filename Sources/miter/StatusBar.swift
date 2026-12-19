@@ -1,12 +1,25 @@
 import AppKit
 
-/// Menu bar workspace list: the focused display's occupied workspaces, active highlighted.
+/// Menu bar workspace list: each display's workspaces (or the display in use's), the ones
+/// showing in bold, the one in use brightest.
 @MainActor
 final class StatusBar: NSObject {
+    struct Group: Equatable {
+        var display: UInt32
+        var name: String
+        var workspaces: [Int]          // shown, 0-based
+        var occupied: Set<Int>
+        var active: Int
+        var focused: Bool
+    }
+    struct State: Equatable {
+        var groups: [Group]
+        var style: Config.BarDisplays
+        var main: UInt32                // the display with the menu bar
+    }
+
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private var last: (active: Int, occupied: [Int])?
-    /// Workspaces 1…N always shown, empty or not.
-    var persistent = 0 { didSet { if persistent != oldValue, let l = last { last = nil; show(active: l.active, occupied: l.occupied) } } }
+    private var last: State?
 
     /// Right-click menu (left-click on a number switches to that workspace).
     private var menu = NSMenu()
@@ -75,30 +88,51 @@ final class StatusBar: NSObject {
         self.menu = menu
         item.menu = nil
         segments = []
-        if on { show(active: 0, occupied: []) }
+        if on, manager != nil { show(manager.barState()) }
     }
 
-    /// `active` and `occupied` are 0-based workspace indices.
-    func show(active: Int, occupied: [Int]) {
+    func show(_ state: State) {
         guard item.button?.image == nil else { return }       // not tiling: the glyph stays
-        if let last, last.active == active, last.occupied == occupied { return }
-        last = (active, occupied)
-        let shown = Set(occupied).union([active]).union(0..<persistent).sorted()
-        let full = Set(occupied)
+        if last == state { return }
+        last = state
         let title = NSMutableAttributedString()
         var segs: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
-        for (n, i) in shown.enumerated() {
-            if n > 0 { title.append(NSAttributedString(string: " ")) }
-            let isActive = i == active
+        func add(_ i: Int, of g: Group, underline: Bool) {
+            let showing = i == g.active
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: showing ? .bold : .regular),
+                .foregroundColor: showing && g.focused ? NSColor.labelColor
+                    : showing || g.occupied.contains(i) ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
+            ]
+            if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
             let start = title.size().width
-            title.append(NSAttributedString(string: "\(i + 1)", attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: isActive ? .bold : .regular),
-                .foregroundColor: isActive ? NSColor.labelColor : full.contains(i) ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
-            ]))
+            title.append(NSAttributedString(string: "\(i + 1)", attributes: attrs))
             segs.append((start, title.size().width, i))
+        }
+        let space = NSAttributedString(string: " ", attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)])
+        if state.style == .underline, state.groups.count > 1 {
+            // One row by number; workspaces on displays other than the main one underlined.
+            let all = state.groups.flatMap { g in g.workspaces.map { (i: $0, g: g) } }.sorted { $0.i < $1.i }
+            for (n, e) in all.enumerated() {
+                if n > 0 { title.append(space) }
+                add(e.i, of: e.g, underline: e.g.display != state.main)
+            }
+        } else {
+            for (k, g) in state.groups.enumerated() {
+                if k > 0 {
+                    title.append(NSAttributedString(string: "  ⏐  ", attributes: [
+                        .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.tertiaryLabelColor, .baselineOffset: 1]))
+                }
+                for (n, i) in g.workspaces.enumerated() {
+                    if n > 0 { title.append(space) }
+                    add(i, of: g, underline: false)
+                }
+            }
         }
         segments = segs
         item.button?.attributedTitle = title
+        item.button?.toolTip = state.groups.count > 1
+            ? state.groups.map { "\($0.name): " + $0.workspaces.map { "\($0 + 1)" }.joined(separator: " ") }.joined(separator: "\n") : nil
     }
 
     /// The app icon's mitre joint as a template image (follows the menu bar's colour).

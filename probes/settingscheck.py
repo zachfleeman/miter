@@ -115,11 +115,23 @@ try:
         daemon.ctl("dump"); time.sleep(0.3)
         line = [l for l in log().splitlines() if l.startswith("menu bar:")][-1]
         m = re.search(r'"([^"]*)"', line)
-        return m[1] if m else line
+        # With several displays and shared workspaces the numbers come in groups: just the numbers.
+        return " ".join(sorted((m[1] if m else line).replace("⏐", " ").split(), key=lambda x: int(x) if x.isdigit() else 0))
     daemon.ctl("set", "settings.ui.menu_bar", "persistent_workspaces", "5"); time.sleep(0.8)
     check("menu bar: workspaces 1-5 always shown, plus the active one (7)", menubar() == "1 2 3 4 5 7", menubar())
     daemon.ctl("set", "settings.ui.menu_bar", "persistent_workspaces", "0"); time.sleep(0.8)
-    check("...0: back to workspaces with windows only", not menubar().startswith("1 2 3 4 5 ") and menubar().endswith("7"), menubar())
+    # Workspaces with windows, or showing on a display (from the dump), and nothing else.
+    out = subprocess.run([daemon.BIN, "ctl", "dump"], capture_output=True, text=True).stdout
+    if "workspaces: each display its own" in out:       # the menu bar shows the display in use's (the main one)
+        main = re.search(r"(?m)^display (\d+) ", out)[1]
+        floating = "\n".join(l for l in out.splitlines() if l.startswith("floating:"))
+        section = out[out.index("\ndisplay "):].split("\ndisplay ")[1]           # the main display's lines
+        out = "display " + section + "\n" + re.sub(r"\(workspace \d+ on (?!" + main + r"\))\d+\)", "", floating)
+    expected = {int(n) for n in re.findall(r"(?m)^display \d+ \(.*?\)\s+workspace (\d+)", out)}
+    expected |= {int(n) for n in re.findall(r"(?m)^\s+workspace (\d+) \(hidden\)", out)}
+    expected |= {int(n) for n in re.findall(r"\(workspace (\d+) on \d+\)", out)}
+    check("...0: back to workspaces with windows only", {int(n) for n in menubar().split()} == expected and 7 in expected,
+          f"{menubar()} (expected {sorted(expected)})")
 
     # App rules, through the rules editor's save/delete (ctl rule).
     def rules():

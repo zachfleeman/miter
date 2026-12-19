@@ -96,7 +96,12 @@ symbol and a 0 return don't mean the call worked.
   when AX recovers.
 - **Sleep, lock, display changes**: the on-screen list empties and apps may
   not answer. Nothing is removed for being off screen while asleep/locked
-  or for 3 s after a display change; everything is rescanned after.
+  or for 3 s after a display change; everything is rescanned after. Nor for
+  missing from AX while asleep/locked: on 2026-12-18 the displays woke for a
+  second at the lock screen, an app's launch made Miter rescan, and AX and
+  the WindowServer's list (`existingWindowIDs`) were both empty: every
+  window was dropped, and came back after unlocking as new, on the visible
+  workspace.
 - **Starting where the desktop can't be seen** (a restart, a crash or an
   update at the lock screen, with the display asleep, or while a fullscreen
   app's Space is showing): apps list no windows then, and that isn't the
@@ -113,8 +118,12 @@ symbol and a 0 return don't mean the call worked.
   `CGSSessionScreenIsLocked` 1 and the display asleep (checked the same
   day, from a fresh process). With several displays the hold is only while
   none shows a desktop; after that, restored tiles of a display that shows
-  a fullscreen app's Space wait until its desktop is back (not run: it
-  needs two displays).
+  a fullscreen app's Space wait until its desktop is back. Run on two
+  displays (2026-12-18), that wait outlasted the 60 s grace for saved
+  places, and the windows that came back after it were taken for new ones
+  reusing old ids: their saved tiles were dropped and they were tiled on
+  the workspace showing (the user's three, on test workspace 9). A saved
+  tile now goes to another window only when the saved owner's pid differs.
 - A window in native fullscreen has its tile saved too (`fullscreen` in
   `state.json`): after a restart it comes back to it, not as a new window.
 - **Native tabs** (Ghostty, Finder, Safari…): AX and the on-screen list
@@ -281,6 +290,41 @@ the next two points.
   window`, or `above its window and the N attached to it`), and what the
   order calls cost.
 
+## Displays: workspaces shared across them
+
+`virtual_workspaces.mode = "global"` (the default; Rift's name): workspaces are
+numbered once, as in Hyprland/Omarchy. Before (still `"per_display"`) every
+display had its own 1–10, so a second display sat on its own empty "1" and every
+workspace key acted on the display in use: nothing reached the external one.
+
+- The model didn't change shape: each display keeps its `WorkspaceSet`, and in
+  global mode a workspace number has windows on one display only.
+  `WorkspaceMap` (LayoutCore, unit-tested) decides where things go; moving a
+  workspace is `exchange` of its tree, focus memory and layout between two
+  sets, and `state.json` keeps its format (0.1.6 reads what this writes).
+- Invariants, shown in `ctl dump` (`workspaces:` line) when broken: every
+  display shows one workspace, no workspace is on two. They're restored after
+  any change (`fixWorkspaces`): at start (a per-display `state.json` with two
+  "1"s: the second display's are renumbered to free numbers, and saved places of
+  windows still to come follow, `startMoves`), on reload, on display changes,
+  and when a window arrives with an old place.
+- A workspace key goes to the display that has it (focus moves there); a free
+  one opens on the display in use, or the one `workspace_rules` pins it to
+  (`display`: builtin/left/right/top/bottom/name/UUID). With fewer workspaces
+  than displays the mode falls back to per display.
+- Focusing an empty display moves the pointer there and activates Finder; a
+  hidden window taking focus then (Finder's) is ignored, so commands and new
+  windows stay on that display. New tiled windows (after the first 2 s) open on
+  the display in use, wherever their app put them: apps open windows on the
+  display of their key window, which is never the empty one.
+- `settle` moves windows after any change between displays: newly hidden ones
+  park at their new display's corner, floating ones keep their place relative
+  to the display (`carry`, also applied to a parked one's way back).
+- A display that leaves puts its workspaces on the main one, numbers kept; when
+  it returns they go back, except one the main display is showing by then, or a
+  window moved meanwhile. `ctl simulate-display-off/on <id>` (needs `--test`)
+  runs that path without unplugging anything.
+
 ## Performance: where the time goes (measured 2026-12-17, from the command's start)
 
 - Focus within one app: the app has the key window at +1 ms. Another app:
@@ -432,6 +476,15 @@ the next two points.
   every grace period, killed and started again, then unlocked. It can't
   lock the real screen. `fullscreenstartcheck.py` restarts Miter while a
   test window's fullscreen Space is showing.
+- Two displays: `globalcheck.py` (shared workspaces, a simulated unplug, a
+  restart) and `displaycheck.py` (per display) need exactly two, the second
+  on the right. Every other test runs with `mode = "per_display"`
+  (`TEST_SECTION_SETTINGS`), starts on the main display (`ctl display main`),
+  and the harness puts every display back on the workspace it showed before
+  handing back (`restore_user_daemon`): a plain `workspace 1` at clean-up
+  acts on whichever display has focus, and with the user's window on the
+  external display that was the external one. Tests that read "the
+  workspace showing" take the main display's line of the dump, not the last.
 - Tests use test windows only (`probes/helper`), on workspaces 6–10,
   never the user's windows; close them by id. They run Miter with a copy
   of the user's config (`daemon.test_config`), never writing the real one,

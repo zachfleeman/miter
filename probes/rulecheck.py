@@ -33,8 +33,9 @@ conf = conf.replace("app_rules = [", '''app_rules = [
   { app_name = "helper", title_regex = "^probe-1$", workspace = "6", focus = true },''', 1)
 conf = conf.replace("workspace_rules = []", '''workspace_rules = [
   { workspace = 7, layout = "master_stack" },
-  { workspace = "9", display = "right" },
+  { workspace = "9", layout = "scrolling" },
 ]''', 1)
+conf = daemon.set_in_section(conf, "virtual_workspaces", "mode", '"per_display"')
 open(CONF, "w").write(conf)
 
 daemon.build()
@@ -44,7 +45,7 @@ cmd = f"{TMP}/h.cmd"; open(cmd, "w").close()
 ids = []
 try:
     daemon.ctl("ffm", "off"); daemon.ctl("workspace", 1); time.sleep(0.4)
-    check("unsupported rule parts are reported", "display (each display has its own workspaces here)" in log())
+    check("unsupported rule parts are reported", 'workspace 9: layout "scrolling"' in log())
     subprocess.Popen([f"{HERE}/helper", "2", cmd], stdout=open(f"{TMP}/h.log", "w"), stderr=subprocess.STDOUT)
     wait(lambda: "READY" in open(f"{TMP}/h.log").read(), 5)
     p0, p1 = (int(x) for x in re.findall(r"WIN idx=\d+ wid=(\d+)", open(f"{TMP}/h.log").read())); ids = [p0, p1]
