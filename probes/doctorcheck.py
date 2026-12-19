@@ -77,7 +77,7 @@ end = time.time() + 8
 while time.time() < end and not os.path.exists(done): time.sleep(0.1)
 sig = open(done).read().strip() if os.path.exists(done) else "didn't run"
 check("a program Miter starts doesn't inherit SIGPIPE ignored", sig == "DEFAULT", sig)
-subprocess.run(["pkill", "-f", "--exec-host --allow-exec " + script])
+subprocess.run(["pkill", "-f", "--", "--exec-host --allow-exec " + script])
 time.sleep(0.5)
 daemon.restore_user_daemon()
 

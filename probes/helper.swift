@@ -246,6 +246,15 @@ func startCommandPoller() {
                               let y = Double(parts[3]), i < windows.count else { return }
                         windows[i].setFrameOrigin(NSPoint(x: x, y: y))
                         emit("MOVED idx=\(i) t=\(nowNS())")
+                    case "glide":   // glide <idx> <dx> <steps> <ms>: the app moves its window right in steps, on a timer
+                        guard parts.count == 5, let i = Int(parts[1]), let dx = Double(parts[2]), let steps = Int(parts[3]),
+                              let ms = Double(parts[4]), i < windows.count else { return }
+                        var k = 0
+                        Timer.scheduledTimer(withTimeInterval: ms / 1000, repeats: true) { t in
+                            k += 1
+                            windows[i].setFrameOrigin(NSPoint(x: windows[i].frame.minX + dx / Double(steps), y: windows[i].frame.minY))
+                            if k >= steps { t.invalidate(); emit("GLIDED idx=\(i) t=\(nowNS())") }
+                        }
                     case "min":
                         guard parts.count == 4, let i = Int(parts[1]), let mw = Double(parts[2]),
                               let mh = Double(parts[3]), i < windows.count else { return }

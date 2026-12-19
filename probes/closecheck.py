@@ -100,7 +100,7 @@ try:
     open(cmd2, "a").write("hide 0\n"); time.sleep(1)
     daemon.stop(); assert daemon.start(LOG), "daemon didn't restart"     # C hidden while it starts
     daemon.ctl("ffm", "off")
-    time.sleep(16)                                                        # past startup
+    time.sleep(15 * daemon.GRACE + 1)                                     # past the start-up grace
     daemon.ctl("workspace", 10); time.sleep(0.5)
     mark = len(log())
     open(cmd2, "a").write("show 0\n")

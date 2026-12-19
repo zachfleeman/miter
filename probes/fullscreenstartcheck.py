@@ -13,7 +13,7 @@ import daemon
 
 TMP = tempfile.mkdtemp(); LOG = f"{TMP}/daemon.log"
 STATE = os.path.expanduser("~/Library/Application Support/miter/state.json")
-HOLD = int(os.environ.get("AWAY_SECONDS", "75"))       # past the 60 s that saved places are kept
+HOLD = int(os.environ.get("AWAY_SECONDS", str(int(75 * daemon.GRACE) + 5)))   # past the 60 s (scaled) saved places are kept
 results = []
 def check(name, ok, detail=""):
     results.append((name, bool(ok))); print(f"  {'PASS' if ok else 'FAIL'}  {name}  {detail}", flush=True)
@@ -68,7 +68,7 @@ try:
     mark = len(log())
     t0 = time.time(); changed = None
     while time.time() - t0 < HOLD:
-        time.sleep(5)
+        time.sleep(1)
         if changed is None and saved(rest) != state0: changed = time.time() - t0
     check(f"{HOLD} s on the fullscreen Space: the desktop's saved places are as they were", changed is None, f"changed after {changed:.0f} s: {saved(rest)}" if changed else "")
     check("...and nothing was dropped from the layout", "dropped" not in log()[mark:], "\n".join(l for l in log()[mark:].splitlines() if "dropped" in l)[:300])

@@ -231,6 +231,8 @@ final class WindowManager {
     private var screenUnreliable: Bool { screenAsleep || locked || nowNS() < settleUntil }
     /// The lock screen is up (AX lists nothing then; windows haven't closed).
     private var locked = false
+    /// Apps whose unlisted windows were kept while asleep or locked (logged once per sleep).
+    private var keptAsleep = Set<pid_t>()
     nonisolated(unsafe) static var simulatedLocked = false
     /// When the screen could first be trusted in this run; nil until then (started at the lock
     /// screen or with the display asleep). The start-up grace periods count from here, and
@@ -339,6 +341,8 @@ final class WindowManager {
     // MARK: Startup
 
     func start() {
+        BorderFollower.shared.onResized = { [weak self] wid in MainActor.assumeIsolated { self?.followedResized(wid) } }
+        if WindowManager.bordersFollow, config.border { BorderFollower.shared.start() }
         displays = WindowManager.readDisplays()
         for d in displays {
             let set = newWorkspaceSet()
@@ -467,6 +471,7 @@ final class WindowManager {
         locked = false
         guard screenAsleep else { return }
         screenAsleep = false
+        keptAsleep = []
         settleUntil = nowNS() + 3_000_000_000
         if trustedAt == nil, !noDesktop { trustedAt = settleUntil }      // (else: when a desktop shows)
         // Rescan once things settle.
@@ -553,6 +558,9 @@ final class WindowManager {
             // Asleep or at the lock screen, AX and the WindowServer can both list nothing: nothing closed.
             let glitched = self.screenAsleep || self.locked ? Set(unlisted)
                 : Set(unlisted).intersection(self.screenUnreliable ? WindowManager.existingWindowIDs() : onScreen)
+            if self.screenAsleep || self.locked, !unlisted.isEmpty, self.keptAsleep.insert(pid).inserted {
+                self.log("  \(worker.name): \(unlisted.count) window(s) not listed while \(self.locked ? "locked" : "asleep"): kept (session locked \(self.sessionLocked))")
+            }
             let keep = glitched.union(stuck.subtracting(vanished))
             self.sync(worker: worker, found: hidden ? [] : found, keep: keep)
             // At the lock screen, or with another Space showing, it lists nothing: that doesn't count.
@@ -585,12 +593,19 @@ final class WindowManager {
     /// Windows that left during this run. If they reappear they're new windows,
     /// not put back in their saved place.
     private var leftThisRun = Set<WindowID>()
-    private static let startupGrace: UInt64 = 15_000_000_000
+    /// Tests (`--test --grace-scale 0.25`) run the start-up waits shorter: the same logic, less waiting.
+    static let graceScale: Double = {
+        let a = CommandLine.arguments
+        guard a.contains("--test"), let i = a.firstIndex(of: "--grace-scale"), i + 1 < a.count,
+              let v = Double(a[i + 1]), v > 0, v <= 1 else { return 1 }
+        return v
+    }()
+    private static let startupGrace = UInt64(15e9 * graceScale)
     private var starting: Bool { sinceTrusted.map { $0 < WindowManager.startupGrace } ?? true }
     /// Apps whose windows have been listed since start. One that's busy at start (Xcode
     /// opening a project) keeps its saved places until it answers, up to a minute.
     private var scannedSinceStart = Set<pid_t>()
-    private static let restoreGrace: UInt64 = 60_000_000_000
+    private static let restoreGrace = UInt64(60e9 * graceScale)
     private func stillRestoring(_ pid: pid_t) -> Bool {
         starting || (!scannedSinceStart.contains(pid) && (sinceTrusted ?? 0) < WindowManager.restoreGrace)
     }
@@ -1480,8 +1495,8 @@ final class WindowManager {
               let now = SkyLight.bounds(f) else { return }
         guard abs(now.minX - drawn.minX) > 1 || abs(now.minY - drawn.minY) > 1
                 || abs(now.width - drawn.width) > 1 || abs(now.height - drawn.height) > 1 else { return }
-        borderDragHold = f
-        if borderFadedFor != f { border.fadeOut(); borderFadedFor = f }
+        _ = border
+        borderDragStarts(f, now: now)
     }
 
     /// Left button released: settle drags (resized → move dividers; moved → swap
@@ -1494,6 +1509,7 @@ final class WindowManager {
             shown[held] = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)   // where it was dropped
         }
         borderDragHold = nil
+        dragFollowed = false
         defer { if released { updateBorder() } }
         // A drag that began and ended while its tile was still being placed wasn't taken for
         // one: once the tile has rested, its app is looked at again (a tile off its place is
@@ -1962,6 +1978,7 @@ final class WindowManager {
             inactiveBorders = [:]
             border?.close()                          // one border window, never two
             border = makeBorder()
+            if config.border, WindowManager.bordersFollow { BorderFollower.shared.start() }
             borderFadedFor = nil
             updateBorder()
         }
@@ -2601,7 +2618,7 @@ final class WindowManager {
 
     /// Drops restored tiles whose windows aren't on screen; rechecks the rest later.
     private func pruneRestored(_ expected: Set<WindowID>, tries: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4 * WindowManager.graceScale) { [weak self] in
             guard let self else { return }
             // Not while the screen can't be trusted: nothing is listed then.
             if self.screenUnreliable || self.trustedAt == nil { self.pruneRestored(expected, tries: tries); return }
@@ -2788,10 +2805,12 @@ final class WindowManager {
         borderPending = false
         guard let border else { return }
         guard let f = focused, borderShows(f), !NSApp.isActive else {
-            borderFadedFor = nil; border.show(around: nil); updateInactiveBorders(); return
+            borderFadedFor = nil; border.show(around: nil); followBorder(nil, around: nil); updateInactiveBorders(); return
         }
+        if borderDragHold == f, dragFollowed { updateInactiveBorders(); return }     // the follower has it
         if anims[f] != nil || borderDragHold == f {
             if borderFadedFor != f { border.fadeOut(); borderFadedFor = f }
+            followBorder(nil, around: nil)
             updateInactiveBorders()
             return
         }
@@ -2807,6 +2826,7 @@ final class WindowManager {
         } else {
             border.show(around: frame, holes: holes, corner: corner)
         }
+        followBorder(f, around: frame)
         borderFadedFor = nil
         refreshBorderHoles()          // follow the order as the focus change lands
         updateInactiveBorders()
@@ -2968,6 +2988,39 @@ final class WindowManager {
     private var orderedOver: [WindowID: [WindowID]] = [:]
     /// Off: borders above all normal windows, with cut-outs (`--border-cutouts`, the way before).
     static let bordersOrdered = !CommandLine.arguments.contains("--border-cutouts")
+    /// The border follows its window's moves on WindowServer events (BorderFollower); off with
+    /// --border-no-follow (for comparisons).
+    static let bordersFollow = bordersOrdered && !CommandLine.arguments.contains("--border-no-follow")
+    /// A drag the border follows instead of fading out (a move: the follower keeps up).
+    private var dragFollowed = false
+
+    /// The follower takes the focused window's moves while its border shows; nothing otherwise.
+    private func followBorder(_ f: WindowID?, around frame: CGRect?) {
+        guard WindowManager.bordersFollow, let border else { return }
+        if let f, let frame { BorderFollower.shared.follow(f, ring: border.windowID, inset: border.ringWidth, size: frame.size) }
+        else { BorderFollower.shared.follow(0, ring: 0, inset: 0, size: .zero) }
+    }
+
+    /// The followed window changed size: a drag the border was following becomes one it fades out of.
+    private func followedResized(_ wid: WindowID) {
+        followBorder(nil, around: nil)
+        guard wid == focused, borderDragHold == wid, let border else { return }
+        dragFollowed = false
+        if borderFadedFor != wid { border.fadeOut(); borderFadedFor = wid }
+    }
+
+    /// A drag of the focused window starts: followed if it's a move the follower has, else faded.
+    private func borderDragStarts(_ wid: WindowID, now: CGRect?) {
+        borderDragHold = wid
+        guard wid == focused, let border else { return }
+        if let now, let drawn = borderDrawnAt, abs(now.width - drawn.width) <= 1, abs(now.height - drawn.height) <= 1,
+           BorderFollower.shared.isFollowing(wid) {
+            dragFollowed = true
+            return
+        }
+        dragFollowed = false
+        if borderFadedFor != wid { border.fadeOut(); borderFadedFor = wid }
+    }
 
     // MARK: Inactive borders
 
@@ -3175,6 +3228,7 @@ final class WindowManager {
             p("inactive borders: " + inactiveBorders.keys.sorted().map { "\($0) \(inactiveBorders[$0]!.debugSummary.replacingOccurrences(of: "border: ", with: ""))" }.joined(separator: " | "))
         }
         p(Hotkeys.deliverySummary)
+        if WindowManager.bordersFollow { p("border follower: \(BorderFollower.shared.summary)") }
         if let statusBar { p("menu bar: \(statusBar.summary)") }
         let problems = workspaceMap().problems
         p("workspaces: " + (global ? "shared across displays" : "each display its own")
@@ -3312,10 +3366,7 @@ final class WindowManager {
             // A button that happens to be down while a layout moves tiles isn't a drag.
             if !m.floating, !dragging.contains(wid), movedByUs(wid) { return }
             // The border steps aside until mouse-up.
-            if borderDragHold != wid {
-                borderDragHold = wid
-                if wid == focused, borderFadedFor != wid { border?.fadeOut(); borderFadedFor = wid }
-            }
+            if borderDragHold != wid { borderDragStarts(wid, now: wid == focused ? SkyLight.bounds(wid) : nil) }
             guard !m.floating, lastFrames[wid] != nil else { return }
             if dragging.insert(wid).inserted {
                 anims[wid] = nil

@@ -65,8 +65,24 @@ symbol and a 0 return don't mean the call worked.
   focused-window notification: that rechecks the order as well.
   `--border-cutouts` is the way before (level normal+1, windows in front
   cut out of the ring); no test covers it any more, and the login item
-  doesn't pass it. The border fades out
-  while windows animate or are dragged (another process can't keep pace).
+  doesn't pass it. **Moves are followed in the same frame**
+  (`BorderFollower`): WindowServer "moved" events (806) for the focused
+  window arrive on a second connection read on a thread of its own
+  (`SLSNewConnection`, its event port as a run-loop source,
+  `SLSRegisterConnectionNotifyProc`, `SLSRequestNotificationsForWindows`
+  with that one window), 5-11 ms after the app's change whatever main is
+  doing, and the border window (ours) is moved there with a SkyLight
+  transaction (`SLSTransactionMoveWindowWithGroup` + commit), which lands
+  with the window: 0.2 ms behind it (median) as another process reads both,
+  for a window moving itself and one dragged, border on throughout
+  (`probes/followcheck.py`; without it: one catch-up in 40 steps, ~32 ms
+  late, and faded out for the drag). AppKit's setFrame from the same
+  callback was a frame late in a third to half of the steps (Fable's
+  probes, research/06-fable). AppKit's idea of the frame goes stale after a
+  raw move: the next placement sets it whatever it says. A size change isn't
+  followed (a scaled ring distorts and handing it back to AppKit at rest
+  wasn't solved): the border fades out while windows animate or are resized,
+  and for a drag that turns into a resize. `--border-no-follow` turns it off.
   It goes around the window's real frame, which isn't always its tile
   (next section); a floating window that moves by itself is followed (its
   frame is read on `listQueue` 30 and 150 ms after the last move
@@ -164,9 +180,11 @@ symbol and a 0 return don't mean the call worked.
   yet; measured 2026-12-18 with test windows, SIP on):
   `SLSRegisterNotifyProc(proc, event, ctx)` after
   `SLSRequestNotificationsForWindows(cid, wids, n)` (asked again for new
-  windows) delivers 806 moved, 807 resized, 808 reordered, 815 ordered
-  in, 816 ordered out, 811 level, 1508 front app changed, with the window
-  id first in the data. They come only while `NSApp.run()` runs the event
+  windows) delivers 806 moved, 807 resized, 808 reordered (a level change
+  too), 815 ordered in, 816 ordered out, 804 closed, 811 window created,
+  1508 front app changed, with the window id first in the data. Names for
+  157 event numbers come from SkyLight's `WSLogStringForNotifyType`
+  (research/06-fable/notify_named.txt). They come only while `NSApp.run()` runs the event
   loop: pumping the run loop, or draining `SLSGetEventPort` by hand, gets
   nothing (why an earlier probe saw none). A move, a raise with no
   activation and a show arrive 10-18 ms after the app made them; 816
@@ -374,7 +392,22 @@ workspace key acted on the display in use: nothing reached the external one.
   app); a key 8 ms after a switch waits the same, and so does one 20 or
   30 ms after a focus or switch key, where the order call falls (median
   0.2–0.6 ms, p90 1.2–3.7, max 5.1 in both; 30 pairs × 2 runs each).
-- No SkyLight write reaches another app's window, in any form tried: tags,
+- **Another app's window can leave the screen through WindowManager's
+  "bridged operations"** (macOS 26+; checked 2026-12-19 on a test window,
+  from a process that doesn't own it, SIP on): `SLSSpaceCreate(cid, 1, 0)`
+  for a Space of our own, then an `SLSBridgedSpaceAddWindowsAndRemoveFromSpacesOperation`
+  (`initWithSpaceID:windows:options:`, options 7) handed to the file-static
+  `SLSPerformAsynchronousBridgedWindowManagementOperation` (found by name in
+  SkyLight's symbol table, as yabai 7.1.25 does): off the on-screen list and
+  on no Space 2.7 ms later, frame untouched, AX still listing it; the same
+  operation back to Space 1 returns it in 1.3 ms. When the caller is killed
+  (SIGKILL) during the hold the window comes back by itself. The plain
+  `SLSSpaceAddWindowsAndRemoveFromSpaces` is still refused (-1342177280).
+  Not yet known: whether a frame set while hidden lands, what activating the
+  app does, many windows at once, sheets/tabs/dialogs, a lock and wake.
+  Not used yet: workspaces still park in a corner. Probes and notes:
+  research/06-fable (`foreign_space.py`).
+- Other SkyLight writes reach no other app's window, in any form tried: tags,
   level, sublevel, alpha, transform, order, move (plain and in
   transactions); adding one to a Space of our own fails; movement and
   ordering groups with a foreign parent do nothing. `SLSDisableUpdate` is
@@ -443,8 +476,19 @@ workspace key acted on the display in use: nothing reached the external one.
 
 ## Testing
 
-- `swift test` (LayoutCore, ConfigText); `caffeinate -di python3
-  probes/regress.py` and `probes/*check.py` end to end.
+- `swift test` (LayoutCore, ConfigText); end to end, `python3
+  probes/suite.py quick` (the everyday set, ~4 min) or `full` (every test,
+  for releases), or names. It builds once, keeps the display awake, stops
+  at a locked screen, stops the user's Miter once and puts it back once at
+  the end (a test's own clean-up only stops its test copy, `MITER_SUITE`),
+  prints one line per test with its time, and checks the user's windows
+  are where they were. A single test still runs on its own (`python3
+  probes/closecheck.py`) and puts the user's Miter back itself.
+- Test copies run Miter's start-up grace periods (15 s, 60 s, the 4 s prune
+  tries) at a quarter (`--grace-scale`, test-only; `daemon.GRACE`,
+  `MITER_GRACE_SCALE=1` for real time): the tests that wait them out
+  (lockstartcheck, fullscreenstartcheck, closecheck, slowappcheck) scale
+  their waits by it.
 - Borders are checked in the window order as the test process reads it
   (`wmtool stack`, `daemon.border_of`/`border_right`), not by Miter's word.
   `wmtool list` leaves Miter's own windows out.

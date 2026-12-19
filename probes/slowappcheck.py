@@ -1,5 +1,5 @@
 """Startup with a busy app: a window on a hidden workspace whose app doesn't
-answer for 20 s after Miter starts (past the 15 s startup grace) keeps its
+answer until past the startup grace (15 s, scaled by daemon.GRACE in tests) keeps its
 workspace when the app answers. Also: Cmd+Tab reaches Miter's binding (next
 workspace) before the system's app switcher. Test windows only.
 Run under `caffeinate -di`.
@@ -38,10 +38,10 @@ try:
     wait(lambda: re.search(rf"\+ window {w} ", log()) is not None, 5)
     daemon.ctl("workspace", 8); time.sleep(1.0)                          # w hidden on 9; state saved
     daemon.stop()
-    open(cmd, "a").write("freeze 20\n"); time.sleep(0.5)                 # busy through the restart
+    open(cmd, "a").write(f"freeze {20 * daemon.GRACE + 1:.1f}\n"); time.sleep(0.5)   # busy past the start-up grace
     assert daemon.start(LOG, workspace=None), "daemon didn't restart"
     t0 = time.time()
-    wait(lambda: re.search(rf"\+ window {w} ", log().split("Miter running")[-1]) is not None, 35)
+    wait(lambda: re.search(rf"\+ window {w} ", log().split("Miter running")[-1]) is not None, 35 * daemon.GRACE + 5)
     tail = log().split("Miter running")[-1]
     m = re.search(rf"\+ window {w} [^\n]*", tail)
     check("busy app: its window was picked up once it answered", m is not None, f"after {time.time() - t0:.0f} s")

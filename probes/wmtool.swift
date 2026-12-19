@@ -123,6 +123,36 @@ case "orderwatch":   // orderwatch <ms> <a> <b>: polls the window order; prints 
         usleep(1000)
     }
 
+case "ringlag":   // ringlag <ms> <window> <ring> <inset>: samples both windows' WindowServer bounds; for
+    // each change of the window, how long until the ring sat <inset> px outside it again (ms), and
+    // whether the ring was visible (alpha) then. Prints "LAG <ms> <alpha>" per change, "MISSED" if never.
+    typealias MainConnFn = @convention(c) () -> Int32
+    typealias BoundsFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<CGRect>) -> Int32
+    let sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+    let cid = unsafeBitCast(dlsym(sl, "SLSMainConnectionID")!, to: MainConnFn.self)()
+    let getBounds = unsafeBitCast(dlsym(sl, "SLSGetWindowBounds")!, to: BoundsFn.self)
+    let end = nowMS() + n[0]
+    let (w, ring, inset) = (UInt32(n[1]), UInt32(n[2]), n[3])
+    func b(_ id: UInt32) -> CGRect { var r = CGRect.zero; return getBounds(cid, id, &r) == 0 ? r : .null }
+    func alpha() -> Double {
+        windowList([.optionAll]).first { ($0[kCGWindowNumber as String] as? UInt32) == ring }?[kCGWindowAlpha as String] as? Double ?? -1
+    }
+    var last = b(w), pending: (t: Double, r: CGRect)? = nil
+    while nowMS() < end {
+        let cur = b(w)
+        if cur != last {
+            if pending != nil { print("MISSED"); fflush(stdout) }   // moved again before the ring caught up
+            pending = (nowMS(), cur); last = cur
+        }
+        if let p = pending {
+            let r = b(ring)
+            if abs(r.minX + inset - p.r.minX) < 1, abs(r.minY + inset - p.r.minY) < 1 {
+                print(String(format: "LAG %.3f %.2f", nowMS() - p.t, alpha())); fflush(stdout); pending = nil
+            }
+        }
+    }
+    if pending != nil { print("MISSED") }
+
 case "owned":   // owned <pid>: that app's on-screen windows on every layer: wid layer alpha x y w h
     for w in windowList([.optionOnScreenOnly]) where (w[kCGWindowOwnerPID as String] as? Int) == Int(args[1])! {
         let b = bounds(w)

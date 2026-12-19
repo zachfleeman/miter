@@ -59,6 +59,9 @@ final class Border {
         return (CGPoint(x: 0.5 - dx, y: 0.5 - dy), CGPoint(x: 0.5 + dx, y: 0.5 + dy))
     }
 
+    /// The ring's width (it sits this far outside the window).
+    var ringWidth: CGFloat { width }
+
     /// Our window's id.
     var windowID: CGWindowID { CGWindowID(window.windowNumber) }
 
@@ -162,11 +165,13 @@ final class Border {
         let outer = frame.insetBy(dx: -width, dy: -width)
         let appKit = NSRect(x: outer.minX, y: primaryHeight - outer.maxY, width: outer.width, height: outer.height)
         let relevant = holes.filter { $0.intersects(outer) }
-        guard window.frame != appKit || relevant != placedHoles else { return }
+        // Moved by the follower since: AppKit's frame says otherwise, set it whatever it says.
+        let stale = BorderFollower.shared.takeStale()
+        guard stale || window.frame != appKit || relevant != placedHoles else { return }
         placed = frame; placedHoles = relevant
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if window.frame != appKit { window.setFrame(appKit, display: false) }
+        if stale || window.frame != appKit { window.setFrame(appKit, display: false) }
         let bounds = CGRect(origin: .zero, size: appKit.size)
         gradient.frame = bounds
         // The ring's centre line is half a width outside the window: its radius is the window's plus that.

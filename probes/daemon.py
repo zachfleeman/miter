@@ -15,7 +15,16 @@ WM = f"{HERE}/wmtool"
 USER_LOG = os.path.expanduser("~/Library/Logs/miter.log")
 
 
+# Test copies run Miter's start-up grace periods at this fraction (`--grace-scale`): the same
+# logic, a quarter of the waiting. Tests that wait them out scale their waits by it.
+GRACE = float(os.environ.get("MITER_GRACE_SCALE", "0.25"))
+# Set by probes/suite.py: built once for the run, and the user's Miter put back once at its end.
+SUITE = os.environ.get("MITER_SUITE") == "1"
+
+
 def build():
+    if os.environ.get("MITER_PREBUILT") == "1":
+        return
     subprocess.run([f"{ROOT}/scripts/bundle.sh"], check=True, capture_output=True)
     subprocess.run(["make", "-s", "-C", HERE, "helper", "wmtool", "bordertool"], check=True)
 
@@ -110,7 +119,7 @@ def start(log, verbose=True, timeout=6, extra=(), allow_wmtool=True, workspace=T
         extra = list(extra) + ["--config", test_config(log, {**TEST_SETTINGS, **(settings or {})}, sections)]
     args = ["open", "-n", APP, "--args", "--log", log] + (["--verbose"] if verbose else []) + list(extra)
     if allow_wmtool:
-        args += ["--allow-exec", WM, "--test"]
+        args += ["--allow-exec", WM, "--test", "--grace-scale", str(GRACE)]
     global _restored
     _restored = False
     atexit.register(_restore_on_exit)          # even if the script dies early
@@ -221,6 +230,8 @@ def restore_user_daemon():
             ctl("workspace", ws); time.sleep(0.3)
         ctl("display", "main"); time.sleep(0.2)
     stop(check=False)
+    if SUITE:
+        return          # probes/suite.py puts the user's Miter back once, when the run ends
     if os.path.exists(AGENT):
         subprocess.run([BIN, "service", "start"], capture_output=True)
         end = time.time() + 6

@@ -16,7 +16,8 @@ import daemon
 
 TMP = tempfile.mkdtemp(); LOG = f"{TMP}/daemon.log"
 STATE = os.path.expanduser("~/Library/Application Support/miter/state.json")
-HOLD = int(os.environ.get("LOCK_SECONDS", "100"))      # past the 60 s of saved places and the 32 s of prune tries
+# Past the 60 s of saved places and the 32 s of prune tries (both scaled by daemon.GRACE).
+HOLD = int(os.environ.get("LOCK_SECONDS", str(int(100 * daemon.GRACE) + 5)))
 results = []
 def check(name, ok, detail=""):
     results.append((name, bool(ok))); print(f"  {'PASS' if ok else 'FAIL'}  {name}  {detail}", flush=True)
@@ -93,7 +94,7 @@ try:
     mark = len(log())
     t0 = time.time(); changed = None
     while time.time() - t0 < HOLD:
-        time.sleep(5)
+        time.sleep(1)
         if changed is None and open(STATE, "rb").read() != on_disk:
             now = saved(mine)
             changed = f"after {time.time() - t0:.0f} s: " + (", ".join(n for n, x, y in zip(("windows", "active", "layouts"), now, kept) if x != y) or "other keys")
@@ -103,7 +104,7 @@ try:
 
     # 2. Killed and started again during the same lock, this time with nothing on screen either.
     lock_and_restart("--start-dark", kill=True)
-    time.sleep(45)
+    time.sleep(45 * daemon.GRACE + 2)
     check("a second start during the lock (on-screen list empty too): still not written", open(STATE, "rb").read() == on_disk, f"{saved(mine)[0]}")
 
     # 3. Unlock: wake comes first, as on a real Mac.
@@ -113,8 +114,8 @@ try:
     same = wait(lambda: layout(mine) == (before, floating), 10)
     after, floating2 = layout(mine)
     check("unlocked: every window is where it was (tiles and sizes, hidden workspace, floating)", same, f"\n    before {before} {floating}\n    after  {after} {floating2}")
-    time.sleep(45)                                    # past the prune of restored tiles
-    check("...and still is 45 s later", layout(mine) == (before, floating), f"{layout(mine)}")
+    time.sleep(45 * daemon.GRACE + 2)                 # past the prune of restored tiles
+    check("...and still is after the prune of restored tiles", layout(mine) == (before, floating), f"{layout(mine)}")
     check("...and the state saved now has the same places", saved(mine)[0] == kept[0], f"{saved(mine)[0]}")
 finally:
     for cmd in cmds: open(cmd, "a").write("axshow\n")

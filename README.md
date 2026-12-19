@@ -163,18 +163,20 @@ for that program (otherwise any local program could run things with miter's
 Accessibility permission); `exec` bindings in the config are unaffected.
 
 ## Tests
-    swift test                         # layout core
-    caffeinate -di python3 probes/regress.py   # the app, end to end (test windows only)
+    swift test                           # layout core and config editor
+    python3 probes/suite.py quick        # the app end to end, everyday set (~4 min)
+    python3 probes/suite.py full         # every end-to-end test (releases)
+    python3 probes/suite.py closecheck   # one or more by name
 
-Also in `probes/`: `bordercheck`, `closecheck`, `dialogcheck`, `displaycheck`
-(two displays), `dropcheck` (guided display unplug), `floatcheck`,
-`fullscreencheck`, `holecheck`, `launchcheck`, `restartcheck`, `rulecheck`,
-`samefocuscheck`, `floatkeycheck`, `holeoffcheck`, `newfloatcheck`, `settingscheck`, `firstruncheck`, `menubarcheck`, `inactivecheck`, `securitycheck`, `sleepcheck`, `axglitchcheck`, and `bench` (Miter only). They build and run
-build/Miter.app on empty workspaces (9; regress uses 8–10), so the user's
-windows are never moved, and put the login item back when done. Input is
-posted through the app (`probes/daemon.py`; Claude Code's own process isn't
-Accessibility-trusted). `MITER_APP=<path>` runs another build, e.g. to bisect.
-Keep the display awake: `caffeinate -di`.
+The tests run build/Miter.app on test windows and empty workspaces (6–10), so
+the user's windows are never moved; the suite stops the running Miter once,
+puts the login item back at the end and checks the user's windows are where
+they were. It keeps the display awake and stops at a locked screen. Tests that
+need two displays (`globalcheck`, `displaycheck`) run only with two;
+`dropcheck` (a person unplugs a display) only when named. Input is posted
+through the app (`probes/daemon.py`; Claude Code's own process isn't
+Accessibility-trusted). `MITER_APP=<path>` runs another build, e.g. to bisect;
+`MITER_TEST_MODE=global` runs the suite with shared workspaces.
 
 ## Not yet
 Unplugging a display mid-session (the return path) hasn't been tested.
