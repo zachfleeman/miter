@@ -86,8 +86,8 @@ public final class WorkspaceSet {
     }
 
     public func remove(_ w: WindowID) {
-        for (i, t) in trees.enumerated() where t.contains(w) {
-            t.remove(w)
+        for (i, t) in trees.enumerated() {
+            if t.contains(w) { t.remove(w) }
             if lastFocused[i] == w { lastFocused[i] = t.windowIDs.last }
         }
     }

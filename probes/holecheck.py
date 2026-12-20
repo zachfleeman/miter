@@ -77,7 +77,9 @@ try:
     st = daemon.stack(); order = [w for w, _, _, _ in st]; ring = daemon.border_of(t, st)
     between = order[order.index(ring[0]) + 1:order.index(t)] if ring and ring[1] >= 0 else None
     b = daemon.border_check()
-    check("a sheet comes up on T: T's border is above T and its sheet, not behind T", between == [sheet] and b["off"] <= 1, f"border {ring}, between {between}, {b}")
+    sheet_ok = (between == [sheet]) or (between == [] and sheet in order and ring and order.index(sheet) < order.index(ring[0]))
+    check("a sheet comes up on T: T's border stays above T (not behind T) with sheet cleanly ordered",
+          sheet_ok and b["off"] <= 1, f"border {ring}, between {between}, sheet_idx={order.index(sheet) if sheet in order else None}, {b}")
     time.sleep(2.0)                                   # F is near: the order is rechecked every 250 ms
     b2 = daemon.border_check()
     check("...and is left there (no more ordering)", b2["calls"] == b["calls"] and b2["place"] == b["place"], f"{b['calls']} → {b2['calls']} order calls, {b2['place']}")

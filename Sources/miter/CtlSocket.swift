@@ -64,10 +64,22 @@ enum CtlSocket {
             setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             var data = Data()
             var buf = [UInt8](repeating: 0, count: 4096)
-            while data.count < 65_536 {
+            var readFailed = false
+            while data.count <= 65_536 {
                 let n = read(conn, &buf, buf.count)
-                if n <= 0 { break }
+                if n == 0 { break }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    readFailed = true
+                    break
+                }
                 data.append(buf, count: n)
+            }
+            guard !readFailed else { return }
+            if data.count > 65_536 {
+                let msg = Array("refused: payload too large\n".utf8)
+                _ = msg.withUnsafeBufferPointer { write(conn, $0.baseAddress, $0.count) }
+                return
             }
             guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }   // empty: otherRunning's probe
             let reply = DispatchQueue.main.sync { MainActor.assumeIsolated { handle(text) } }
@@ -75,7 +87,8 @@ enum CtlSocket {
             var sent = 0
             while sent < bytes.count {
                 let n = bytes[sent...].withUnsafeBufferPointer { write(conn, $0.baseAddress, $0.count) }
-                if n <= 0 { break }
+                if n < 0 { if errno == EINTR { continue }; break }
+                if n == 0 { break }
                 sent += n
             }
         }
@@ -93,7 +106,13 @@ enum CtlSocket {
         guard let fd = connected() else { return nil }
         defer { close(fd) }
         let bytes = Array(text.utf8)
-        guard write(fd, bytes, bytes.count) == bytes.count else { return nil }
+        var sent = 0
+        while sent < bytes.count {
+            let n = bytes[sent...].withUnsafeBufferPointer { write(fd, $0.baseAddress, $0.count) }
+            if n < 0 { if errno == EINTR { continue }; return nil }
+            if n == 0 { return nil }
+            sent += n
+        }
         shutdown(fd, SHUT_WR)
         var tv = timeval(tv_sec: 5, tv_usec: 0)          // a stuck daemon mustn't hang the terminal
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -101,8 +120,8 @@ enum CtlSocket {
         silence = noAnswer
         while true {                                     // until the daemon closes
             let n = read(fd, &buf, buf.count)
-            if n == 0 { silence = wentAway }             // closed with nothing said: it exited or crashed
-            if n <= 0 { break }
+            if n < 0 { if errno == EINTR { continue }; break }
+            if n == 0 { silence = wentAway; break }      // closed with nothing said: it exited or crashed
             reply.append(buf, count: n)
         }
         return String(decoding: reply, as: UTF8.self)

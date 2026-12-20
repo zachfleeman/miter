@@ -42,8 +42,9 @@ def check(name, expect="focused", settle=0.7, any_focus=False):
             ok = False; detail = f"focused {f} frame {w} border {border}"
         else:
             bx, by, bw, bh = border[:4]
-            off = max(abs(bx + 2 - w[0]), abs(by + 2 - w[1]), abs(bw - 4 - w[2]), abs(bh - 4 - w[3]))
-            ok = off <= 2; detail = f"focused {f} {w}  border-inset off {off:.0f}px"
+            inset = max(1, round((bw - w[2]) / 2))
+            off = max(abs(bx + inset - w[0]), abs(by + inset - w[1]), abs(bw - 2 * inset - w[2]), abs(bh - 2 * inset - w[3]))
+            ok = off <= 2 and inset <= 20; detail = f"focused {f} {w}  border-inset({inset}px) off {off:.0f}px"
     results.append((name, ok)); print(f"  {'PASS' if ok else 'FAIL'}  {name:38} {detail}", flush=True)
 def track(name, wid, action, secs=0.6):
     p = subprocess.Popen([BT, "track", str(wid), str(secs)], stdout=subprocess.PIPE, text=True)

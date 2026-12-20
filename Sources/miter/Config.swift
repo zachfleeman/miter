@@ -47,12 +47,19 @@ struct Config {
     var borderColors = [HexColor(r: 0x33 / 255.0, g: 0xcc / 255.0, b: 1, a: 0xee / 255.0),
                         HexColor(r: 0, g: 1, b: 0x99 / 255.0, a: 0xee / 255.0)]
     var borderAngle = 45.0
+    /// Optional pure-GPU outer glow on the active border (`CALayer` shadow, zero extra windows).
+    var borderGlowRadius = 0.0
+    var borderGlowOpacity = 0.45
     /// Border on the other windows.
     var inactiveBorder = false
     var inactiveColors = [HexColor(r: 0x59 / 255.0, g: 0x59 / 255.0, b: 0x59 / 255.0, a: 0xaa / 255.0)]
-    /// The window animation's curve: a preset name or [x1, y1, x2, y2].
+    /// Subtle dark squircle overlay dimming unfocused visible tiles (0.0 = off, e.g. 0.12).
+    var dimInactive = 0.0
+    /// The window animation's curve: a preset name, `"spring"`, `"spring_smooth"`, `"spring_bouncy"`,
+    /// or `[x1, y1, x2, y2]`.
     var animationCurveName = "ease_out_quint"
     var animationCurve = CubicBezier.easeOutQuint
+    var animationSpring: Spring? = nil
     /// Initial master width for master-stack.
     var masterRatio = 0.55
     /// Menu bar: workspaces 1…N always shown (0: only those with windows).
@@ -85,7 +92,30 @@ struct Config {
     var hotReload = true          // reload when the file changes
     /// Hidden workspaces' windows go to a Space of Miter's own instead of a display corner
     /// (SpaceHider; macOS 26+). Read at start.
-    var hideInSpace = false
+    var hideInSpace = true
+    /// Pin showing floating windows above all tiles (and strictly below the menu bar) using a
+    /// level-1 private Space (macOS 26+). Zero focus-hopping.
+    var floatingOnTop = true
+    /// Opt-in: hard-clip self-resizing tiles (e.g. Zoom) to their exact tile rect in the WindowServer
+    /// compositor (`SLSTransactionSetSpaceShape`) so they never overflow onto neighboring tiles.
+    /// Off by default so active tiles stay natively on Desktop Space 1 (`isOnActiveSpace` / app menus).
+    var clipSelfResizing = false
+    /// Opt-in: give every workspace its own compositor Space switched atomically in ~0.33 ms via
+    /// `SLSTransactionHideSpace` + `ShowSpace` (auto-enabled when `workspace_transition != "none"`).
+    /// Off by default so active tiles stay on Desktop Space 1 (`isOnActiveSpace` / Chromium menus).
+    var workspaceSpaces = false
+    /// GPU workspace transition style when `workspace_spaces` is active (`none`, `fade`, `slide`, `slidefade`).
+    enum WorkspaceTransition: String, CaseIterable { case none, fade, slide, slidefade }
+    var workspaceTransition: WorkspaceTransition = .none
+    /// Translation-only GPU moves (`sx = sy = 1`, zero text stretch) for swaps and equal-size moves,
+    /// with the focused border in the same Space (0.000 ms hardware lockstep).
+    var gpuTranslations = true
+    /// 120 Hz GPU slide+fade for the scratchpad on a dedicated level-2 private Space.
+    var scratchpadAnimation = true
+    /// Opt-in: 115 ms uniform GPU pop-out (`scale 1.0 → 0.94`, `alpha 1 → 0`) on `Meta+W` close.
+    /// Off by default so closes are instant and confirmation modals (e.g. Zoom End Meeting) never
+    /// cause the window to vanish and snap back (enabled by `--hyprland`).
+    var closeAnimation = false
 
     /// ~/.config/miter/config.toml, or the legacy ~/.config/macwm one if only it exists.
     static let defaultPath: String = {
@@ -132,6 +162,23 @@ struct Config {
                 c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
             case ("settings", "hide_in_space"):
                 c.hideInSpace = value.bool ?? c.hideInSpace
+            case ("settings", "floating_on_top"):
+                c.floatingOnTop = value.bool ?? c.floatingOnTop
+            case ("settings", "clip_self_resizing"):
+                c.clipSelfResizing = value.bool ?? c.clipSelfResizing
+            case ("settings", "workspace_spaces"):
+                c.workspaceSpaces = value.bool ?? c.workspaceSpaces
+            case ("settings", "workspace_transition"):
+                if let t = value.string.flatMap(WorkspaceTransition.init) { c.workspaceTransition = t }
+                else { c.unsupported.append("workspace_transition = \(describe(value))") }
+            case ("settings", "gpu_translations"):
+                c.gpuTranslations = value.bool ?? c.gpuTranslations
+            case ("settings", "scratchpad_animation"):
+                c.scratchpadAnimation = value.bool ?? c.scratchpadAnimation
+            case ("settings", "close_animation"):
+                c.closeAnimation = value.bool ?? c.closeAnimation
+            case ("settings", "dim_inactive"):
+                if let n = value.number { c.dimInactive = min(0.6, max(0.0, n)) }
             case ("settings", "hot_reload"):
                 c.hotReload = value.bool ?? c.hotReload
             case ("virtual_workspaces", "default_workspace_count"):
@@ -165,11 +212,19 @@ struct Config {
                 if !colors.isEmpty { c.inactiveColors = colors } else { c.unsupported.append("border inactive_colors: \(describe(value))") }
             case ("settings.border", "angle"):
                 c.borderAngle = value.number ?? c.borderAngle
+            case ("settings.border", "glow_radius"):
+                if let n = value.number { c.borderGlowRadius = min(20.0, max(0.0, n)) }
+            case ("settings.border", "glow_opacity"):
+                if let n = value.number { c.borderGlowOpacity = min(1.0, max(0.0, n)) }
             case ("settings", "animation_curve"):
-                if let name = value.string, let p = CubicBezier.presets.first(where: { $0.name == name }) {
-                    c.animationCurveName = name; c.animationCurve = p.curve
+                if let name = value.string, name == "spring" || name == "spring_smooth" || name == "spring_bouncy" {
+                    c.animationCurveName = name
+                    c.animationSpring = name == "spring_bouncy" ? .bouncy : (name == "spring_smooth" ? .smooth : .snappy)
+                    c.animationCurve = name == "spring_bouncy" ? CubicBezier(0.34, 1.56, 0.64, 1) : .easeOutQuint
+                } else if let name = value.string, let p = CubicBezier.presets.first(where: { $0.name == name }) {
+                    c.animationCurveName = name; c.animationCurve = p.curve; c.animationSpring = nil
                 } else if let a = value.array?.compactMap(\.number), a.count == 4 {
-                    c.animationCurveName = "custom"; c.animationCurve = CubicBezier(a[0], a[1], a[2], a[3])
+                    c.animationCurveName = "custom"; c.animationCurve = CubicBezier(a[0], a[1], a[2], a[3]); c.animationSpring = nil
                 } else {
                     c.unsupported.append("animation_curve = \(describe(value))")
                 }
@@ -178,11 +233,11 @@ struct Config {
             case ("settings.layout", "master_ratio"):
                 c.masterRatio = min(0.9, max(0.1, value.number ?? c.masterRatio))
             case ("settings.layout.stack", "stack_offset"):
-                c.stackOffset = value.number ?? c.stackOffset
+                c.stackOffset = max(0, value.number ?? c.stackOffset)
             case ("settings", "animate"):
                 c.animate = value.bool ?? c.animate
             case ("settings", "animation_duration"):
-                c.animationDuration = value.number ?? c.animationDuration
+                c.animationDuration = max(0, value.number ?? c.animationDuration)
             case ("settings.layout.gaps.outer", "top"):
                 c.outerGap = value.number ?? c.outerGap
             case ("settings.layout.gaps.inner", "horizontal"):

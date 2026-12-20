@@ -36,16 +36,17 @@ public func place(_ total: Double, gap: Double, want: [Double], min: [Double]) -
     let n = want.count
     guard n > 0, total > 0 else { return Array(repeating: (0, 0), count: n) }
     let room = total - gap * Double(n - 1)
-    if min.reduce(0, +) <= room {
+    if room > 0, min.reduce(0, +) <= room {
         var at = 0.0
         return distribute(room, want: want, min: min).map { length in
             defer { at += length + gap }
             return (at, length)
         }
     }
+    let basis = room > 0 ? room : total
     let wantSum = want.reduce(0) { $0 + Swift.max(0, $1) }
     return (0..<n).map { i in
-        let share = wantSum > 0 ? room * Swift.max(0, want[i]) / wantSum : room / Double(n)
+        let share = wantSum > 0 ? basis * Swift.max(0, want[i]) / wantSum : basis / Double(n)
         let length = Swift.min(total, Swift.max(min[i], share))
         return (n > 1 ? (total - length) * Double(i) / Double(n - 1) : 0, length)
     }

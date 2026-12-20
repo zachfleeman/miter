@@ -38,7 +38,8 @@ public struct TOMLParser {
             if c[i] == "[" {
                 i += 1
                 var name = ""
-                while i < c.count, c[i] != "]" { name.append(c[i]); i += 1 }
+                while i < c.count, c[i] != "]", c[i] != "\n", c[i] != "\r\n" { name.append(c[i]); i += 1 }
+                guard i < c.count, c[i] == "]" else { throw err("unterminated section header") }
                 i += 1
                 section = name.trimmingCharacters(in: .whitespaces)
                 continue
@@ -60,7 +61,7 @@ public struct TOMLParser {
 
     private mutating func skipBlank(newlines: Bool) {
         while i < c.count {
-            if c[i] == "#" { while i < c.count, c[i] != "\n" { i += 1 } }
+            if c[i] == "#" { while i < c.count, c[i] != "\n", c[i] != "\r\n" { i += 1 } }
             else if c[i] == " " || c[i] == "\t" || c[i] == "\r" || (newlines && (c[i] == "\n" || c[i] == "\r\n")) { i += 1 }
             else { break }
         }

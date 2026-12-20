@@ -43,7 +43,7 @@ try:
     open(cmd, "a").write("freeze 5\n"); time.sleep(0.4)            # the app stops answering
     mark = len(log())
     daemon.ctl("workspace", 8); time.sleep(1.5)
-    if os.environ.get("MITER_TEST_SPACES") == "1":
+    if daemon.HIDING == "space":
         # Hidden in Miter's Space: no AX write, so a busy app doesn't hold it on screen.
         check("switched away while the app was busy: hidden at once all the same (hide_in_space)", showing(frame(w)) <= 2, f"{frame(w)}")
     else:

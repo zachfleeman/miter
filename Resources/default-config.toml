@@ -16,12 +16,24 @@ animate = true
 animation_duration = 0.303
 focus_follows_mouse = false
 hot_reload = true
+floating_on_top = true
+gpu_translations = true            # 120 Hz pure-GPU swaps (zero text stretch, 0-lag border)
+scratchpad_animation = true        # 120 Hz GPU slide+fade for scratchpad on a level-2 Space
+# Optional Hyprland visual tuning:
+# close_animation = true             # 115 ms uniform GPU pop-out on Meta+W close (enabled by --hyprland)
+# clip_self_resizing = true          # hard-clip self-resizing tiles in a private Space (enabled by --hyprland)
+# workspace_spaces = true            # 0.33 ms per-workspace private Spaces (note: Chromium/Brave popup menus need Desktop Space 1)
+# workspace_transition = "slidefade" # GPU workspace transitions (enables workspace_spaces): "none", "fade", "slide", "slidefade"
+# animation_curve = "spring"         # interruptible Apple spring ("spring", "spring_smooth", "spring_bouncy")
+# dim_inactive = 0.12                # pure-GPU dark squircle dimming on unfocused tiles (0.0–0.6)
 
 [settings.border]
 # Active-window border (cyan → green).
 enabled = true
 width = 2
 radius = "auto"   # match each window's corners; or a number of px
+# glow_radius = 6.0  # pure-GPU outer glow halo (px, 0 = off)
+# glow_opacity = 0.45
 
 [settings.layout.stack]
 stack_offset = 30.0
@@ -44,8 +56,9 @@ persistent_workspaces = 5
 multi_display = "group"
 
 [virtual_workspaces]
-# hide_in_space (in [settings]): hidden workspaces' windows go into a Space of Miter's own
-# instead of a display corner (macOS 26+; new, off by default; takes effect when Miter starts).
+# hide_in_space (in [settings], default true): hidden workspaces' windows go into a Space of
+# Miter's own (macOS 26+); false parks them at a display corner, as on earlier macOS. Read
+# when Miter starts.
 # "global": workspaces are numbered once across displays, each on one display, and a
 # workspace's key goes to it wherever it is (like Hyprland). "per_display": every
 # display has its own 1-10.

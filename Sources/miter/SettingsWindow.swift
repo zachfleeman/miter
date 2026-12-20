@@ -51,11 +51,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// `ctl settings snapshot`: renders only this window's content to an image.
     func snapshot(pane: SettingsPane, to path: String, config: Config, editRule: Int? = nil, editKey: Int? = nil) {
         show(config: config, pane: pane)
-        if let editKey, editKey < config.rawKeys.count {
+        if let editKey, config.rawKeys.indices.contains(editKey) {
             model.editingKey = KeyDraft(original: config.rawKeys[editKey].combo, value: config.rawKeys[editKey].value)
         }
         if let editRule {
-            model.editingRule = editRule < config.rawAppRules.count ? RuleDraft(index: editRule, config.rawAppRules[editRule].table ?? [:]) : RuleDraft(index: nil, [:])
+            model.editingRule = config.rawAppRules.indices.contains(editRule)
+                ? RuleDraft(index: editRule, config.rawAppRules[editRule].table ?? [:], names: config.workspaceNames)
+                : RuleDraft(index: nil, [:], names: config.workspaceNames)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             let target = self?.window?.attachedSheet ?? self?.window
@@ -143,7 +145,15 @@ final class SettingsModel: ObservableObject {
     /// Writes to the file and reloads now (sooner than the watcher).
     func set(_ changes: [(section: String, key: String, value: TOMLEdit.Value)]) {
         pending?.cancel(); pending = nil
-        if ConfigFile.set(changes, in: config.file) {
+        var all = changes
+        if let dc = draftColors, !changes.contains(where: { $0.section == "settings.border" && $0.key == "active_colors" }) {
+            all.append(("settings.border", "active_colors", .strings(dc.map(\.hex))))
+        }
+        if let di = draftInactive, !changes.contains(where: { $0.section == "settings.border" && $0.key == "inactive_colors" }) {
+            all.append(("settings.border", "inactive_colors", .strings(di.map(\.hex))))
+        }
+        draftColors = nil; draftInactive = nil
+        if ConfigFile.set(all, in: config.file) {
             error = nil
             manager.run(.reload)
         } else {
@@ -190,10 +200,12 @@ final class SettingsModel: ObservableObject {
 
     /// Saves a shortcut, replacing its old entry and any other for the same keys.
     func saveKey(original: String?, combo: String, value: TOMLEdit.Value) {
-        let others = config.rawKeys.map(\.combo).filter { $0 != original && $0 != combo && KeyCombo.same($0, combo) }
+        let others = config.rawKeys.map(\.combo).filter {
+            $0 != original && (original != nil || $0 != combo) && KeyCombo.same($0, combo)
+        }
         let ok = ConfigFile.edit(config.file) { text in
-            text = TOMLEdit.rename(text, section: "keys", key: original ?? combo, to: combo, value: value)
             for o in others { text = TOMLEdit.remove(text, section: "keys", key: o) }
+            text = TOMLEdit.rename(text, section: "keys", key: original ?? combo, to: combo, value: value)
         }
         if ok { error = nil; manager.run(.reload) } else { error = "Couldn't write \(config.file)" }
     }
@@ -210,21 +222,31 @@ final class SettingsModel: ObservableObject {
 
     func saveRule(_ d: RuleDraft) {
         var rules = config.rawAppRules.compactMap(\.table)
-        if let i = d.index, i < rules.count { rules[i] = d.table } else { rules.append(d.table) }
+        if let i = d.index, rules.indices.contains(i) { rules[i] = d.table } else { rules.append(d.table) }
         writeRules(rules)
     }
 
     func deleteRule(_ i: Int) {
         var rules = config.rawAppRules.compactMap(\.table)
-        guard i < rules.count else { return }
+        guard rules.indices.contains(i) else { return }
         rules.remove(at: i)
         writeRules(rules)
+    }
+
+    nonisolated static func resolveWorkspaceIndex(_ v: TOMLValue?, names: [String]) -> Int? {
+        guard let v else { return nil }
+        if let n = v.number { return Int(n) }
+        if let s = v.string {
+            if let i = names.firstIndex(of: s) { return i }
+            if let n = Int(s), n >= 1 { return n - 1 }
+        }
+        return nil
     }
 
     /// Writes per-workspace layouts as workspace_rules, keeping other fields.
     func setLayout(_ mode: LayoutMode, workspace i: Int) {
         var rules = config.rawWorkspaceRules.compactMap(\.table)
-        let index = rules.firstIndex { ($0["workspace"]?.number).map(Int.init) == i }
+        let index = rules.firstIndex { Self.resolveWorkspaceIndex($0["workspace"], names: config.workspaceNames) == i }
         let name = mode == .master ? "master_stack" : "bsp"
         if let index { rules[index]["layout"] = .string(name) }
         else { rules.append(["workspace": .number(Double(i)), "layout": .string(name)]) }
@@ -237,7 +259,7 @@ final class SettingsModel: ObservableObject {
     /// The display workspace `i` opens on (shared workspaces); nil: any.
     func setDisplay(_ display: String?, workspace i: Int) {
         var rules = config.rawWorkspaceRules.compactMap(\.table)
-        let index = rules.firstIndex { ($0["workspace"]?.number).map(Int.init) == i }
+        let index = rules.firstIndex { Self.resolveWorkspaceIndex($0["workspace"], names: config.workspaceNames) == i }
         if let index { rules[index]["display"] = display.map { .string($0) } }
         else if let display { rules.append(["workspace": .number(Double(i)), "display": .string(display)]) }
         rules.removeAll { $0.keys.sorted() == ["workspace"] }
@@ -347,10 +369,15 @@ private struct AppearancePane: View {
                             ForEach(Array(model.colors.enumerated()), id: \.offset) { i, color in
                                 ColorPicker("", selection: Binding(
                                     get: { color.swiftUI },
-                                    set: { var cs = model.colors; cs[i] = HexColor($0); model.setColors(cs, soon: true) }),
+                                    set: {
+                                        var cs = model.colors
+                                        guard cs.indices.contains(i) else { return }
+                                        cs[i] = HexColor($0)
+                                        model.setColors(cs, soon: true)
+                                    }),
                                     supportsOpacity: true).labelsHidden()
                             }
-                            Button { model.setColors(model.colors + [model.colors.last!], soon: false) } label: { Image(systemName: "plus") }
+                            Button { if let last = model.colors.last { model.setColors(model.colors + [last], soon: false) } } label: { Image(systemName: "plus") }
                                 .disabled(model.colors.count >= 4).buttonStyle(.borderless).help("Add a color stop")
                             Button { model.setColors(Array(model.colors.dropLast()), soon: false) } label: { Image(systemName: "minus") }
                                 .disabled(model.colors.count <= 1).buttonStyle(.borderless).help("Remove the last color stop")
@@ -411,6 +438,9 @@ private struct LayoutPane: View {
                     Picker("Curve", selection: Binding(get: { c.animationCurveName },
                                                        set: { model.set("settings", "animation_curve", .string($0)) })) {
                         ForEach(CubicBezier.presets, id: \.name) { Text($0.title).tag($0.name) }
+                        Text("Apple Spring").tag("spring")
+                        Text("Smooth Spring").tag("spring_smooth")
+                        Text("Bouncy Spring").tag("spring_bouncy")
                         if c.animationCurveName == "custom" { Text("Custom (from the file)").tag("custom") }
                     }
                     HStack(alignment: .center, spacing: 16) {
@@ -425,8 +455,11 @@ private struct LayoutPane: View {
                             .frame(height: 24)
                             Button("Play") {
                                 let b = c.animationCurve
+                                let dur = max(0.05, c.animationDuration)
                                 playing = false
-                                withAnimation(.timingCurve(b.x1, b.y1, b.x2, b.y2, duration: c.animationDuration)) { playing = true }
+                                DispatchQueue.main.async {
+                                    withAnimation(.timingCurve(b.x1, b.y1, b.x2, b.y2, duration: dur)) { playing = true }
+                                }
                             }
                         }
                     }
@@ -641,7 +674,14 @@ private struct KeyEditor: View {
                         Text("This shortcut's action isn't one Miter runs (\(describeAction(u))). Choosing an action here replaces it.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                    Picker("Do", selection: Binding(get: { draft.action.name }, set: { draft.action.name = $0; draft.unknown = nil })) {
+                    Picker("Do", selection: Binding(get: { draft.action.name }, set: { newName in
+                        draft.action.name = newName
+                        draft.action.wrapAround = nil
+                        if newName != "focus_display", !["left", "right", "up", "down"].contains(draft.action.direction) {
+                            draft.action.direction = "left"
+                        }
+                        draft.unknown = nil
+                    })) {
                         ForEach(KeyGroup.allCases, id: \.self) { g in
                             let actions = KeyAction.all.filter { KeyGroup(action: .string($0.name)) == g }
                             if !actions.isEmpty {
@@ -757,6 +797,7 @@ private struct ShortcutRecorder: View {
             if recording { Text("Esc cancels").font(.caption).foregroundStyle(.secondary) }
         }
         .onDisappear { stop() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in stop() }
     }
 
     private func start() {
@@ -770,7 +811,8 @@ private struct ShortcutRecorder: View {
                 return e
             }
             if e.keyCode == UInt16(kVK_Escape) && mods.isEmpty { stop(); return nil }
-            let isFunctionKey = (122...135).contains(Int(e.keyCode)) || [96, 97, 98, 99, 100, 101, 103, 109, 111].contains(Int(e.keyCode))
+            let isFunctionKey = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
+                                 kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12].contains(Int(e.keyCode))
             if mods.isEmpty && !isFunctionKey { hint = "Add a modifier (⌘ ⌥ ⌃ ⇧)"; return nil }
             if let text = KeyCombo.text(keyCode: Int(e.keyCode), flags: mods) {
                 combo = text
@@ -801,7 +843,7 @@ private struct RulesPane: View {
         Form {
             Section {
                 ForEach(Array(model.config.rawAppRules.enumerated()), id: \.offset) { i, rule in
-                    let d = RuleDraft(index: i, rule.table ?? [:])
+                    let d = RuleDraft(index: i, rule.table ?? [:], names: model.config.workspaceNames)
                     Button { editing = d } label: {
                         HStack(spacing: 12) {
                             AppIcon(bundleID: d.appID, size: 28)
@@ -829,7 +871,7 @@ private struct RulesPane: View {
                 HStack {
                     Text("\(model.config.rawAppRules.count) rules")
                     Spacer()
-                    Button { editing = RuleDraft(index: nil, [:]) } label: { Label("Add Rule", systemImage: "plus") }
+                    Button { editing = RuleDraft(index: nil, [:], names: model.config.workspaceNames) } label: { Label("Add Rule", systemImage: "plus") }
                         .buttonStyle(.borderless)
                 }
             } footer: {
@@ -859,16 +901,16 @@ struct RuleDraft: Identifiable {
     var focus = false
     var extra: [String: TOMLValue] = [:]
 
-    init(index: Int?, _ t: [String: TOMLValue]) {
+    init(index: Int?, _ t: [String: TOMLValue], names: [String] = []) {
         self.index = index
         appID = t["app_id"]?.string ?? ""
         appName = t["app_name"]?.string ?? ""
         title = t["title_regex"]?.string ?? ""
         floating = t["floating"]?.bool ?? false
-        workspace = t["workspace"]?.number.map { Int($0) }
+        workspace = SettingsModel.resolveWorkspaceIndex(t["workspace"], names: names)
         focus = t["focus"]?.bool ?? false
         extra = t.filter { !["app_id", "app_name", "title_regex", "floating", "workspace", "focus"].contains($0.key) }
-        if t["workspace"] != nil, workspace == nil { extra["workspace"] = t["workspace"] }   // named workspace
+        if t["workspace"] != nil, workspace == nil { extra["workspace"] = t["workspace"] }   // unresolved named workspace
     }
 
     var isDialogRule: Bool { appID.isEmpty && appName.isEmpty && (extra["ax_role"] != nil || extra["ax_subrole"] != nil) }

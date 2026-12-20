@@ -10,13 +10,16 @@ import ConfigText
 //                    `miter ctl focus left`, `miter ctl dump`, `miter ctl quit`
 // miter service install|uninstall|start|stop|status   login item (from Miter.app)
 
-// --log <file>: append output there (an app started with `open` has nowhere to print).
-if let i = CommandLine.arguments.firstIndex(of: "--log"), i + 1 < CommandLine.arguments.count {
-    let path = NSString(string: CommandLine.arguments[i + 1]).expandingTildeInPath
+let args = Array(CommandLine.arguments.dropFirst())
+let isSubcommand = ["ctl", "service", "doctor", "-h", "--help", "help"].contains(args.first ?? "")
+
+// --log <file>: append daemon output there (never hijack stdout/stderr for `ctl`/`service`/`doctor`).
+if !isSubcommand, let i = args.firstIndex(of: "--log"), i + 1 < args.count {
+    let path = NSString(string: args[i + 1]).expandingTildeInPath
     freopen(path, "a", stdout); freopen(path, "a", stderr)
 }
 // Under launchd: cap the log at ~20 MB (previous kept as miter.old.log).
-if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == Service.label,
+if !isSubcommand, ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == Service.label,
    let size = (try? FileManager.default.attributesOfItem(atPath: Service.logPath))?[.size] as? Int, size > 20_000_000 {
     let old = Service.logPath.replacingOccurrences(of: ".log", with: ".old.log")
     try? FileManager.default.removeItem(atPath: old)
@@ -26,17 +29,28 @@ if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == Service.label,
 setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered
 signal(SIGPIPE, SIG_IGN)          // a ctl client that hangs up early mustn't kill Miter
 var signalSources: [DispatchSourceSignal] = []
-let args = Array(CommandLine.arguments.dropFirst())
+
+if args.first == "-h" || args.first == "--help" || args.first == "help" {
+    print("usage: miter [--verbose] [--config <file>] [--mod cmd|alt|ctrl] [--log <file>]")
+    print("       miter ctl <command> [args...]")
+    print("       miter service install|uninstall|start|stop|status")
+    print("       miter doctor")
+    exit(0)
+}
 
 if args.first == "service" { exit(Service.run(Array(args.dropFirst()))) }
 
 if args.first == "ctl" {
-    let text = args.dropFirst().joined(separator: " ")
-    guard Command(text) != nil else {
-        FileHandle.standardError.write("unknown command: \(text)\n".data(using: .utf8)!)
+    let ctlArgs = Array(args.dropFirst())
+    let wire = ctlArgs.contains(where: { $0.contains(" ") || $0.contains("\t") })
+        ? ctlArgs.joined(separator: "\0")
+        : ctlArgs.joined(separator: " ")
+    let display = ctlArgs.joined(separator: " ")
+    guard Command(wire) != nil else {
+        FileHandle.standardError.write("unknown command: \(display)\n".data(using: .utf8)!)
         exit(2)
     }
-    guard let reply = CtlSocket.send(text) else {
+    guard let reply = CtlSocket.send(wire) else {
         FileHandle.standardError.write("Miter isn't running\n".data(using: .utf8)!)
         exit(1)
     }
@@ -63,6 +77,11 @@ if args.first == "doctor" {
     case let t?: print(FileManager.default.isExecutableFile(atPath: t) ? "ok  login item starts \(t)" : "!!  login item starts \(t), which is missing: run `miter service install`")
     }
     exit(1)
+}
+
+if let first = args.first, !first.hasPrefix("-") {
+    FileHandle.standardError.write("unknown subcommand: \(first) (run `miter --help` for usage)\n".data(using: .utf8)!)
+    exit(2)
 }
 
 var fallbackMod: CGEventFlags = .maskCommand
@@ -169,7 +188,7 @@ CtlSocket.listen { text in
 }
 
 @MainActor func startManaging() {
-manager = WindowManager(config: config, verbose: args.contains("--verbose"))
+manager = WindowManager(config: config, verbose: args.contains("--verbose"), fallbackMod: fallbackMod)
 let bar = statusBar ?? StatusBar()
 statusBar = bar
 bar.setTiling(true)
@@ -219,7 +238,7 @@ manager.onRule = { args in
         default: t[p[0]] = .string(p[1])
         }
     }
-    m.saveRule(RuleDraft(index: nil, t))
+    m.saveRule(RuleDraft(index: nil, t, names: manager.config.workspaceNames))
 }
 manager.onSnapshotSettings = { pane, path in
     if pane.hasPrefix("key-editor") { SettingsWindow.shared.snapshot(pane: .keys, to: path, config: manager.config, editKey: Int(pane.dropFirst(10)) ?? 0) }

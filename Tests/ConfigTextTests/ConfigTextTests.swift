@@ -180,3 +180,27 @@ private func value(_ text: String, _ section: String, _ key: String) throws -> T
     #expect(out == "[k]\n\"a \\\"b\\\" c\" = 2\n")
     #expect(TOMLEdit.remove(text, section: "k", key: "a \"b\" c") == "[k]\n")
 }
+
+@Test func crlfCommentsHeadersAndFloats() throws {
+    let crlf = "# leading comment\r\n[settings]\r\nanimate = false # inline\r\n[keys]\r\n\"Meta + W\" = \"close_window\"\r\n"
+    var p = TOMLParser(crlf)
+    let entries = try p.parse()
+    #expect(entries.count == 2)
+    #expect(entries[0].section == "settings" && entries[0].key == "animate" && entries[0].value == .bool(false))
+    #expect(entries[1].section == "keys" && entries[1].key == "Meta + W")
+
+    let updated = TOMLEdit.set(crlf, section: "settings", key: "animate", to: .bool(true))
+    #expect(updated.contains("\r\n"))
+    #expect(try value(updated, "settings", "animate") == .bool(true))
+    let removed = TOMLEdit.remove(crlf, section: "keys", key: "Meta + W")
+    #expect(try value(removed, "keys", "Meta + W") == nil)
+
+    // Unterminated section header throws ParseError.
+    var bad = TOMLParser("[settings\nanimate = true\n")
+    #expect(throws: (any Error).self) { try bad.parse() }
+
+    // Floats near integers never produce invalid trailing-dot TOML like "1." or "0.".
+    #expect(TOMLEdit.Value.number(1.0001).toml == "1")
+    #expect(TOMLEdit.Value.number(0.0001).toml == "0")
+    #expect(TOMLEdit.Value.number(1.25).toml == "1.25")
+}

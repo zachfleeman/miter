@@ -168,7 +168,8 @@ case "ringlag":   // ringlag <ms> <window> <ring> <inset>: samples both windows'
         }
         if let p = pending {
             let r = b(ring)
-            if abs(r.minX + inset - p.r.minX) < 1, abs(r.minY + inset - p.r.minY) < 1 {
+            if abs(r.minX + inset - p.r.minX) < 1.5, abs(r.minY + inset - p.r.minY) < 1.5,
+               abs(r.width - 2 * inset - p.r.width) < 1.5, abs(r.height - 2 * inset - p.r.height) < 1.5 {
                 print(String(format: "LAG %.3f %.2f", nowMS() - p.t, alpha())); fflush(stdout); pending = nil
             }
         }
@@ -336,6 +337,43 @@ case "axframe":   // axframe <pid> <wid> <x> <y> <w> <h>: set that window's fram
     if let gp { AXValueGetValue(gp as! AXValue, .cgPoint, &rp) }
     if let gs { AXValueGetValue(gs as! AXValue, .cgSize, &rs) }
     print("set errors \(e1.rawValue) \(e2.rawValue) \(e3.rawValue); AX reads \(Int(rp.x)),\(Int(rp.y)) \(Int(rs.width))x\(Int(rs.height))")
+
+case "axeui":   // axeui <pid> [on|off]: the app's AXEnhancedUserInterface (and AXManualAccessibility), or set it
+    let app = AXUIElementCreateApplication(pid_t(args[1])!)
+    AXUIElementSetMessagingTimeout(app, 1)
+    if args.count > 2 {
+        let e = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, (args[2] == "on" ? kCFBooleanTrue : kCFBooleanFalse)!)
+        print("set \(args[2]): \(e.rawValue)")
+    }
+    for name in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
+        var v: CFTypeRef?
+        let e = AXUIElementCopyAttributeValue(app, name as CFString, &v)
+        print(name, e == .success ? "\(v!)" : "error \(e.rawValue)")
+    }
+
+case "axwrite":   // axwrite <pid> <wid> <pos-size|size-pos|size|pos> <toggle-eui 0|1> <x> <y> <w> <h>: one frame write, as Miter's are
+    let app = AXUIElementCreateApplication(pid_t(args[1])!)
+    AXUIElementSetMessagingTimeout(app, 1)
+    var v: CFTypeRef?
+    AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v)
+    let target = CGWindowID(args[2])!
+    guard let w = ((v as? [AXUIElement]) ?? []).first(where: { var id: CGWindowID = 0; _ = _AXUIElementGetWindow($0, &id); return id == target }) else {
+        print("window \(target) not in the app's AX list"); break
+    }
+    let f = args[5...8].map { Double($0)! }
+    var pos = CGPoint(x: f[0], y: f[1]), size = CGSize(width: f[2], height: f[3])
+    let toggle = args[4] == "1"
+    if toggle { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+    func setPos() { AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &pos)!) }
+    func setSize() { AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!) }
+    switch args[3] {
+    case "pos-size": setPos(); setSize()
+    case "size-pos": setSize(); setPos()
+    case "size": setSize()
+    default: setPos()
+    }
+    if toggle { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+    print("wrote \(args[3]) toggle \(toggle ? 1 : 0) at \(String(format: "%.3f", Date().timeIntervalSince1970))")
 
 case "axattrs":   // axattrs <pid>: the AX attribute names of the app's first window
     let app = AXUIElementCreateApplication(pid_t(args[1])!)

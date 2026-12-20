@@ -65,9 +65,13 @@ TEST_WORKSPACE = 9
 
 USER_CONFIG = os.path.expanduser("~/.config/miter/config.toml")
 # Settings the tests rely on, whatever the user's config says.
-TEST_SETTINGS = {}
-if os.environ.get("MITER_TEST_SPACES") == "1":     # hidden workspaces in a Space of Miter's, not a corner
-    TEST_SETTINGS["hide_in_space"] = "true"
+TEST_SETTINGS = {"floating_on_top": "false"}
+# How hidden workspaces hide: in a Space of Miter's (the default) or parked at a corner
+# (MITER_TEST_HIDING=corner: macOS before 26, or hide_in_space = false). Set either way, so the
+# user's config doesn't decide it.
+HIDING = "corner" if os.environ.get("MITER_TEST_HIDING") == "corner" else "space"
+TEST_SETTINGS["hide_in_space"] = "true" if HIDING == "space" else "false"
+if HIDING == "space":
     os.environ["WMTOOL_HIDDEN_FAR"] = "1"           # wmtool list: such a window far off screen
 # The same, in other sections: (section, key) -> value. The border checks need it on.
 # Tests were written for workspaces per display; globalcheck.py covers shared ones.
@@ -292,7 +296,7 @@ def post(*args, timeout=5):
 
 # wmtool subcommands that need the Accessibility grant (AX reads or posted
 # events) run through the daemon; the rest (window lists) run directly.
-NEEDS_GRANT = {"hold", "axattrs", "axframe", "presspair", "axwatch", "greenbutton", "rightclick", "releasemods", "click", "axlist", "raise", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
+NEEDS_GRANT = {"hold", "axattrs", "axframe", "axeui", "axwrite", "presspair", "axwatch", "greenbutton", "rightclick", "releasemods", "click", "axlist", "raise", "press", "move", "drag", "focused", "pressfocus", "presswatch", "watchnew", "frontmost-to", "close"}
 
 
 def wmtool(*args, timeout=15):

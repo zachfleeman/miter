@@ -39,7 +39,7 @@ public final class Dwindle {
                 let s = minSize?(w) ?? .zero
                 m.width = max(m.width, s.width); m.height = max(m.height, s.height)
             }
-            let extra = Double(max(0, ws.count - 1)) * stackOffset
+            let extra = Double(max(0, ws.count - 1)) * max(0, stackOffset)
             if axis == .horizontal { m.width += m.width > 0 ? extra : 0 } else { m.height += m.height > 0 ? extra : 0 }
             return m
         case .split(let o, _, let a, let b):
@@ -234,7 +234,8 @@ public final class Dwindle {
             // Start from the drawn divider (a minimum may hold it off the ratio).
             let shown = (o == .horizontal ? aRect.width : aRect.height) / span
             let ratio = min(0.9, max(0.1, shown + delta))
-            // Pinned by minimums: keep the ratio and move the next divider out.
+            // Pinned by minimums: pass to the next divider out; if an outer divider moves,
+            // `ratio` lets the grown child claim the newly opened room (discarded if nothing moves).
             let moved = childRects(o, ratio, area, gap, na, nb).0
             if abs((o == .horizontal ? moved.width - aRect.width : moved.height - aRect.height)) < 1 {
                 held = true
@@ -448,8 +449,9 @@ public final class Dwindle {
                        stackOffset: Double = 30) -> [WindowID: Rect] {
         var out: [WindowID: Rect] = [:]
         guard let root else { return out }
-        self.stackOffset = stackOffset
-        frames(root, in: area.inset(by: outer ?? gap), gap: gap, offset: stackOffset, into: &out)
+        let offset = max(0, stackOffset)
+        self.stackOffset = offset
+        frames(root, in: area.inset(by: outer ?? gap), gap: gap, offset: offset, into: &out)
         return out
     }
 

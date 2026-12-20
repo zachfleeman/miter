@@ -7,21 +7,38 @@ import Foundation
 final class FileWatcher {
     private let path: String
     private let changed: () -> Void
-    private var fileSource: DispatchSourceFileSystemObject?
-    private var dirSource: DispatchSourceFileSystemObject?
-    private var pending: DispatchWorkItem?
+    nonisolated(unsafe) private var fileSource: DispatchSourceFileSystemObject?
+    nonisolated(unsafe) private var dirSource: DispatchSourceFileSystemObject?
+    nonisolated(unsafe) private var linkDirSource: DispatchSourceFileSystemObject?
+    nonisolated(unsafe) private var pending: DispatchWorkItem?
+    private var watchedTargetDir = ""
 
     init(path: String, changed: @escaping () -> Void) {
         self.path = path
         self.changed = changed
-        let target = (path as NSString).resolvingSymlinksInPath
-        dirSource = source(for: (target as NSString).deletingLastPathComponent, events: .write)
+        let linkDir = (path as NSString).deletingLastPathComponent
+        linkDirSource = source(for: linkDir, events: .write)
         armFile()
     }
 
-    private func armFile() {
+    deinit {
+        pending?.cancel()
         fileSource?.cancel()
-        fileSource = source(for: (path as NSString).resolvingSymlinksInPath, events: [.write, .extend, .delete, .rename, .attrib])
+        dirSource?.cancel()
+        linkDirSource?.cancel()
+    }
+
+    private func armFile() {
+        let target = (path as NSString).resolvingSymlinksInPath
+        let linkDir = (path as NSString).deletingLastPathComponent
+        let targetDir = (target as NSString).deletingLastPathComponent
+        if targetDir != watchedTargetDir {
+            dirSource?.cancel()
+            watchedTargetDir = targetDir
+            dirSource = targetDir == linkDir ? nil : source(for: targetDir, events: .write)
+        }
+        fileSource?.cancel()
+        fileSource = source(for: target, events: [.write, .extend, .delete, .rename, .attrib])
     }
 
     private func source(for p: String, events: DispatchSource.FileSystemEvent) -> DispatchSourceFileSystemObject? {

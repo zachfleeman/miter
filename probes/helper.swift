@@ -260,6 +260,17 @@ func startCommandPoller() {
                               let y = Double(parts[3]), i < windows.count else { return }
                         windows[i].setFrameOrigin(NSPoint(x: x, y: y))
                         emit("MOVED idx=\(i) t=\(nowNS())")
+                    case "grow":   // grow <idx> <dw>: the app widens its window by dw, kept on screen (Zoom opening its chat)
+                        guard parts.count == 3, let i = Int(parts[1]), let dw = Double(parts[2]), i < windows.count else { return }
+                        var f = windows[i].frame
+                        f.size.width += dw
+                        if let vis = windows[i].screen?.visibleFrame {
+                            f.size.width = min(f.width, vis.width)
+                            if f.maxX > vis.maxX { f.origin.x = vis.maxX - f.width }
+                            if f.minX < vis.minX { f.origin.x = vis.minX }
+                        }
+                        windows[i].setFrame(f, display: true)
+                        emit("GREW idx=\(i) t=\(nowNS())")
                     case "glide":   // glide <idx> <dx> <steps> <ms>: the app moves its window right in steps, on a timer
                         guard parts.count == 5, let i = Int(parts[1]), let dx = Double(parts[2]), let steps = Int(parts[3]),
                               let ms = Double(parts[4]), i < windows.count else { return }

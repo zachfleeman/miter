@@ -61,16 +61,30 @@ public struct WorkspaceMap {
     }
 
     /// What `d` shows once the workspace it shows is no longer its own: the one it showed
-    /// before, its lowest with windows, a free one, else a hidden one of another display.
+    /// before, its lowest with windows, a free one, a hidden one of another display, or
+    /// (as last resort) a hidden workspace `d` shares with another display (merged onto `d`).
     public func vacate(_ d: DisplayID, previous given: Int? = nil) -> [Change] {
         let i = active[d], previous = given ?? self.previous[d]
         if let p = previous, p != i, occupied[d]?.contains(p) == true, home(p) == d { return [.show(display: d, workspace: p)] }
         if let o = occupied[d]?.filter({ $0 != i && home($0) == d }).min() { return [.show(display: d, workspace: o)] }
         if let f = free(for: d) { return [.show(display: d, workspace: f)] }
         for other in order where other != d {
-            if let o = occupied[other]?.filter({ $0 != active[other] && $0 != i }).min() {
+            if let o = occupied[other]?.filter({ o in
+                o != i && occupied[d]?.contains(o) != true && !order.contains(where: { active[$0] == o })
+            }).min() {
                 return [.transfer(workspace: o, from: other, to: d), .show(display: d, workspace: o)]
             }
+        }
+        // Last resort: `d` holds a hidden workspace shared with another display (not showing anywhere).
+        if let o = occupied[d]?.filter({ o in
+            o != i && !order.contains(where: { active[$0] == o })
+        }).min() {
+            var changes: [Change] = []
+            for other in order where other != d && occupied[other]?.contains(o) == true {
+                changes.append(.merge(workspace: o, from: other, to: d))
+            }
+            changes.append(.show(display: d, workspace: o))
+            return changes
         }
         return []
     }
@@ -80,12 +94,25 @@ public struct WorkspaceMap {
     public func fixes() -> [Change] {
         var m = self
         var out: [Change] = []
+        for d in m.order where m.active[d] == nil {
+            for c in m.vacate(d) { m.apply(c); out.append(c) }
+        }
         for i in 0..<count {
             let holders = m.order.filter { m.occupied[$0]?.contains(i) == true }
             let showing = m.order.filter { m.active[$0] == i }
             guard Set(holders + showing).count > 1 else { continue }
-            // It stays with the display showing its windows, else the first one holding any.
-            let keeper = holders.first { showing.contains($0) } ?? holders.first ?? showing[0]
+            // Stay with a display showing its windows; if disjoint, prefer a holder unless
+            // vacating the showing display(s) isn't possible (in which case merge into `showing[0]`).
+            var keeper = holders.first { showing.contains($0) } ?? holders.first ?? showing[0]
+            if !showing.isEmpty && !showing.contains(keeper) {
+                var trial = m
+                let canVacateAll = showing.allSatisfy { s in
+                    let cs = trial.vacate(s)
+                    for c in cs { trial.apply(c) }
+                    return !cs.isEmpty
+                }
+                if !canVacateAll { keeper = showing[0] }
+            }
             for d in m.order where d != keeper {
                 var changes: [Change] = []
                 if holders.contains(d) {

@@ -1,4 +1,6 @@
-// Animation curves (cubic beziers).
+import Foundation
+
+// Animation curves (cubic beziers and analytical springs).
 
 /// Cubic bezier from (0,0) to (1,1), CSS style. Call it with a progress to ease it.
 public struct CubicBezier: Sendable {
@@ -61,5 +63,144 @@ extension Rect {
              y: y + (other.y - y) * t,
              width: width + (other.width - width) * t,
              height: height + (other.height - height) * t)
+    }
+}
+
+/// Analytical damped harmonic oscillator matching Apple / Hyprland spring physics.
+/// Unconditionally stable for any timestep `dt` and velocity-preserving across mid-flight retargets.
+public struct Spring: Sendable, Equatable {
+    /// Undamped natural period in seconds (smaller = snappier).
+    public let response: Double
+    /// 1.0 = critically damped (zero overshoot), < 1.0 = underdamped bounce, > 1.0 = overdamped.
+    public let dampingRatio: Double
+
+    public init(response: Double, dampingRatio: Double) {
+        self.response = response.isFinite ? max(0.04, response) : 0.24
+        self.dampingRatio = dampingRatio.isFinite ? max(0.2, dampingRatio) : 0.98
+    }
+
+    /// Crisp Apple interactive spring (barely perceptible settle, zero bounce).
+    public static let snappy = Spring(response: 0.24, dampingRatio: 0.98)
+    /// Critically damped smooth spring (zero overshoot).
+    public static let smooth = Spring(response: 0.30, dampingRatio: 1.0)
+    /// Energetic Hyprland-style subtle overshoot spring.
+    public static let bouncy = Spring(response: 0.28, dampingRatio: 0.82)
+    /// Fast pop-in / scratchpad / close spring.
+    public static let quick = Spring(response: 0.18, dampingRatio: 0.98)
+
+    /// Advances `(value, velocity)` toward `target` by `dt` seconds.
+    public func step(value: inout Double, velocity: inout Double, target: Double, dt: Double) {
+        guard dt > 0 else { return }
+        if !dt.isFinite {
+            value = target
+            velocity = 0
+            return
+        }
+        let w0 = (2.0 * Double.pi) / response
+        let z = dampingRatio
+        let u0 = value - target
+        let v0 = velocity
+
+        let u: Double
+        let v: Double
+        if abs(z - 1.0) < 1e-4 {
+            // Critically damped
+            let e = exp(-w0 * dt)
+            if e == 0 {
+                u = 0; v = 0
+            } else {
+                let c2 = v0 + w0 * u0
+                u = (u0 + c2 * dt) * e
+                v = (v0 - w0 * c2 * dt) * e
+            }
+        } else if z < 1.0 {
+            // Underdamped
+            let wd = w0 * sqrt(1.0 - z * z)
+            let e = exp(-z * w0 * dt)
+            if e == 0 || !(wd * dt).isFinite {
+                u = 0; v = 0
+            } else {
+                let cosT = cos(wd * dt)
+                let sinT = sin(wd * dt)
+                let a = u0
+                let b = (v0 + z * w0 * u0) / wd
+                u = e * (a * cosT + b * sinT)
+                v = e * ((b * wd - a * z * w0) * cosT - (a * wd + b * z * w0) * sinT)
+            }
+        } else {
+            // Overdamped (cancellation-free root form)
+            let s = z + sqrt(z * z - 1.0)
+            let r1 = -w0 / s
+            let r2 = -w0 * s
+            let e1 = exp(r1 * dt)
+            let e2 = exp(r2 * dt)
+            if e1 == 0 && e2 == 0 {
+                u = 0; v = 0
+            } else {
+                let c1 = (v0 - r2 * u0) / (r1 - r2)
+                let c2 = u0 - c1
+                u = c1 * e1 + c2 * e2
+                v = c1 * r1 * e1 + c2 * r2 * e2
+            }
+        }
+        value = target + u
+        velocity = v
+    }
+}
+
+/// One scalar channel driven by a `Spring`, preserving velocity across retargets.
+public struct SpringValue: Sendable, Equatable {
+    public var value: Double
+    public var velocity: Double
+    public var target: Double
+
+    public init(value: Double, target: Double, velocity: Double = 0) {
+        self.value = value
+        self.target = target
+        self.velocity = velocity
+    }
+
+    /// Advances by `dt`; returns `true` when settled within `epsilon`.
+    @discardableResult
+    public mutating func step(dt: Double, spring: Spring, epsilon: Double = 0.5, velocityEpsilon: Double = 2.0) -> Bool {
+        spring.step(value: &value, velocity: &velocity, target: target, dt: dt)
+        if abs(value - target) <= epsilon && abs(velocity) <= velocityEpsilon {
+            value = target
+            velocity = 0
+            return true
+        }
+        return false
+    }
+}
+
+/// 4-channel spring-driven rectangle (`x, y, width, height`) preserving velocity on retarget.
+public struct SpringRect: Sendable, Equatable {
+    public var x, y, width, height: SpringValue
+
+    public init(from: Rect, to: Rect) {
+        x = SpringValue(value: from.x, target: to.x)
+        y = SpringValue(value: from.y, target: to.y)
+        width = SpringValue(value: from.width, target: to.width)
+        height = SpringValue(value: from.height, target: to.height)
+    }
+
+    public var current: Rect { Rect(x: x.value, y: y.value, width: max(1, width.value), height: max(1, height.value)) }
+    public var target: Rect { Rect(x: x.target, y: y.target, width: width.target, height: height.target) }
+
+    public mutating func retarget(to rect: Rect) {
+        x.target = rect.x
+        y.target = rect.y
+        width.target = rect.width
+        height.target = rect.height
+    }
+
+    /// Advances all 4 channels by `dt`; returns `true` once every channel has settled.
+    @discardableResult
+    public mutating func step(dt: Double, spring: Spring) -> Bool {
+        let sx = x.step(dt: dt, spring: spring)
+        let sy = y.step(dt: dt, spring: spring)
+        let sw = width.step(dt: dt, spring: spring)
+        let sh = height.step(dt: dt, spring: spring)
+        return sx && sy && sw && sh
     }
 }

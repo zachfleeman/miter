@@ -11,6 +11,15 @@ enum Service {
     static var logPath: String { NSString(string: "~/Library/Logs/miter.log").expandingTildeInPath }
     static var domain: String { "gui/\(getuid())" }
 
+    /// Resolves symlinks with POSIX `realpath` (consistent with `realExecutablePath()` under `/private/tmp`, `/private/var`).
+    private static func canonicalPath(_ p: String) -> String {
+        if let real = realpath(p, nil) {
+            defer { free(real) }
+            return String(cString: real)
+        }
+        return (p as NSString).resolvingSymlinksInPath
+    }
+
     /// A login item that starts another copy of Miter (an older install, a dev build) is
     /// pointed at this one. Skipped for test instances (--config / --test / --exec-host).
     static func repairIfStale(_ args: [String]) {
@@ -19,7 +28,7 @@ enum Service {
               let data = FileManager.default.contents(atPath: plistPath),
               var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               var argv = plist["ProgramArguments"] as? [String], let first = argv.first,
-              (first as NSString).resolvingSymlinksInPath != exe else { return }
+              canonicalPath(first) != exe else { return }
         argv[0] = exe
         plist["ProgramArguments"] = argv
         guard let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
@@ -32,7 +41,7 @@ enum Service {
         guard let data = FileManager.default.contents(atPath: plistPath),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let first = (plist["ProgramArguments"] as? [String])?.first else { return nil }
-        return (first as NSString).resolvingSymlinksInPath
+        return canonicalPath(first)
     }
 
     /// Is the login item set up (Settings › Start Miter at login)?
@@ -53,13 +62,15 @@ enum Service {
             print("removed \(plistPath)")
             return 0
         case "start":
-            if launchctl("print", "\(domain)/\(label)") != 0 {
-                guard FileManager.default.fileExists(atPath: plistPath) else {
-                    print("not installed; run `miter service install` first"); return 1
-                }
-                return launchctl("bootstrap", domain, plistPath)
+            guard FileManager.default.fileExists(atPath: plistPath) else {
+                print("not installed; run `miter service install` first"); return 1
             }
-            return launchctl("kickstart", "\(domain)/\(label)")
+            if launchctl("print", "\(domain)/\(label)") == 0 {
+                // Reload from disk so an updated plist after `service install` or `repairIfStale` takes effect.
+                _ = launchctl("bootout", "\(domain)/\(label)")
+                for _ in 0..<10 where launchctl("print", "\(domain)/\(label)") == 0 { usleep(50_000) }
+            }
+            return launchctl("bootstrap", domain, plistPath)
         case "stop": return launchctl("bootout", "\(domain)/\(label)")
         case "status":
             let p = Process()

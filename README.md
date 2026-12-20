@@ -105,12 +105,14 @@ aren't supported.
   display, its key goes to it wherever it is, and a workspace nobody has yet
   opens on the display in use. A display that connects shows the lowest free
   one; new windows open on the display in use. `mode = "per_display"` gives every
-  display its own 1–10 instead. Hidden windows are parked just off the bottom
-  corner; a thin wallpaper-coloured strip covers the sliver macOS keeps on screen.
-  With `[settings] hide_in_space = true` (macOS 26+, new; read when Miter starts)
-  they go into a Space of Miter's own instead: nothing at the corner, a switch is one operation for every
-  window, and if Miter crashes or hangs they come back by themselves.
-  Quitting brings every hidden window back.
+  display its own 1–10 instead. On macOS 26 and later, the windows of hidden
+  workspaces go into a Space of Miter's own: nothing is left on screen, a switch is
+  one operation for every window, and if Miter crashes or hangs they come back by
+  themselves. On earlier macOS (or with `[settings] hide_in_space = false`, read
+  when Miter starts) they're parked just off the bottom corner instead, with a thin
+  wallpaper-coloured strip over the sliver macOS keeps on screen; Miter also parks
+  them if hiding in its Space ever stops working. Quitting brings every hidden
+  window back.
 - **Menu bar:** the workspaces with windows (and 1–N with
   `persistent_workspaces`), the ones showing in bold, the one in use brightest;
   with several displays, grouped by display left to right (`multi_display`).

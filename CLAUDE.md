@@ -10,9 +10,13 @@ lives here. Research write-ups, if present, are local only (`research/`, git-ign
   workspaces, minimum sizes, easing). No AppKit; unit-tested.
 - `Sources/ConfigText`: TOML parser and the line-preserving editor
   (`TOMLEdit`), `HexColor`. Unit-tested.
-- `Sources/miter`: the app. `WindowManager` (main thread, owns the model),
-  `AppWorker` (one serial queue per app: all AX I/O), `Border`,
-  `Hotkeys` (event taps), `Config`, `SettingsWindow`, `Service` (launchd).
+- `Sources/miter`: the app. `WindowManager` (main thread, owns the model —
+  split across `WindowManager.swift`, `+Layout`, `+Workspaces`, `+Border`,
+  `+Commands`), `AppWorker` (one serial queue per app: all AX I/O),
+  `Border` (`GPUBorderSurface` + `GPUDimSurface`), `BorderFollower` (dedicated
+  WindowServer event thread), `SpaceHider` (private compositor Spaces),
+  `DisplayLinkTicker` (ProMotion 120 Hz `CADisplayLink`), `Hotkeys` (event
+  taps), `Config`, `SettingsWindow`, `Service` (launchd).
 - `probes/`: test harness and end-to-end checks (see Testing).
 
 ## macOS facts this design rests on (macOS 27, SIP on)
@@ -30,7 +34,8 @@ symbol and a 0 return don't mean the call worked.
 - Titled windows can't leave the screen entirely: a ~1 px strip stays.
   Hidden workspaces park windows at a display corner; `ParkingCover` paints
   the wallpaper over the strip (from the image file, no capture). With
-  `hide_in_space` (off by default for now) they go into a Space of Miter's
+  `hide_in_space` (the default since 0.2.0; parking is what's left on macOS
+  before 26, with `hide_in_space = false`, or after hiding fails) they go into a Space of Miter's
   own instead (`SpaceHider`, through the "bridged operations" below):
   checked 2026-12-19 on test windows of other processes, a frame set while
   hidden lands, activating the app or the app ordering its window front or
@@ -79,7 +84,8 @@ symbol and a 0 return don't mean the call worked.
   while windows are hidden (launchd relaunches it; the windows come back as
   it dies). Not tested: two displays, real apps, a lock or fullscreen Space
   during a crash, a second macOS desktop.
-  Tested by `probes/spacecheck.py` and the suite with `MITER_TEST_SPACES=1`.
+  Tested by `probes/spacecheck.py`; the suite runs this way, and parking with
+  `MITER_TEST_HIDING=corner` (run both for a release).
 - **Focus** = set `AXMain`, then `_SLPSSetFrontProcessWithOptions`
   (0x200 user-generated) + two `SLPSPostEventRecordTo` make-key records
   (their point is −1,000,000 in four doubles at 0x10-0x2F, as yabai writes
@@ -87,59 +93,141 @@ symbol and a 0 return don't mean the call worked.
   drags and dropped Chromium app shims, per alt-tab and Loop).
   Make-key alone doesn't switch between two windows of one app. Costs:
   AXMain ~0.8 ms, make-key ~6.9 ms; end to end, see Performance.
-- **macOS only puts another app's window in front by focusing it.** So
-  floating windows can't be pinned above tiles; Super+Shift+Space
-  (`toggle_focus_floating`) brings them forward by focusing them. A
-  keep-on-top "hop" (focus the floating window, then give the keyboard back
-  without raising, using 0x0d key-change records) worked but was
-  fragile and slow (~20 ms extra per focus); it was removed after commit
-  fb2ef28 — see git history before reviving it.
-- **Border**: our own window, put directly above the focused window in the
-  window order, at that window's level (0, or 3/8 for panels and modal
-  dialogs): whatever is in front of the window is then in front of its
-  ring, floating windows and overlapping tiles included, with nothing to
-  cut out. A window that's focused or raised jumps over its border, and an
-  order made before that is undone, so the border is ordered only once the
-  window order (read on `listQueue` at once and 25, 60 and 200 ms after
-  focus changes, clicks and window changes, and every 250 ms while a
-  floating window or an overlapping tile is near) shows it isn't directly
-  above. In between (about 20 ms after a focus change) the ring is where
-  it was in the order: only visible where another window crosses it.
-  Only AppKit's `order(.above, relativeTo:)` does this, on the main thread
-  (0.3 ms median, p90 1.1, 11 ms at worst over 459 calls); `SLSOrderWindow`
-  on an AppKit window returns 0 and changes nothing. Ordering makes AppKit
-  keep the window below the menu bar (`RingWindow` refuses). Inactive
-  borders are ordered the same way, each above its own window.
-  A window's sheets and child windows stay directly above it, so its border
-  ends up above them too: unmanaged windows of the same app still in
-  between after an order are accepted (it used to re-order on every check;
-  seen on Shapr3D, which at times keeps a panel of its own over its window).
-  A sheet coming up raises its window over the border and sends only a
-  focused-window notification: that rechecks the order as well.
-  `--border-cutouts` is the way before (level normal+1, windows in front
-  cut out of the ring); no test covers it any more, and the login item
-  doesn't pass it. **Moves are followed in the same frame**
-  (`BorderFollower`): WindowServer "moved" events (806) for the focused
-  window arrive on a second connection read on a thread of its own
-  (`SLSNewConnection`, its event port as a run-loop source,
-  `SLSRegisterConnectionNotifyProc`, `SLSRequestNotificationsForWindows`
-  with that one window), 5-11 ms after the app's change whatever main is
-  doing, and the border window (ours) is moved there with a SkyLight
-  transaction (`SLSTransactionMoveWindowWithGroup` + commit), which lands
-  with the window: 0.2 ms behind it (median) as another process reads both,
-  for a window moving itself and one dragged, border on throughout
-  (`probes/followcheck.py`; without it: one catch-up in 40 steps, ~32 ms
-  late, and faded out for the drag). AppKit's setFrame from the same
-  callback was a frame late in a third to half of the steps (Fable's
-  probes, research/06-fable). AppKit's idea of the frame goes stale after a
-  raw move: the next placement sets it whatever it says. A size change isn't
-  followed (a scaled ring distorts and handing it back to AppKit at rest
-  wasn't solved): the border fades out while windows animate or are resized,
-  and for a drag that turns into a resize. `--border-no-follow` turns it off.
-  It goes around the window's real frame, which isn't always its tile
-  (next section); a floating window that moves by itself is followed (its
-  frame is read on `listQueue` 30 and 150 ms after the last move
-  notification: other processes see it late; the border is ~30 ms behind).
+- **Always-on-top floating windows, tile clipping, workspace Spaces, and
+  compositor animations (`SpaceHider`, macOS 26+, SIP on, unprivileged)**:
+  WindowServer lets an unprivileged process own shown private Spaces
+  (`SLSSpaceCreate(cid, 1, 0)`) and control their level, clip region,
+  visibility, and affine transform via `SLSTransaction*` (run off-main on
+  `SpaceHider.txnQueue`, serial `.userInteractive`, so main hot-path stays
+  < 1 ms). Moving foreign windows uses `SLSBridgedSpaceAddWindowsAndRemoveFromSpacesOperation`
+  (options mask `7` only removes managed desktop/fullscreen/system Spaces,
+  never private `type = 1` Spaces — leaving a private Space also requires
+  explicit `SLSBridgedRemoveWindowsFromSpacesOperation`, and `SLSRemoveWindowsFromSpaces`
+  for Miter's own border windows). On `SIGKILL` or abnormal exit,
+  WindowServer destroys all private Spaces owned by Miter and returns every
+  foreign window to desktop Space 1 automatically.
+  - **Floating on top (`floating_on_top = true`)**: showing floating windows
+    live in a shown private Space at `SLSTransactionSetSpaceAbsoluteLevel = 1`
+    (permanently above all level-0 tiles and strictly below the macOS menu
+    bar, zero focus-hopping). A window's border must live in the same Space
+    (`SpaceHider.borderSpace`) to order directly above it.
+  - **Hard compositor tile clipping (`clip_self_resizing = false` default,
+    opt-in or enabled by `--hyprland`)**: a tile that self-resizes (e.g. Zoom
+    opening chat) can be latched into a per-window shown level-0 private Space
+    clipped via `SLSTransactionSetSpaceShape` to its exact tile rect (padded
+    outward by `borderWidth` while bordered so the ring isn't clipped),
+    preventing even 1 frame of overflow onto adjacent tiles. Off by default
+    for the same macOS 27.2.1 `isOnActiveSpace` / popup-menu reason as
+    `workspace_spaces`.
+  - **Per-workspace compositor Spaces (`workspace_spaces = false` default,
+    opt-in or auto-enabled with `workspace_transition != "none"` / `--hyprland`)**:
+    one private Space per `(display, ws)` switched atomically via
+    `SLSTransactionHideSpace` + `ShowSpace` on `txnQueue` (0.33 ms, zero XPC
+    on switch). **Why off by default (verified on macOS 27.2.1):** keeping
+    *active* workspace windows only in a private Space (`type = 3`, removed
+    from Desktop Space 1) causes AppKit to report `NSWindow.isOnActiveSpace = false`
+    and omits those windows from `NSWindow.windowNumbers(options:)`, which breaks
+    Chromium/Brave popup menu hit-testing (`AXWindow/AXUnknown` bubbles). With
+    default `hide_in_space = true` + `workspace_spaces = false`, active windows
+    stay natively on Desktop Space 1 (`isOnActiveSpace = true`), off-workspace
+    windows hide in Miter's private Space (~3.6 ms XPC, zero AX writes), and
+    `focus(..., afterFrames: !hidesInSpace)` lands immediately.
+  - **"Apple Hyprland" compositor stack (defaults: `hide_in_space`,
+    `gpu_translations`, `scratchpad_animation`; optional `close_animation`,
+    `clip_self_resizing`, `workspace_spaces`, and visual extras via `[settings]`
+    or `--hyprland`; tested by `probes/compositorcheck.py`)**:
+    - **ProMotion 120 Hz `CADisplayLink` + analytical springs (`DisplayLinkTicker.swift`,
+      `LayoutCore/Easing.swift`)**: `NSScreen.displayLink(target:selector:)`
+      with `preferredFrameRateRange(80...120, preferred: 120)` locks ProMotion
+      to 120.0 Hz (8.34 ms) during motion and drops back to idle on stop.
+      Closed-form critically damped / underdamped `Spring` / `SpringRect`
+      preserves exact velocity across mid-flight retargets.
+    - **Pre-warmed Space pool (`SpaceHider.spacePool`)**: recycles up to 6
+      idle private Spaces, eliminating the ~808 µs `SLSSpaceCreate + Destroy`
+      cost (bridged move lands in 0.9 ms min / 3.6 ms mean).
+    - **Dual-Space GPU workspace transitions (`workspace_transition = "none"`
+      default, or `"fade" | "slide" | "slidefade"`)**: animates outgoing +
+      incoming `wsSpaces` via `SLSTransactionSetSpaceTransform` +
+      `SLSTransactionSetSpaceAlpha` (8.3 µs/frame) + hard display clip
+      `SLSTransactionSetSpaceShape` in ONE 45 µs/frame transaction, 0 AX
+      writes, interruptible mid-flight, with borders inside `wsSpace` gliding
+      in 0.000 ms lockstep.
+    - **Translation-only GPU moves (`gpu_translations = true`, default)**: pure
+      translation (`sx = sy = 1`, zero text stretch) for equal-size swaps,
+      moves, and slow-resizer slides, placing the focused border inside
+      `animSid` for 0.000 ms hardware lockstep (`BorderFollower`'s `806`/`807`
+      handler clears the transform to `.identity` before the next vsync on
+      landing) while keeping crisp 1:1 native AX reflow + `CAFenceHandle`
+      fenced GPU border for resizes. Non-uniform GPU scaling (`--compositor-animations`)
+      and legacy `--border-cutouts` / `--border-no-follow` were removed.
+    - **Level-2 Scratchpad (`scratchpad_animation = true`) & Opt-in `Meta+W`
+      Close Pop-Out (`close_animation = false` default, enabled by `--hyprland`)**:
+      scratchpad lives in a dedicated `AbsoluteLevel = 2` Space (strictly below
+      menu bar `level 2147483646`) with 120 Hz spring slide+fade; when opted in,
+      `Meta+W` plays a 115 ms uniform scale (`1.0 → 0.94`) + alpha pop-out on a
+      pooled `level = 1` Space before AX close and aborts immediately if the app
+      spawns a confirmation sheet/modal (`kAXSheetCreatedNotification` /
+      `kAXWindowCreatedNotification`). Off by default so closes are instant and
+      confirmation modals (e.g. Zoom End Meeting) never vanish and snap back.
+      close (recovering cleanly at 1.05 s if the app keeps the window open,
+      e.g. unsaved document sheets).
+    - **Pure-GPU `dim_inactive` (`GPUDimSurface`) & Border Glow (`glow_radius`)**:
+      `dim_inactive` places a zero-padding dark continuous-squircle `CAContext`
+      overlay directly above unfocused tiles via `SLSWMBridgedWindow` (~18 µs,
+      no wallpaper bleed, no Space moves); `glow_radius` renders a native
+      `CALayer` shadow halo inside `GPUBorderSurface`'s outer margin.
+  Tested by `probes/phase2check.py`, `probes/phase3check.py`, and
+  `probes/hyprlandcheck.py`.
+- **Border (`Border.swift`, `BorderFollower.swift`)**: a pure GPU `CAContext`
+  raw SkyLight window (`SLSNewWindowWithOpaqueShapeAndContext`,
+  `backingType = 5`, `options = 0xd`, `tags = 1 << 32` `kCGSWindowTagWMManaged`,
+  ~2.4 KB compositor footprint, zero CPU backing store, zero `NSWindow`).
+  Because `CGXWindow::shape_window` skips `_CGXBackingStoreResize` when
+  `backingStore == NULL`, live resizes avoid the ~8.1 ms backing-store vblank
+  stall entirely. `CAContext` (`ignoresHitTest: true`, `coordinateOrigin:
+  "bottomLeft"`) hosts a `CAGradientLayer` masked by a `CALayer` with
+  `borderWidth = width`, `cornerRadius = resolvedCorner + width`, and
+  `cornerCurve = .continuous` (matching macOS 27's native squircle corners
+  with zero per-frame `CGPath` allocation; `CAShapeLayer` fallback is used
+  only when `--border-cutouts` has non-empty holes).
+  - **WindowServer + WindowManager.app z-ordering**: on macOS 27,
+    `backingType = 5` windows without `tags = 1 << 32` float above all
+    `WindowManager.app`-managed windows even after `SLSTransactionOrderWindow`.
+    Tagging with `1 << 32` and pairing with SkyLight's `SLSWMBridgedWindow`
+    (`initWithWindowID:`, `setWindowLevel:`, `orderWindow:relativeToID:relativeTo:orderGroup:`)
+    alongside `SLSTransactionOrderWindow` honors exact relative ordering
+    (directly above `target`, behind any window in front of `target`, and
+    above attached sheets) completely off-main on `Border.queue` (**0.08 ms
+    median, 0.1 ms max**, 0 ms on main vs 0.3–11 ms AppKit main-thread
+    `order`). Still ordered in at alpha 0 when hidden (`closeslowcheck`).
+  - **Same-frame move AND resize tracking (`BorderFollower`)**: WindowServer
+    posts `806` (moved), `807` (resized), and `808` (reordered) immediately
+    after mutating bounds and *before* compositing the next vsync frame,
+    received on a dedicated connection (`cid2`) and `.userInteractive` runloop
+    thread. Bounds reads use **`cid2`** (~20 µs median, 62 µs max — avoids
+    `mainCid` 2.75 ms stalls). Moves (`806`) translate the single GPU border
+    (~18 µs); resizes (`807`) atomically update `CALayer` frames +
+    `SLSTransactionSetWindowShape` (MUST pass local `(0, 0, w, h)` origin +
+    `SLSTransactionMoveWindowWithGroup` — screen-origin shapes drift!) via
+    Apple's `CAFenceHandle` entanglement protocol (verified from
+    `WindowManager.app`): `+[CAFenceHandle newFenceFromDefaultServer]`,
+    `addFence:` on BOTH `SLSTransactionGetFencingContext(txn)` AND the
+    border's `caContext`, `CATransaction.commit()` *before*
+    `SLSTransactionCommitUsingMethod(txn, 3)`, then `CATransaction.flush()`
+    and `invalidate` (~0.20 ms, zero cross-frame shape/layer tearing).
+    `recutBorder()` skips `setHoles` while animating/dragging and `setHoles`
+    is a no-op when cutouts are unchanged so stale frames never overwrite live
+    resizes.
+    Measured from a 3rd process across all 4 edges (`probes/phase3check.py`,
+    `bench_phase3.py`): real mouse bottom-right drag **0.26 ms median,
+    0.40 ms max**; top-left drag (origin+size) **0.29 ms median, 0.37 ms
+    max**; animated tile resize **0.32 ms median**, **0 missed steps**,
+    **0 hidden samples**, **0 `border-moved-before-window`**, **zero fade-out**.
+    `--border-no-follow` turns following off (restoring fade-out).
+    Reorders (`808`) re-order immediately on the event thread and trigger
+    main `recutBorder()` to verify attached sheets.
+    (`--border-cutouts` keeps the legacy level `normal+1` + `CAShapeLayer`
+    cut-out path.)
 - Window corner radius: `SLSWindowIteratorGetResolvedCornerRadii` (via
   `SLSWindowQueryWindows`; returns two doubles) — 16 px for every app
   window, dialog and panel on macOS 27 (12 on earlier releases). ~25 µs,
@@ -241,8 +329,9 @@ symbol and a 0 return don't mean the call worked.
   desktop only if it is one, else the first desktop a display shows later.
   It used to be whichever was showing, so after a start under a fullscreen
   app the desktop counted as "another Space".
-- **WindowServer window events reach a normal AppKit app** (not used
-  yet; measured 2026-12-18 with test windows, SIP on):
+- **WindowServer window events reach a normal AppKit app** (used by the
+  border follower: moves, resizes and order of tiles; measured 2026-12-18 with
+  test windows, SIP on):
   `SLSRegisterNotifyProc(proc, event, ctx)` after
   `SLSRequestNotificationsForWindows(cid, wids, n)` (asked again for new
   windows) delivers 806 moved, 807 resized, 808 reordered (a level change
@@ -366,10 +455,30 @@ the next two points.
   `no divider`.
 - A window that won't grow to its tile leaves the rest of the tile empty;
   the border is around the window.
-- Not followed: a window that changes its own frame later with no rescan
-  of its app (rescans come with its window, focus and launch events): its
-  border stays where it last rested until then. An app more than ~400 ms
-  late with a resize can still be taken to have a minimum, as before.
+- **A tile its app moves or resizes by itself** (Zoom widens its window,
+  clamped to the screen at x=0, as its chat opens, and restores its old frame
+  as it closes; seen 2026-12-19, 806/807 recorded from another process): the
+  follower's connection takes 806/807 for every tiled window showing
+  (`BorderFollower.watch`, refreshed at each layout), one callback per window
+  at a time. With no mouse button down, no animation and no write of ours in
+  the last second, the frame is read from the WindowServer (off main) once
+  the WindowServer (off main) once it has been still for 40 ms and the tile
+  put back (`putBackIfLeft`, also latching it into a hard-clipped Space
+  when `clip_self_resizing = true`). If a self-resize arrives while the
+  mouse button is still down (e.g. Zoom widening on `mouseDown` inside its
+  chat list), it is queued in `pendingSelfCheck` instead of being dropped or
+  misclassified as an edge-resize drag, and checked immediately on `mouseUp`.
+  An app that fights our put-back unprompted (snapping back to the same
+  off-tile size 3 times within 1.2 s with no user click/key in between) is
+  left where it puts the window for 30 s (unclipped), the border around it
+  there; user-triggered switches (e.g. clicking between Zoom chats every
+  0.7–1.0 s) reset the counter so put-backs never pause during rapid chat
+  switching. Before, nothing happened until the app's next rescan (18 s
+  later in that case), the border left around the tile. The GPU border
+  follows the resize live as it happens and lands with the put-back
+  (`probes/selfresizecheck.py`).
+  Zoom kept every frame written to it with Miter stopped (8 writes, either
+  order, with and without the AXEnhancedUserInterface toggle).
 - A held mouse button while a layout moves windows isn't a drag: a tile
   being animated or placed in the last half second, or one whose window
   the pointer isn't on, is moving because Miter moved it. It used to be

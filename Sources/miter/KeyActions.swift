@@ -69,6 +69,9 @@ struct KeyActionValue: Hashable {
     var amount = 50.0
     var command = ""
     var app = "default_browser"
+    /// Custom menu/item for `new_window` (e.g. Finder's `"New Finder Window"`), preserved on edit.
+    var menu: String?
+    var item: String?
     /// `{ selector = …, wrap_around = … }` (move_workspace_to_display), kept as written.
     var wrapAround: Bool?
 
@@ -101,7 +104,10 @@ struct KeyActionValue: Hashable {
             let argv = (arg.array ?? []).compactMap(\.string)
             if argv == ["/usr/bin/true"] { name = "swallow" }
             command = argv.map(Self.shellQuote).joined(separator: " ")
-        case .app: app = arg.string ?? arg.table?["app"]?.string ?? "default_browser"
+        case .app:
+            app = arg.string ?? arg.table?["app"]?.string ?? "default_browser"
+            menu = arg.table?["menu"]?.string
+            item = arg.table?["item"]?.string
         }
     }
 
@@ -122,7 +128,14 @@ struct KeyActionValue: Hashable {
         case .axis: return one(.string(axis))
         case .amount: return one(.table([.init("amount", .number(amount))]))
         case .command: return one(.list(Self.shellSplit(command).map { .string($0) }, multiline: false))
-        case .app: return one(.string(app))
+        case .app:
+            if menu != nil || item != nil {
+                var fields: [TOMLEdit.Value.Field] = [.init("app", .string(app))]
+                if let menu { fields.append(.init("menu", .string(menu))) }
+                if let item { fields.append(.init("item", .string(item))) }
+                return one(.table(fields))
+            }
+            return one(.string(app))
         }
     }
 
@@ -143,7 +156,9 @@ struct KeyActionValue: Hashable {
     }
 
     static func shellQuote(_ s: String) -> String {
-        s.isEmpty || s.contains(where: { " \"'\\".contains($0) }) ? "\"" + s.replacingOccurrences(of: "\"", with: "\\\"") + "\"" : s
+        s.isEmpty || s.contains(where: { " \"'\\".contains($0) })
+            ? "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+            : s
     }
 
     /// "open -a \"Visual Studio Code\"" → ["open", "-a", "Visual Studio Code"].

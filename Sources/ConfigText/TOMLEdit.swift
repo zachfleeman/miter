@@ -28,6 +28,7 @@ public enum TOMLEdit {
                 if n == n.rounded(), abs(n) < 1e15 { return String(Int(n)) }
                 var s = String(format: "%.3f", n)
                 while s.hasSuffix("0") { s.removeLast() }
+                if s.hasSuffix(".") { s.removeLast() }
                 return s
             case .string(let s): return quote(s)
             case .strings(let a): return "[" + a.map(quote).joined(separator: ", ") + "]"
@@ -81,13 +82,16 @@ public enum TOMLEdit {
 
     private static func replace(_ text: String, section: String, key: String, with newKey: String, _ value: Value) -> String {
         guard isSectionName(section) else { return text }
-        var lines = text.components(separatedBy: "\n")
+        let crlf = text.contains("\r\n")
+        let normalized = crlf ? text.replacingOccurrences(of: "\r\n", with: "\n") : text
+        let eol = crlf ? "\r\n" : "\n"
+        var lines = normalized.components(separatedBy: "\n")
         let entry = Self.key(newKey) + " = " + value.toml
         guard let header = lines.firstIndex(where: { headerName($0) == section }) else {
             while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
             if !lines.isEmpty { lines.append("") }
             lines += ["[\(section)]", entry, ""]
-            return lines.joined(separator: "\n")
+            return lines.joined(separator: eol)
         }
         let end = lines[(header + 1)...].firstIndex(where: { headerName($0) != nil }) ?? lines.count
         var i = header + 1
@@ -98,7 +102,7 @@ public enum TOMLEdit {
                 let comment = trailingComment(lines[i + span - 1])
                 let indent = String(lines[i].prefix { $0 == " " || $0 == "\t" })
                 lines.replaceSubrange(i..<(i + span), with: [indent + entry + (comment.map { " " + $0 } ?? "")])
-                return lines.joined(separator: "\n")
+                return lines.joined(separator: eol)
             }
             i += valueSpan(lines, from: i)
         }
@@ -106,7 +110,7 @@ public enum TOMLEdit {
         var at = end
         while at > header + 1, lines[at - 1].trimmingCharacters(in: .whitespaces).isEmpty { at -= 1 }
         lines.insert(entry, at: at)
-        return lines.joined(separator: "\n")
+        return lines.joined(separator: eol)
     }
 
     /// Dotted bare names only ("settings.border"): anything else could inject TOML.
@@ -122,7 +126,10 @@ public enum TOMLEdit {
 
     /// `text` without `[section]` `key`, all lines of its value included.
     public static func remove(_ text: String, section: String, key: String) -> String {
-        var lines = text.components(separatedBy: "\n")
+        let crlf = text.contains("\r\n")
+        let normalized = crlf ? text.replacingOccurrences(of: "\r\n", with: "\n") : text
+        let eol = crlf ? "\r\n" : "\n"
+        var lines = normalized.components(separatedBy: "\n")
         guard let header = lines.firstIndex(where: { headerName($0) == section }) else { return text }
         let end = lines[(header + 1)...].firstIndex(where: { headerName($0) != nil }) ?? lines.count
         var i = header + 1
@@ -130,7 +137,7 @@ public enum TOMLEdit {
             let span = valueSpan(lines, from: i)
             if keyName(lines[i]) == key {
                 lines.removeSubrange(i..<(i + span))
-                return lines.joined(separator: "\n")
+                return lines.joined(separator: eol)
             }
             i += span
         }

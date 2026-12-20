@@ -29,12 +29,6 @@ def helper(n, tag):
     text = open(hl).read()
     return cmd, int(re.search(r"READY pid=(\d+)", text)[1]), [int(w) for w in re.findall(r"WIN idx=\d+ wid=(\d+)", text)]
 def frames(): return {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in daemon.wmtool("list").splitlines()}
-def border_state():
-    daemon.ctl("dump"); time.sleep(0.3)
-    line = [l for l in log().splitlines() if l.startswith("border:")][-1]
-    holes = [tuple(int(v) for v in re.split(r"[ ,x]", h.strip())) for h in re.findall(r"holes \[(.*?)\]", line)[0].split(";") if h.strip()]
-    m = re.search(r"drawn inside holes (\d+), cut outside holes (\d+)", line)
-    return holes, (int(m[1]), int(m[2])) if m else (None, None), line
 
 def front(pid): return [int(x) for x in daemon.wmtool("focused", pid).split()[:2]]
 def order(): return [int(l.split()[0]) for l in daemon.wmtool("list").splitlines()]

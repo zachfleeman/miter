@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
@@ -15,9 +16,9 @@ final class Hotkeys {
         key: Int64(kVK_Escape), mods: [.maskCommand, .maskAlternate, .maskControl, .maskShift],
         command: .quit, repeats: false, label: "Cmd+Alt+Ctrl+Shift+Escape")
 
-    init(bindings: [KeyBinding]) { self.bindings = bindings + [Hotkeys.emergencyQuit] }
+    init(bindings: [KeyBinding]) { self.bindings = bindings }
 
-    func update(_ bindings: [KeyBinding]) { self.bindings = bindings + [Hotkeys.emergencyQuit] }
+    func update(_ bindings: [KeyBinding]) { self.bindings = bindings }
 
     /// While Settings records a shortcut, keys go to it (emergency quit still works).
     nonisolated(unsafe) static var paused = false
@@ -76,9 +77,17 @@ final class Hotkeys {
         guard type == .keyDown else { return false }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
         let mods = event.flags.intersection(Hotkeys.relevant)
-        if Hotkeys.paused, !(key == Hotkeys.emergencyQuit.key && mods == Hotkeys.emergencyQuit.mods) { return false }
-        guard let b = bindings.first(where: { $0.key == key && $0.mods == mods }) else { return false }
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        // Emergency quit always wins — never shadowed by user `[keys]` or `Hotkeys.paused`.
+        if key == Hotkeys.emergencyQuit.key && mods == Hotkeys.emergencyQuit.mods {
+            if !isRepeat { manager.run(Hotkeys.emergencyQuit.command, from: "key") }
+            return true
+        }
+        if Hotkeys.paused && NSApp.isActive { return false }
+        guard let b = bindings.last(where: { $0.key == key && $0.mods == mods }) else {
+            manager.lastUserInputAt = nowNS()
+            return false
+        }
         if !isRepeat { Hotkeys.recordDelivery(event.timestamp, posted: event.getIntegerValueField(.eventSourceUnixProcessID) != 0) }
         if !isRepeat || b.repeats { manager.run(b.command, from: "key") }
         return true

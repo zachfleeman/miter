@@ -590,3 +590,156 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     var moved = two; moved.pins = [1: 4]
     #expect(moved.pinMoves() == [.transfer(workspace: 1, from: 1, to: 4)])
 }
+
+@Test func springCriticallyDampedConvergesWithoutOvershoot() {
+    var sv = SpringValue(value: 0, target: 1000)
+    var peak = 0.0
+    var settled = false
+    for _ in 0..<200 {
+        settled = sv.step(dt: 1.0 / 120.0, spring: .smooth)
+        peak = max(peak, sv.value)
+        if settled { break }
+    }
+    #expect(settled)
+    #expect(sv.value == 1000)
+    #expect(sv.velocity == 0)
+    #expect(peak <= 1000.01)
+}
+
+@Test func springBouncyOvershootsAndSettles() {
+    var sv = SpringValue(value: 0, target: 1000)
+    var peak = 0.0
+    var settled = false
+    for _ in 0..<300 {
+        settled = sv.step(dt: 1.0 / 120.0, spring: .bouncy)
+        peak = max(peak, sv.value)
+        if settled { break }
+    }
+    #expect(settled)
+    #expect(sv.value == 1000)
+    #expect(peak > 1005.0)
+}
+
+@Test func springRectPreservesVelocityOnRetarget() {
+    let a = Rect(x: 0, y: 0, width: 500, height: 800)
+    let b = Rect(x: 500, y: 0, width: 500, height: 800)
+    let c = Rect(x: 1000, y: 0, width: 600, height: 800)
+    var sr = SpringRect(from: a, to: b)
+    for _ in 0..<8 { _ = sr.step(dt: 1.0 / 120.0, spring: .snappy) }
+    let vxBefore = sr.x.velocity
+    let xBefore = sr.x.value
+    #expect(vxBefore > 100)
+    sr.retarget(to: c)
+    #expect(sr.x.velocity == vxBefore)
+    #expect(sr.x.value == xBefore)
+    var settled = false
+    for _ in 0..<300 {
+        if sr.step(dt: 1.0 / 120.0, spring: .snappy) { settled = true; break }
+    }
+    #expect(settled)
+    #expect(sr.current == c)
+}
+
+@Test func workspaceMapFixesExhaustiveStateSpace() {
+    // Exhaustively verify (displays=2, count=2), (displays=2, count=3), and (displays=3, count=3):
+    // 0 unresolved problems and 0 transfers into an already-occupied destination.
+    for (numDisplays, count) in [(2, 2), (2, 3), (3, 3)] {
+        let order: [WorkspaceMap.DisplayID] = (1...numDisplays).map { UInt32($0) }
+        let occMasks = 1 << count
+        var activeTuples: [[Int]] = [[]]
+        for _ in 0..<numDisplays { activeTuples = activeTuples.flatMap { t in (0..<count).map { t + [$0] } } }
+        var occTuples: [[Int]] = [[]]
+        for _ in 0..<numDisplays { occTuples = occTuples.flatMap { t in (0..<occMasks).map { t + [$0] } } }
+
+        for act in activeTuples {
+            for occ in occTuples {
+                var active: [WorkspaceMap.DisplayID: Int] = [:]
+                var occupied: [WorkspaceMap.DisplayID: Set<Int>] = [:]
+                for (idx, d) in order.enumerated() {
+                    active[d] = act[idx]
+                    var s = Set<Int>()
+                    for w in 0..<count where (occ[idx] & (1 << w)) != 0 { s.insert(w) }
+                    occupied[d] = s
+                }
+                var m = WorkspaceMap(count: count, order: order, active: active, occupied: occupied)
+                let changes = m.fixes()
+                for c in changes {
+                    if case .transfer(let ws, _, let to) = c {
+                        #expect(m.occupied[to]?.contains(ws) != true, "transfer into occupied workspace \(ws) on \(to)")
+                    }
+                    m.apply(c)
+                }
+                #expect(m.problems.isEmpty, "unresolved problems: \(m.problems) for act=\(act) occ=\(occ)")
+            }
+        }
+    }
+    // Missing active[d] is also repaired.
+    var missing = WorkspaceMap(count: 2, order: [1, 2], active: [1: 0], occupied: [1: [0], 2: [1]])
+    for c in missing.fixes() { missing.apply(c) }
+    #expect(missing.problems.isEmpty)
+}
+
+@Test func workspaceSetRemoveClearsFloatingLastFocused() {
+    let ws = WorkspaceSet(count: 3)
+    ws.lastFocused[0] = 99   // floating window, never inserted into trees[0]
+    ws.remove(99)
+    #expect(ws.lastFocused[0] == nil)
+}
+
+@Test func navigationReachesMiddleOverlappingAndColocatedTiles() {
+    // 3 overlapping minimum-size tiles in a row: middle W2(30) must be reachable from both sides.
+    let row: [WindowID: Rect] = [
+        10: Rect(x: 0, y: 0, width: 900, height: 800),
+        30: Rect(x: 270, y: 0, width: 900, height: 800),
+        20: Rect(x: 540, y: 0, width: 900, height: 800),
+    ]
+    #expect(Navigation.neighbor(of: 10, in: row, direction: .right) == 30)
+    #expect(Navigation.neighbor(of: 30, in: row, direction: .right) == 20)
+    #expect(Navigation.neighbor(of: 20, in: row, direction: .left) == 30)
+    #expect(Navigation.neighbor(of: 30, in: row, direction: .left) == 10)
+
+    // Identical-rect pair above a 3rd tile: W2(20) must be reachable from W1(10).
+    let stacked: [WindowID: Rect] = [
+        10: Rect(x: 0, y: 0, width: 1000, height: 450),
+        20: Rect(x: 0, y: 0, width: 1000, height: 450),
+        30: Rect(x: 0, y: 460, width: 1000, height: 440),
+    ]
+    #expect(Navigation.neighbor(of: 10, in: stacked, direction: .down) == 20)
+    #expect(Navigation.neighbor(of: 20, in: stacked, direction: .down) == 30)
+    #expect(Navigation.neighbor(of: 20, in: stacked, direction: .up) == 10)
+
+    // Centered floating window over a full-screen tile shares exact center: reachable by direction.
+    let centered: [WindowID: Rect] = [
+        10: Rect(x: 0, y: 0, width: 1000, height: 800),
+        20: Rect(x: 150, y: 120, width: 700, height: 560),
+    ]
+    #expect(Navigation.neighbor(of: 10, in: centered, direction: .right) == 20)
+    #expect(Navigation.neighbor(of: 20, in: centered, direction: .left) == 10)
+}
+
+@Test func constraintsPlaceNonZeroWhenRoomNonPositiveAndStackOffsetClamped() {
+    // 5 parts in 100 px with 30 px gaps -> room = -20, min = 0: must not collapse to 0 px.
+    let placed = place(100, gap: 30, want: [1, 1, 1, 1, 1], min: [0, 0, 0, 0, 0])
+    #expect(placed.allSatisfy { $0.length > 0 && $0.start >= 0 && $0.start + $0.length <= 100.01 })
+    // Negative stackOffset must clamp to 0 (no off-screen frames).
+    let d = Dwindle()
+    d.insert(1, splitting: nil); d.insert(2, splitting: 1, in: screen)
+    d.toggleStack(1, in: screen)
+    let f = d.frames(in: screen, stackOffset: -40)
+    #expect(f[1]!.x >= screen.x && f[2]!.x >= screen.x)
+}
+
+@Test func springHandlesExtremeTimestepsAndOverdampedCancellation() {
+    for s in [Spring.smooth, Spring.snappy, Spring.bouncy, Spring(response: 0.24, dampingRatio: 1e9), Spring(response: .infinity, dampingRatio: .nan)] {
+        for dt in [1e308, Double.infinity, 0.0, -1.0] {
+            var v = 0.0, vel = 100.0
+            s.step(value: &v, velocity: &vel, target: 500, dt: dt)
+            #expect(v.isFinite && vel.isFinite)
+        }
+    }
+    // High overdamping must still converge cleanly without catastrophic cancellation.
+    let over = Spring(response: 0.24, dampingRatio: 1e8)
+    var v = 0.0, vel = 0.0
+    over.step(value: &v, velocity: &vel, target: 1000, dt: 1e9)
+    #expect(v > 500 && v.isFinite)
+}

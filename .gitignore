@@ -4,6 +4,7 @@ probes/*.dylib
 probes/*.o
 
 .build/
+.vscode/
 *.swiftmodule
 axbench
 probes/wmtool

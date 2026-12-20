@@ -30,16 +30,15 @@ def helper(n, tag):
     return cmd, [int(w) for w in re.findall(r"WIN idx=\d+ wid=(\d+)", open(hl).read())]
 def frames(): return {int(l.split()[0]): tuple(int(x) for x in l.split()[3:7]) for l in daemon.wmtool("list").splitlines()}
 def inactive():
-    """{wid: (frame, holes, drawn_in, cut_out)} from dump."""
+    """{wid: frame} from dump."""
     daemon.ctl("dump"); time.sleep(0.3)
     lines = [l for l in log().splitlines() if l.startswith("inactive borders:") or l.startswith("focused:")]
     last = lines[-1] if lines and lines[-1].startswith("inactive") else ""
     out = {}
     for part in last[len("inactive borders: "):].split(" | ") if last else []:
-        m = re.match(r"(\d+) around (-?\d+),(-?\d+) (\d+)x(\d+) holes \[(.*?)\] .*drawn inside holes (\d+), cut outside holes (\d+)", part)
+        m = re.match(r"(\d+) around (-?\d+),(-?\d+) (\d+)x(\d+)", part)
         if m:
-            holes = [tuple(int(v) for v in re.split(r"[ ,x]", h.strip())) for h in m[6].split(";") if h.strip()]
-            out[int(m[1])] = (tuple(int(v) for v in m.group(2, 3, 4, 5)), holes, int(m[7]), int(m[8]))
+            out[int(m[1])] = tuple(int(v) for v in m.group(2, 3, 4, 5))
     return out
 def miter_pid(): return int(subprocess.run(["pgrep", "-f", re.escape(daemon.BIN)], capture_output=True, text=True).stdout.split()[0])
 def border_windows(): return [l for l in daemon.wmtool("owned", miter_pid()).splitlines() if l.split()[1] == "0" and float(l.split()[2]) > 0]   # layer 3 has the parking cover
@@ -62,7 +61,7 @@ try:
     open(fcmd, "a").write("front 0\n"); time.sleep(0.8)      # F's app brings it forward, no event
     fr = frames(); ib = inactive()
     check("every showing window but the focused one has an inactive border", set(ib) == {b, c, f}, f"{sorted(ib)}")
-    check("...each around its own frame", all(ib[w][0] == fr[w] for w in ib), f"{ {w: (ib[w][0], fr[w]) for w in ib} }")
+    check("...each around its own frame", all(ib[w] == fr[w] for w in ib), f"{ {w: (ib[w], fr[w]) for w in ib} }")
     st = daemon.stack(); o = [w for w, _, _, _ in st]
     rings = {w: daemon.border_of(w, st) for w in (b, c, f)}
     check("...and directly above it in the window order", all(r and r[1] == 0 for r in rings.values()), f"{rings}")

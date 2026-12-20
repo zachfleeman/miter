@@ -68,15 +68,15 @@ final class ParkingCovers {
         guard let screen = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.id
         }), let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return }
-        let key = "\(url.path)|\(left)"
-        guard painted[d.id] != key else { return }
-        painted[d.id] = key
         let opts = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
         let layout = WallpaperLayout(
             scaling: (opts[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) },
             clip: (opts[.allowClipping] as? NSNumber)?.boolValue ?? true,
             fill: (opts[.fillColor] as? NSColor)?.cgColor ?? NSColor.black.cgColor)
         let scale = screen.backingScaleFactor
+        let key = "\(url.path)|\(left)|\(Int(d.frame.width))x\(Int(d.frame.height))@\(scale)|\(layout.scaling?.rawValue ?? 0)|\(layout.clip)"
+        guard painted[d.id] != key else { return }
+        painted[d.id] = key
         let strip = stripRect(d, left: left)
         let display = d.frame
         let id = d.id

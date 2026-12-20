@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import daemon
 
-QUICK = ["regress", "bordercheck", "followcheck", "closecheck", "floatcheck", "sleepcheck", "settingscheck", "globalcheck"]
+QUICK = ["regress", "bordercheck", "compositorcheck", "closecheck", "floatcheck", "sleepcheck", "settingscheck", "globalcheck"]
 TWO_DISPLAYS = {"globalcheck", "displaycheck"}
 BY_HAND = {"dropcheck"}
 
