@@ -16,6 +16,7 @@ animate = true
 animation_duration = 0.303
 focus_follows_mouse = false
 hot_reload = true
+hide_apps = true                   # on macOS 27.3+ (or hide_in_space = false), hide off-workspace apps cleanly via AppKit
 floating_on_top = true
 gpu_translations = true            # 120 Hz pure-GPU swaps (zero text stretch, 0-lag border)
 scratchpad_animation = true        # 120 Hz GPU slide+fade for scratchpad on a level-2 Space

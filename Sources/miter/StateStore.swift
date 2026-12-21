@@ -17,6 +17,8 @@ struct SavedState: Codable, Sendable {
     var appMinSizes: [String: MinSize]? = nil
     /// Floating windows parked off-screen: where they come back to (survives a crash).
     var parked: [String: ParkedFrame]? = nil
+    /// PIDs of apps hidden by Miter (`hide_apps`) so a restart after crash unhides them cleanly.
+    var hiddenApps: [Int32]? = nil
 
     struct ParkedFrame: Codable, Sendable { var x, y, width, height: Double; var pid: Int32 }
     /// Windows in native fullscreen: the tile each comes back to.

@@ -168,6 +168,9 @@ extension WindowManager {
         reserveSlot(for: target.bundleID, timeout: isRunning ? 1.5 : 6)
         if let running = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).first,
            let worker = workers[running.processIdentifier] {
+            if appHidden.contains(running.processIdentifier) {
+                unhideApp(running.processIdentifier, parkHidden: true)
+            }
             worker.pressMenuItem(menu: menu, item: item) { [weak self] ok, ns in
                 if ok {
                     self?.log(String(format: "  pressed %@ › %@ in %@ (%.1f ms)", menu, item, worker.name, Double(ns) / 1e6))
@@ -255,6 +258,7 @@ extension WindowManager {
                     $0.value.display == d.id && $0.value.workspace == active && $0.value.floating
                 }?.key
                 if let back = remembered ?? set.activeTree.windowIDs.first ?? floatingHere {
+                    if self.usesAppHiding, let bm = self.windows[back] { _ = NSRunningApplication(processIdentifier: bm.pid)?.activate() }
                     self.focus(back)
                     return
                 }
@@ -319,6 +323,9 @@ extension WindowManager {
         }
         if scratchVisible {
             let now = nowNS()
+            for wid in scratch {
+                if let m = windows[wid], appHidden.contains(m.pid) { unhideApp(m.pid, parkHidden: true) }
+            }
             // Centred over the current workspace, cascading.
             for (i, wid) in scratch.enumerated() {
                 guard let m = windows[wid] else { continue }
@@ -335,9 +342,10 @@ extension WindowManager {
             if hidesInSpace { flushSpaces() }
             if let last = scratch.last { focus(last) }
         } else {
+            focusBack()
             for wid in scratch { hide(wid) }
             if hidesInSpace { flushSpaces() }
-            focusBack()
+            updateCovers()
         }
         syncCompositorSpaces()
         what = "scratchpad \(scratchVisible ? "shown" : "hidden")"
@@ -423,6 +431,10 @@ extension WindowManager {
                 if floatingOnTop { hideInSpace(wid) } else { spaceHidden.remove(wid); pendingHide.remove(wid) }
             }
             if hidesInSpace { flushSpaces() }
+        }
+        if !usesAppHiding, !appHidden.isEmpty || !appHideLate.isEmpty {
+            for pid in Array(appHidden.union(appHideLate)) { unhideApp(pid, parkHidden: true) }
+            updateCovers()
         }
         if old.masterRatio != config.masterRatio {
             // Workspaces still at the old default master width follow the new one.
@@ -791,6 +803,7 @@ extension WindowManager {
                     $0.key != f && $0.value.display == m.display && $0.value.workspace == active && $0.value.floating
                 }?.key
                 if let back = remembered ?? set.activeTree.windowIDs.first ?? floatingHere {
+                    if self.usesAppHiding, let bm = self.windows[back] { _ = NSRunningApplication(processIdentifier: bm.pid)?.activate() }
                     self.focus(back)
                     return
                 }
@@ -804,8 +817,9 @@ extension WindowManager {
             SpaceHider.shared.assignToScratchSpace([CGWindowID(f)], shown: scratchVisible, borderSurface: border?.surface)
             if !scratchVisible { focusRemaining() }
         } else if !scratchVisible {
-            hide(f)
             focusRemaining()
+            hide(f)
+            updateCovers()
         }
         stateChanged()
         return "moved \(f) \(name(f)) to the scratchpad"
@@ -918,9 +932,13 @@ extension WindowManager {
         var out = WindowManager.doctorBasics(config: config)
         func ok(_ s: String) { out.append("ok  " + s) }
         func bad(_ s: String) { out.append("!!  " + s) }
-        let stuck = workers.values.filter { axRetry[$0.pid] != nil }.map(\.name)
-        if stuck.isEmpty { ok("\(windows.count) windows managed in \(workers.count) apps") }
-        else { bad("not answering Accessibility (retrying): \(stuck.sorted().joined(separator: ", "))") }
+        let denied = workers.values.filter { $0.apiDenied.load() > 0 }.map(\.name)
+        let stuck = workers.values.filter { axRetry[$0.pid] != nil && $0.apiDenied.load() == 0 }.map(\.name)
+        if !denied.isEmpty {
+            bad("Accessibility denied by app (macOS 27.3+ per-app grant): \(denied.sorted().joined(separator: ", "))")
+        }
+        if stuck.isEmpty && denied.isEmpty { ok("\(windows.count) windows managed in \(workers.count) apps") }
+        else if !stuck.isEmpty { bad("not answering Accessibility (retrying): \(stuck.sorted().joined(separator: ", "))") }
         let saved = SavedState.load()
         let gone = (saved.parked ?? [:]).filter { windows[WindowID($0.key) ?? 0] == nil && !stillRestoring($0.value.pid) }
         if gone.isEmpty { ok("saved state \(SavedState.path)") }
@@ -935,8 +953,10 @@ extension WindowManager {
         func bad(_ s: String) { out.append("!!  " + s) }
         let exe = realExecutablePath() ?? CommandLine.arguments[0]
         ok("Miter \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev") running: \(exe)")
-        if AXIsProcessTrusted() { ok("Accessibility allowed") }
-        else {
+        if AXTrust.isTrustedForAllApps() { ok("Accessibility allowed (all applications)") }
+        else if AXIsProcessTrusted() {
+            bad("Accessibility is only allowed for some apps (macOS 27.3+): System Settings › Privacy & Security › Accessibility › Miter › allow all applications")
+        } else {
             bad("Accessibility not allowed: System Settings › Privacy & Security › Accessibility › Miter")
             // A grant is tied to identity + signature: one left from another build shows as on but doesn't apply.
             bad("  already listed and on? It's an older build's: `tccutil reset Accessibility \(Bundle.main.bundleIdentifier ?? "dev.miter")`, then restart Miter and allow it")
@@ -981,7 +1001,9 @@ extension WindowManager {
         p(Hotkeys.deliverySummary)
         p("border follower: \(BorderFollower.shared.summary)")
         if let statusBar { p("menu bar: \(statusBar.summary)") }
-        p("hiding: " + (hidesInSpace ? "in a Space of ours (\(spaceHidden.count) window(s) there)" : "parked at a display corner")
+        p("hiding: " + (hidesInSpace ? "in a Space of ours (\(spaceHidden.count) window(s) there)"
+            : usesAppHiding ? "hiding off-workspace apps (\(appHidden.count) hidden) + corner parking for split apps"
+            : "parked at a display corner")
           + "; floating_on_top=\(floatingOnTop) (\(SpaceHider.shared.pinnedFloatingIDs.count) pinned)"
           + "; clipped=\(SpaceHider.shared.clippedIDs)"
           + (usesWorkspaceSpaces ? "; workspace_spaces=true (\(workspaceTransition.rawValue))" : "")

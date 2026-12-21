@@ -91,8 +91,12 @@ struct Config {
     var file = Config.defaultPath
     var hotReload = true          // reload when the file changes
     /// Hidden workspaces' windows go to a Space of Miter's own instead of a display corner
-    /// (SpaceHider; macOS 26+). Read at start.
+    /// (SpaceHider; macOS 26–27.2). Read at start.
     var hideInSpace = true
+    /// When private-Space hiding is unavailable (macOS 27.3+, macOS < 26, or `hide_in_space = false`),
+    /// hide off-workspace apps via `NSRunningApplication.hide()` (zero AX moves, zero corner sliver)
+    /// and use corner parking only for apps split across visible and hidden workspaces.
+    var hideApps = true
     /// Pin showing floating windows above all tiles (and strictly below the menu bar) using a
     /// level-1 private Space (macOS 26+). Zero focus-hopping.
     var floatingOnTop = true
@@ -162,6 +166,8 @@ struct Config {
                 c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
             case ("settings", "hide_in_space"):
                 c.hideInSpace = value.bool ?? c.hideInSpace
+            case ("settings", "hide_apps"):
+                c.hideApps = value.bool ?? c.hideApps
             case ("settings", "floating_on_top"):
                 c.floatingOnTop = value.bool ?? c.floatingOnTop
             case ("settings", "clip_self_resizing"):

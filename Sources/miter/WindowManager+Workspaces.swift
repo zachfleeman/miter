@@ -584,6 +584,7 @@ extension WindowManager {
         suppressFollowUntil = nowNS() + 400_000_000
         if zoomed[d] != nil { zoomed[d] = nil }
 
+        var unhidIncoming = Set<pid_t>()
         if usesWorkspaceSpaces {
             var outgoing: [WindowID] = []
             for (wid, m) in windows where m.display == d && m.workspace == old {
@@ -644,11 +645,32 @@ extension WindowManager {
             syncCompositorSpaces()
             if style == .none { verifyHidden(outgoing) }
         } else {
+            let incomingPids = Set(windows.values.filter { $0.display == d && $0.workspace == new }.map(\.pid))
+            for pid in incomingPids where appHidden.contains(pid) || appHideLate.contains(pid) {
+                let wasHidden = appHidden.contains(pid)
+                unhideApp(pid, parkHidden: true)
+                if wasHidden { unhidIncoming.insert(pid) }
+            }
             layout([d], animated: false)                                    // incoming tiled windows
             for (wid, m) in windows where m.display == d && m.workspace == new && m.floating {
-                unpark(wid, m)                                              // incoming floating windows
+                if unhidIncoming.contains(m.pid), parkedFrames[wid] == nil {
+                    stateChanged()
+                } else {
+                    unpark(wid, m)                                          // incoming floating windows
+                }
             }
             let outgoing = windows.filter { $0.value.display == d && $0.value.workspace == old }.map(\.key)
+            // Activate incoming app (or Finder on an empty workspace) BEFORE hiding outgoing apps
+            // so macOS never bounces focus to an unrelated app when the frontmost app hides.
+            if usesAppHiding {
+                let rem = set.lastFocused[new].flatMap { windows[$0].map { $0.display == d && $0.workspace == new } == true ? $0 : nil }
+                let flt = windows.first { $0.value.display == d && $0.value.workspace == new && $0.value.floating }?.key
+                if let next = target ?? rem ?? set.activeTree.windowIDs.first ?? flt, let nm = windows[next] {
+                    _ = NSRunningApplication(processIdentifier: nm.pid)?.activate()
+                } else {
+                    focusDesktop()
+                }
+            }
             for wid in outgoing { hide(wid) }
             if hidesInSpace { flushSpaces() }          // hide and show now, not after what main has queued
             syncCompositorSpaces()
@@ -660,9 +682,10 @@ extension WindowManager {
         let remembered = set.lastFocused[new].flatMap { windows[$0].map { $0.display == d && $0.workspace == new } == true ? $0 : nil }
         let floatingHere = windows.first { $0.value.display == d && $0.value.workspace == new && $0.value.floating }?.key
         if let next = target ?? remembered ?? set.activeTree.windowIDs.first ?? floatingHere {
-            // When hiding in a private Space, incoming windows already kept their exact tiles:
-            // focus immediately without waiting behind slow apps' AX frame queues (e.g. Music 90 ms).
-            focus(next, afterFrames: !hidesInSpace)
+            // When hiding in a private Space or unhiding an app-hidden app, incoming windows already
+            // kept their exact tiles: focus immediately without waiting behind slow AX queues.
+            let keptFrames = hidesInSpace || unhidIncoming.contains(windows[next]?.pid ?? 0)
+            focus(next, afterFrames: !keptFrames)
         } else {
             focused = nil
             focusDesktop()
@@ -688,23 +711,33 @@ extension WindowManager {
             switchWorkspace(m.display, to: j, focus: f, backAndForth: false)
         } else {
             set.lastFocused[j] = f
+            let active = set.active
+            let floatingHere = windows.first { $0.value.display == m.display && $0.value.workspace == active && $0.value.floating }?.key
+            let next = set.lastFocused[active].flatMap { windows[$0].map { $0.display == m.display && $0.workspace == active } == true ? $0 : nil }
+                ?? set.activeTree.windowIDs.first ?? floatingHere
+            if usesAppHiding {
+                if let next, let nm = windows[next] { _ = NSRunningApplication(processIdentifier: nm.pid)?.activate() }
+                else { focusDesktop() }
+            }
             hide(f)
             updateCovers()
             stateChanged()
             checkParkedExposure([f])
             layout([m.display])
-            let active = set.active
-            let floatingHere = windows.first { $0.value.display == m.display && $0.value.workspace == active && $0.value.floating }?.key
-            let next = set.lastFocused[active].flatMap { windows[$0].map { $0.display == m.display && $0.workspace == active } == true ? $0 : nil }
-                ?? set.activeTree.windowIDs.first ?? floatingHere
             if let next { focus(next) } else { focused = nil; focusDesktop() }
         }
         return "moved \(f) \(name(f)) to workspace \(j + 1)\(follow ? " and followed" : "")"
     }
 
-    /// Parks a window off the display's bottom corner (a sliver stays; see ParkingCovers).
+    /// Hides a window via SpaceHider (macOS 26–27.2), `NSRunningApplication.hide()` when all of
+    /// its app's windows are off-workspace (`hide_apps`), or corner parking (`park`).
     func hide(_ wid: WindowID, carry: (@Sendable (Rect) -> Rect)? = nil) {
-        guard hidesInSpace, let m = windows[wid] else { park(wid, carry: carry); return }
+        guard let m = windows[wid] else { return }
+        guard hidesInSpace else {
+            if carry == nil, hideAppIfEligible(m.pid) { return }
+            park(wid, carry: carry)
+            return
+        }
         let wasComp = anims[wid]?.isCompositor == true || SpaceHider.shared.isTransforming(CGWindowID(wid))
         anims[wid] = nil
         if wasComp { finishCompositorTransform(wid) }
@@ -780,7 +813,7 @@ extension WindowManager {
 
     func applyCovers() {
         var parked = Set<CGDirectDisplayID>()
-        for (wid, m) in windows where !spaceHidden.contains(wid) && !isShowing(m) {
+        for (wid, m) in windows where !spaceHidden.contains(wid) && !appHidden.contains(m.pid) && !isShowing(m) {
             if usesScratchpadAnimation && m.workspace == WindowManager.scratchpad { continue }
             if usesWorkspaceSpaces, m.workspace != WindowManager.scratchpad,
                !(floatingOnTop && m.floating), !clippedTiles.contains(wid) { continue }
@@ -794,7 +827,8 @@ extension WindowManager {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self else { return }
             for wid in wids {
-                guard let m = self.windows[wid], !self.spaceHidden.contains(wid), let set = self.spaces[m.display], m.workspace != set.active,
+                guard let m = self.windows[wid], !self.spaceHidden.contains(wid), !self.appHidden.contains(m.pid),
+                      let set = self.spaces[m.display], m.workspace != set.active,
                       let d = self.displays.first(where: { $0.id == m.display }), let b = SkyLight.bounds(wid) else { continue }
                 let w = max(0, min(b.maxX, d.frame.maxX) - max(b.minX, d.frame.x))
                 if w > ParkingCovers.stripWidth {
@@ -960,7 +994,8 @@ extension WindowManager {
             && NSRunningApplication(processIdentifier: p.pid) != nil {   // apps that haven't answered yet keep theirs
             parked[key] = p
         }
-        s.parked = parked
+        s.parked = parked.isEmpty ? nil : parked
+        s.hiddenApps = appHidden.isEmpty ? nil : Array(appHidden).sorted()
         return s
     }
 
@@ -1026,6 +1061,13 @@ extension WindowManager {
             WindowManager.dimQueue.sync { for d in dimsToClose { d.close() } }
         }
         covers.hideAll()
+        if !appHidden.isEmpty || !appHideLate.isEmpty {
+            let pids = Array(appHidden.union(appHideLate))
+            appHidden.removeAll()
+            appHideLate.removeAll()
+            hiddenAppPIDs.set(appHidden)
+            for pid in pids { _ = NSRunningApplication(processIdentifier: pid)?.unhide() }
+        }
         if hidesInSpace || SpaceHider.shared.activeSpaceCount.load() > 0 {
             // Everything hidden, pinned, clipped, scratchpad, or in workspace Spaces back on its own display's desktop.
             let hidden = spaceHidden

@@ -142,16 +142,23 @@ try:
     wait(lambda: all(re.search(rf"\+ window {w} ", log(LOG1)) for w in (a, b)), 5)
     daemon.ctl("ffm", "off")
 
-    # 1. Always-on-top floating Space (level 1, below menu bar)
+    # 1. Always-on-top floating Space (level 1, below menu bar) when bridged Spaces are permitted
+    d0 = dump()
+    has_spaces = "hiding: in a Space of ours" in d0
     daemon.ctl("focus", b); time.sleep(0.3); daemon.ctl("float"); time.sleep(0.5)
     af = frames()[a]
     daemon.wmtool("axframe", bpid, b, af[0] + 100, af[1] + 100, 380, 280); time.sleep(0.3)
     daemon.ctl("focus", a); time.sleep(0.4)
     daemon.wmtool("raise", apid, a); time.sleep(0.3)
     order = [w for w, _, _, _ in daemon.stack()]
-    check("floating_on_top: F stays above focused+raised T & borders stay directly above each",
-          b in order and a in order and order.index(b) < order.index(a) and wait(lambda: daemon.border_right(a), 2),
-          f"order={[w for w in order if w in (a, b)]}; {daemon.border_of(a)}")
+    if has_spaces:
+        check("floating_on_top: F stays above focused+raised T & borders stay directly above each",
+              b in order and a in order and order.index(b) < order.index(a) and wait(lambda: daemon.border_right(a), 2),
+              f"order={[w for w in order if w in (a, b)]}; {daemon.border_of(a)}")
+    else:
+        check("runtime fallback (bridged Spaces unavailable): floating_on_top disabled cleanly & border intact",
+              "floating_on_top=false" in dump() and "hiding: hiding off-workspace apps" in dump() and wait(lambda: daemon.border_right(a), 2),
+              next((l for l in dump().splitlines() if l.startswith("hiding")), ""))
 
     # 2. Live BorderFollower on floating move (self-glide + title-bar drag) & corner drag resizes (BR + TL)
     daemon.ctl("focus", b); time.sleep(0.4)
@@ -185,50 +192,60 @@ try:
     # Unfloat B back into tiling alongside A
     daemon.ctl("float"); time.sleep(0.5)
 
-    # 3. Hard compositor tile clipping when a tiled window widens itself (Zoom sim)
+    # 3. Self-resizing tile recovery (+ hard compositor tile clipping when bridged Spaces are permitted)
     daemon.ctl("focus", a); time.sleep(1.1)
     tile_a = frames()[a]
     open(acmd, "a").write("grow 0 400\n")
     wait(lambda: frames().get(a) != tile_a, 1.0)
     back_a = wait(lambda: frames().get(a) == tile_a, 2.0)
     d_clip = dump()
-    check("clip_self_resizing: self-resizing tile put back & latched into clipped Space with border intact",
-          back_a and f"clipped=[{a}]" in d_clip and wait(lambda: daemon.border_right(a), 2),
-          re.search(r"hiding:.*", d_clip)[0])
-    # Restart daemon cleanly without clipped state on A before GPU translation & resize checks
-    # (or test GPU translations on B + new C). Even simpler: unclip A by floating & unfloating!
-    daemon.ctl("float"); time.sleep(0.3); daemon.ctl("float"); time.sleep(0.5)
+    if has_spaces:
+        check("clip_self_resizing: self-resizing tile put back & latched into clipped Space with border intact",
+              back_a and f"clipped=[{a}]" in d_clip and wait(lambda: daemon.border_right(a), 2),
+              re.search(r"hiding:.*", d_clip)[0])
+        # Unclip A by floating & unfloating before GPU translation check
+        daemon.ctl("float"); time.sleep(0.3); daemon.ctl("float"); time.sleep(0.5)
+    else:
+        check("self-resizing tile recovery (without bridged Spaces): put back to exact tile & border intact",
+              back_a and "clipped=[]" in d_clip and wait(lambda: daemon.border_right(a), 2),
+              re.search(r"hiding:.*", d_clip)[0])
 
-    # 4. Default pure-GPU translation swap (1 AX write, zero width stretch, 0-lag border-in-Space lockstep)
+    # 4. Default pure-GPU translation swap (when bridged Spaces are permitted; else verify clean native swap)
     daemon.ctl("focus", a); time.sleep(0.4)
     fa0, fb0 = frames()[a], frames()[b]
     swap_dir = "left" if fa0[0] > fb0[0] else "right"
     ring_a, pad_a = border_pad(a)
-    mark = len(log(LOG1))
-    p_swap = subprocess.Popen([daemon.BIN, "ctl", "swap", swap_dir], stdout=subprocess.PIPE, text=True)
-    mid_ax, mid_w, mid_dx_err, mid_pairs = set(), set(), [], []
-    t_end = time.time() + 0.28
-    while time.time() < t_end:
-        st_now = daemon.stack()
-        ab = next((f for w, _, _, f in st_now if w == a), None)
-        rb = next((f for w, _, _, f in st_now if w == ring_a), None)
-        if ab:
-            mid_ax.add(ab[0]); mid_w.add(ab[2])
-        if ab and rb:
-            err = abs((ab[0] - rb[0]) - pad_a)
-            mid_dx_err.append(err)
-            if err > 2: mid_pairs.append((ab[0], rb[0]))
-        time.sleep(0.012)
-    p_swap.wait(timeout=5)
-    time.sleep(0.45)
-    fa1, fb1 = frames()[a], frames()[b]
-    one_ax = bool(re.search(r"animated \d+ window\(s\) of helper: 1 frame\(s\) applied", log(LOG1)[mark:]))
-    zero_stretch = all(abs(w - fa0[2]) <= 1 for w in mid_w) if mid_w else False
-    max_lock_err = max(mid_dx_err) if mid_dx_err else 999
-    check("default gpu_translations swap: 1 AX write, zero width stretch, 0-lag border lockstep",
-          one_ax and zero_stretch and len(mid_ax) >= 3 and max_lock_err <= 2
-          and fa1 == fb0 and fb1 == fa0 and wait(lambda: daemon.border_right(a), 2),
-          f"one_ax={one_ax} xs={len(mid_ax)} widths={sorted(mid_w)} pad={pad_a} max_err={max_lock_err}px bad={mid_pairs[:5]}")
+    if has_spaces:
+        mark = len(log(LOG1))
+        p_swap = subprocess.Popen([daemon.BIN, "ctl", "swap", swap_dir], stdout=subprocess.PIPE, text=True)
+        mid_ax, mid_w, mid_dx_err, mid_pairs = set(), set(), [], []
+        t_end = time.time() + 0.28
+        while time.time() < t_end:
+            st_now = daemon.stack()
+            ab = next((f for w, _, _, f in st_now if w == a), None)
+            rb = next((f for w, _, _, f in st_now if w == ring_a), None)
+            if ab:
+                mid_ax.add(ab[0]); mid_w.add(ab[2])
+            if ab and rb:
+                err = abs((ab[0] - rb[0]) - pad_a)
+                mid_dx_err.append(err)
+                if err > 2: mid_pairs.append((ab[0], rb[0]))
+            time.sleep(0.012)
+        p_swap.wait(timeout=5)
+        time.sleep(0.45)
+        fa1, fb1 = frames()[a], frames()[b]
+        one_ax = bool(re.search(r"animated \d+ window\(s\) of helper: 1 frame\(s\) applied", log(LOG1)[mark:]))
+        zero_stretch = all(abs(w - fa0[2]) <= 1 for w in mid_w) if mid_w else False
+        max_lock_err = max(mid_dx_err) if mid_dx_err else 999
+        check("default gpu_translations swap: 1 AX write, zero width stretch, 0-lag border lockstep",
+              one_ax and zero_stretch and len(mid_ax) >= 3 and max_lock_err <= 2
+              and fa1 == fb0 and fb1 == fa0 and wait(lambda: daemon.border_right(a), 2),
+              f"one_ax={one_ax} xs={len(mid_ax)} widths={sorted(mid_w)} pad={pad_a} max_err={max_lock_err}px bad={mid_pairs[:5]}")
+    else:
+        daemon.ctl("swap", swap_dir)
+        swapped = wait(lambda: frames().get(a) == fb0 and frames().get(b) == fa0 and daemon.border_right(a), 2.5)
+        check("native swap (without bridged Spaces): tiles exchange & border stays locked",
+              bool(swapped), f"A {fa0}->{frames().get(a)} B {fb0}->{frames().get(b)}")
 
     # 5. Crisp 1:1 native AX reflow on resize with CAFenceHandle border (< 2 ms lag, never hides/jumps ahead)
     stats, raw = track(a, 0.7, lambda: daemon.ctl("resize", 180, "width"), pad=pad_a)

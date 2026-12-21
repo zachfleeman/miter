@@ -35,6 +35,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
     // Main-thread-owned.
     var observer: AXObserver?
+    /// Non-zero when the app explicitly denied AX access (`kAXErrorAPIDisabled`, e.g. macOS 27.3 per-app grant).
+    let apiDenied = AtomicCount()
 
     /// Per-call AX timeout for this app.
     static let messagingTimeout: Float = 0.25
@@ -64,20 +66,84 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             var skipped: [WindowID: String] = [:]
             var stuck = Set<WindowID>()
             var seen = Set<WindowID>()
-            var value: CFTypeRef?
-            let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
-            if err != .success && err != .noValue && err != .attributeUnsupported {
-                DispatchQueue.main.async { done(nil, nil, [:], []) }
-                return
+            var wins: [AXUIElement] = []
+            var hierRoot: NSDictionary?
+            var hierFocused: WindowID?
+            var haveFocused = false
+            var usedHierarchy = false
+
+            // Single-IPC hierarchy fetch (6-10x faster than per-window attribute calls).
+            if AppWorker.failBatch.load() == 0, let copyHierarchy = HIServices.copyHierarchy {
+                var hRaw: CFTypeRef?
+                let opts: CFDictionary = ["AXCHAA": [kAXWindowsAttribute], "AXCHMD": 1, "AXCHRE": true] as CFDictionary
+                let hErr = copyHierarchy(axApp, AppWorker.hierarchyAttrs as CFArray, opts, &hRaw)
+                if hErr == .apiDisabled || hErr == .cannotComplete {
+                    apiDenied.set(hErr == .apiDisabled ? 1 : 0)
+                    DispatchQueue.main.async { done(nil, nil, [:], []) }
+                    return
+                }
+                if hErr == .success, let dict = hRaw as? NSDictionary,
+                   let appEntry = dict.object(forKey: axApp) as? NSDictionary,
+                   let winEntry = appEntry.object(forKey: kAXWindowsAttribute) as? NSDictionary {
+                    if let wErr = AppWorker.hierarchyError(winEntry),
+                       wErr != .noValue && wErr != .attributeUnsupported {
+                        apiDenied.set(wErr == .apiDisabled ? 1 : 0)
+                        DispatchQueue.main.async { done(nil, nil, [:], []) }
+                        return
+                    }
+                    apiDenied.set(0)
+                    wins = winEntry.object(forKey: "value") as? [AXUIElement] ?? []
+                    if let fEntry = appEntry.object(forKey: kAXFocusedWindowAttribute) as? NSDictionary,
+                       let fVal = fEntry.object(forKey: "value"),
+                       CFGetTypeID(fVal as CFTypeRef) == AXUIElementGetTypeID() {
+                        var fw: CGWindowID = 0
+                        if _AXUIElementGetWindow(fVal as! AXUIElement, &fw) == .success { hierFocused = fw }
+                    }
+                    haveFocused = true
+                    hierRoot = dict
+                    usedHierarchy = true
+                }
             }
-            if err == .success, let wins = value as? [AXUIElement] {
-                for w in wins {
-                    var wid: CGWindowID = 0
-                    // May fail transiently; a later rescan picks it up.
-                    guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { continue }
+
+            if !usedHierarchy {
+                var value: CFTypeRef?
+                let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
+                if err != .success && err != .noValue && err != .attributeUnsupported {
+                    apiDenied.set(err == .apiDisabled ? 1 : 0)
+                    DispatchQueue.main.async { done(nil, nil, [:], []) }
+                    return
+                }
+                apiDenied.set(0)
+                if err == .success, let w = value as? [AXUIElement] { wins = w }
+            }
+
+            for w in wins {
+                var wid: CGWindowID = 0
+                // May fail transiently; a later rescan picks it up.
+                guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { continue }
+                var batch: [AnyObject?]?
+                if let winDict = hierRoot?.object(forKey: w) as? NSDictionary {
+                    var timedOut = false
+                    var vals: [AnyObject?] = []
+                    vals.reserveCapacity(AppWorker.discoverAttrs.count)
+                    for name in AppWorker.discoverAttrs {
+                        let attrEntry = winDict.object(forKey: name) as? NSDictionary
+                        if AppWorker.hierarchyError(attrEntry) == .cannotComplete {
+                            timedOut = true
+                            break
+                        }
+                        vals.append(attrEntry?.object(forKey: "value") as AnyObject?)
+                    }
+                    if timedOut {
+                        stuck.insert(wid); seen.insert(wid)   // didn't answer: ask again later
+                        continue
+                    }
+                    batch = vals
+                }
+                if batch == nil {
                     // Everything about the window in one round trip (one call per attribute was ~10).
                     var axErr = AXError.success
-                    var batch = AppWorker.failBatch.load() > 0 ? nil : attributes(w, AppWorker.discoverAttrs, error: &axErr)
+                    batch = AppWorker.failBatch.load() > 0 ? nil : attributes(w, AppWorker.discoverAttrs, error: &axErr)
                     if batch == nil, AppWorker.failBatch.load() > 0 { axErr = .failure }
                     if batch == nil, axErr == .cannotComplete {
                         stuck.insert(wid); seen.insert(wid)   // didn't answer: ask again later
@@ -88,33 +154,40 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                         var v: CFTypeRef?
                         return AXUIElementCopyAttributeValue(w, name as CFString, &v) == .success ? v : nil
                     } }
-                    guard let a = batch else { continue }
-                    let role = a[0] as? String, subrole = a[1] as? String ?? ""
-                    let minimized = (a[3] as? NSNumber)?.boolValue == true, fullscreen = (a[4] as? NSNumber)?.boolValue == true
-                    let dialog = dialogSubroles.contains(subrole) || dialogIdentifiers.contains(a[2] as? String ?? "")
-                    guard role == (kAXWindowRole as String),
-                          subrole == (kAXStandardWindowSubrole as String) || dialog,
-                          !minimized, !fullscreen,
-                          let frame = AppWorker.rect(a[5], a[6]) else {
-                        skipped[wid] = "\(role ?? "?")/\(a[1] as? String ?? "?")" + (minimized ? " minimised" : "") + (fullscreen ? " fullscreen" : "")
-                        continue
-                    }
+                }
+                guard let a = batch else { continue }
+                let role = a[0] as? String, subrole = a[1] as? String ?? ""
+                let minimized = (a[3] as? NSNumber)?.boolValue == true, fullscreen = (a[4] as? NSNumber)?.boolValue == true
+                let dialog = dialogSubroles.contains(subrole) || dialogIdentifiers.contains(a[2] as? String ?? "")
+                guard role == (kAXWindowRole as String),
+                      subrole == (kAXStandardWindowSubrole as String) || dialog,
+                      !minimized, !fullscreen,
+                      let frame = AppWorker.rect(a[5], a[6]) else {
+                    skipped[wid] = "\(role ?? "?")/\(a[1] as? String ?? "?")" + (minimized ? " minimised" : "") + (fullscreen ? " fullscreen" : "")
+                    continue
+                }
+                let resizable: Bool
+                if resizableCache[wid] == true {
+                    resizable = true
+                } else {
                     var settable: DarwinBoolean = false
                     AXUIElementIsAttributeSettable(w, kAXSizeAttribute as CFString, &settable)
-                    AXUIElementSetMessagingTimeout(w, AppWorker.messagingTimeout)
-                    // Carried on every scan once read. An app that sets it as it shows the window gets it
-                    // to the WindowServer ~250 ms later: read again on the window's first few scans.
-                    if limits[wid] == nil, limitReads[wid, default: 0] < 6 {
-                        limitReads[wid, default: 0] += 1
-                        limits[wid] = SkyLight.sizeLimits(wid)?.min
-                    }
-                    elements[wid] = w
-                    lastSeen[wid] = frame
-                    seen.insert(wid)
-                    found.append(DiscoveredWindow(wid: wid, frame: frame, resizable: settable.boolValue,
-                                                  title: a[7] as? String ?? "", dialog: dialog,
-                                                  minSize: limits[wid]))
+                    resizable = settable.boolValue
+                    if resizable { resizableCache[wid] = true }
                 }
+                AXUIElementSetMessagingTimeout(w, AppWorker.messagingTimeout)
+                // Carried on every scan once read. An app that sets it as it shows the window gets it
+                // to the WindowServer ~250 ms later: read again on the window's first few scans.
+                if limits[wid] == nil, limitReads[wid, default: 0] < 6 {
+                    limitReads[wid, default: 0] += 1
+                    limits[wid] = SkyLight.sizeLimits(wid)?.min
+                }
+                elements[wid] = w
+                lastSeen[wid] = frame
+                seen.insert(wid)
+                found.append(DiscoveredWindow(wid: wid, frame: frame, resizable: resizable,
+                                              title: a[7] as? String ?? "", dialog: dialog,
+                                              minSize: limits[wid]))
             }
             for gone in Set(elements.keys).subtracting(seen) {
                 // An invalid handle means the window really closed, not an AX glitch.
@@ -138,9 +211,10 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 unverified.remove(gone)
                 limits[gone] = nil
                 limitReads[gone] = nil
+                resizableCache[gone] = nil
                 if closed { parkedFrom[gone] = nil }
             }
-            let focused = focusedWindowID()
+            let focused = haveFocused ? hierFocused : focusedWindowID()
             DispatchQueue.main.async { done(found, focused, skipped, stuck) }
         }
     }
@@ -542,6 +616,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             unverified.remove(wid)
             limits[wid] = nil
             limitReads[wid] = nil
+            resizableCache[wid] = nil
             parkedFrom[wid] = nil
         }
     }
@@ -613,8 +688,19 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private var parkedFrom: [WindowID: Rect] = [:]   // queue-owned: frames before parking
     private var limits: [WindowID: CGSize] = [:]     // queue-owned: each window's published minimum
     private var limitReads: [WindowID: Int] = [:]
+    private var resizableCache: [WindowID: Bool] = [:]
     /// Tests (`simulate-fault ax-batch`): the batched read of a window's attributes is refused.
     nonisolated static let failBatch = AtomicCount()
+
+    private static let hierarchyAttrs: [String] = [kAXWindowsAttribute, kAXFocusedWindowAttribute] + discoverAttrs
+
+    private static func hierarchyError(_ entry: NSDictionary?) -> AXError? {
+        guard let raw = entry?.object(forKey: "error"),
+              CFGetTypeID(raw as CFTypeRef) == AXValueGetTypeID(),
+              AXValueGetType(raw as! AXValue) == .axError else { return nil }
+        var err = AXError.success
+        return AXValueGetValue(raw as! AXValue, .axError, &err) ? err : nil
+    }
 
     /// Park a floating window off-screen, remembering where it was.
     /// `remembered` gets the frame it will come back to (for the parking journal).

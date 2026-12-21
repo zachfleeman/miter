@@ -71,6 +71,7 @@ TEST_SETTINGS = {"floating_on_top": "false"}
 # user's config doesn't decide it.
 HIDING = "corner" if os.environ.get("MITER_TEST_HIDING") == "corner" else "space"
 TEST_SETTINGS["hide_in_space"] = "true" if HIDING == "space" else "false"
+TEST_SETTINGS["hide_apps"] = "true" if HIDING == "space" else "false"
 if HIDING == "space":
     os.environ["WMTOOL_HIDDEN_FAR"] = "1"           # wmtool list: such a window far off screen
 # The same, in other sections: (section, key) -> value. The border checks need it on.

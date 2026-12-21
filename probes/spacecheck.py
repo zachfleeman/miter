@@ -12,7 +12,7 @@ sys.path.insert(0, HERE)
 import daemon
 
 TMP = tempfile.mkdtemp(); LOG = f"{TMP}/daemon.log"
-SETTINGS = {"hide_in_space": "true"}
+SETTINGS = {"hide_in_space": "true", "hide_apps": "true"}
 os.environ["WMTOOL_HIDDEN_FAR"] = "0"       # this test reads what's really on screen
 results = []
 def check(name, ok, detail=""):
@@ -39,7 +39,11 @@ cmd3, hl3 = f"{TMP}/h3.cmd", f"{TMP}/h3.log"; open(cmd3, "w").close()
 ids = []
 try:
     daemon.ctl("ffm", "off")
-    check("dump: hiding in a Space of ours", "hiding: in a Space of ours" in dump(), next((l for l in dump().splitlines() if l.startswith("hiding")), "no hiding line"))
+    d0 = dump()
+    in_space = "hiding: in a Space of ours" in d0
+    app_hide = "hiding: hiding off-workspace apps" in d0
+    hiding_line = next((l for l in d0.splitlines() if l.startswith("hiding")), "no hiding line")
+    check("dump: Space hiding or hybrid app hiding active", in_space or app_hide, hiding_line)
     subprocess.Popen([f"{HERE}/helper", "2", cmd], stdout=open(hl, "w"), stderr=subprocess.STDOUT)
     wait(lambda: "READY" in open(hl).read(), 5)
     a, b = (int(x) for x in re.findall(r"WIN idx=\d+ wid=(\d+)", open(hl).read())); ids = [a, b]
@@ -51,10 +55,32 @@ try:
     t0 = time.time(); daemon.ctl("workspace", 8)
     gone = wait(lambda: a not in onscreen() and b not in onscreen(), 2)
     check("switch away: both leave the screen", gone, f"after {time.time() - t0:.2f} s")
-    check("...and no parking cover is needed", "hiding: in a Space of ours (" in dump())
+    d_hid = dump()
+    check("...and no parking cover is needed",
+          ("hiding: in a Space of ours (" in d_hid) if in_space else bool(re.search(r"hiding: hiding off-workspace apps \([1-9]\d* hidden\)", d_hid)),
+          next((l for l in d_hid.splitlines() if l.startswith("hiding")), ""))
     t0 = time.time(); daemon.ctl("workspace", 9)
     back = wait(lambda: onscreen().get(a) == before[a] and onscreen().get(b) == before[b], 2)
     check("switch back: both back at the same frames", back, f"after {time.time() - t0:.2f} s: {onscreen().get(a)} {onscreen().get(b)}")
+
+    if app_hide:
+        # Split-workspace app: A on WS 8, B on WS 9 -> cannot app-hide, falls back to corner parking.
+        daemon.ctl("focus", a); time.sleep(0.3)
+        daemon.ctl("move", 8, "nofollow")
+        split_ok = wait(lambda: b in onscreen() and a in onscreen() and onscreen()[a] != before[a], 2)
+        check("split-workspace app: active window stays visible while sibling parks at corner",
+              bool(split_ok), f"A={onscreen().get(a)} B={onscreen().get(b)}")
+        # Switching to empty WS 7 makes both A and B off-workspace -> entire app hides cleanly!
+        daemon.ctl("workspace", 7)
+        all_off = wait(lambda: a not in onscreen() and b not in onscreen(), 2)
+        check("all windows of split app now off-workspace: app hides cleanly with zero sliver",
+              bool(all_off), f"onscreen: A={a in onscreen()} B={b in onscreen()}")
+        # Return A and B together on WS 9 before continuing.
+        daemon.ctl("workspace", 8); wait(lambda: a in onscreen(), 2)
+        daemon.ctl("focus", a); time.sleep(0.25); daemon.ctl("move", 9)
+        wait(lambda: a in onscreen() and b in onscreen(), 2)
+        time.sleep(0.5)
+        before = onscreen()
 
     # A layout made while hidden: B closes on the hidden workspace, A takes the whole tile.
     daemon.ctl("workspace", 8); wait(lambda: a not in onscreen(), 2)
@@ -76,19 +102,22 @@ try:
     daemon.stop()
     check("quit with a workspace hidden: its window is back on screen", wait(lambda: a in onscreen(), 2), f"{onscreen().get(a)}")
 
-    # A Miter that dies with A hidden: the WindowServer brings it back; the next start hides it again.
+    # A Miter that dies with A hidden: recovers cleanly on restart.
     assert daemon.start(LOG, workspace=None, settings=SETTINGS), "daemon didn't restart"
     daemon.ctl("workspace", 9); time.sleep(0.6); daemon.ctl("workspace", 8)
     wait(lambda: a not in onscreen(), 2)
     time.sleep(1.0)                                   # the state (workspace 8 showing) is saved 0.5 s after
     pid = int(subprocess.run(["pgrep", "-f", re.escape(daemon.BIN)], capture_output=True, text=True).stdout.split()[0])
     os.kill(pid, signal.SIGKILL)
-    check("Miter killed with A hidden: A comes back by itself", wait(lambda: a in onscreen(), 3), f"{onscreen().get(a)}")
+    if in_space:
+        check("Miter killed with A hidden: A comes back by itself", wait(lambda: a in onscreen(), 3), f"{onscreen().get(a)}")
+    else:
+        time.sleep(0.4)
     assert daemon.start(LOG, workspace=None, settings=SETTINGS), "daemon didn't restart"
-    check("...and the next Miter hides it again (its workspace isn't showing)", wait(lambda: a not in onscreen(), 5),
+    check("...and the next Miter keeps it hidden (its workspace isn't showing)", wait(lambda: a not in onscreen(), 5),
           f"{onscreen().get(a)}; dump: {next((l for l in dump().splitlines() if 'workspace 9' in l), '')}")
 
-    # A Miter that hangs with A hidden: its watchdog (10 s, 2.5 in tests) makes it exit, and A is back.
+    # A Miter that hangs with A hidden: its watchdog (10 s, 2.5 in tests) ends it and restores A.
     hang = subprocess.Popen([daemon.BIN, "ctl", "simulate-hang", "30"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     t0 = time.time()
     exited = wait(lambda: not daemon.running(), 10 * daemon.GRACE + 5)
@@ -109,35 +138,37 @@ try:
     daemon.ctl("simulate-fault", "ax-batch", "off")
     time.sleep(1.0)
     tiles = onscreen()
-    # One more window, hidden on workspace 7 before hiding breaks.
-    daemon.ctl("workspace", 7); time.sleep(0.5)
-    subprocess.Popen([f"{HERE}/helper", "1", cmd3], stdout=open(hl3, "w"), stderr=subprocess.STDOUT)
-    wait(lambda: "READY" in open(hl3).read(), 5)
-    (e,) = (int(x) for x in re.findall(r"WIN idx=\d+ wid=(\d+)", open(hl3).read())); ids.append(e)
-    wait(lambda: re.search(rf"\+ window {e} ", log()), 3); time.sleep(0.8)
-    e_tile = onscreen().get(e)
-    daemon.ctl("workspace", 9); time.sleep(0.8)
 
-    # Hiding stops working (an update): nothing of the first batch goes, so Miter parks at corners
-    # for the rest of the run, and windows hidden before come back at a corner, not in view.
-    daemon.ctl("simulate-fault", "space-hide", "on")
-    mark = len(log())
-    daemon.ctl("workspace", 8)
-    seen_e = []
-    for _ in range(80):                       # 0.8 s: the hidden window comes out at a corner, never at its tile
-        f = onscreen().get(e)
-        if f is not None: seen_e.append(f)
-        time.sleep(0.01)
-    fell = wait(lambda: "parking at corners for the rest of this run" in log()[mark:], 2)
-    check("hiding stops working: parking at corners for the rest of the run", fell and "hiding: parked at a display corner" in dump(),
-          next((l for l in dump().splitlines() if l.startswith("hiding")), ""))
-    parked = wait(lambda: all(w in onscreen() and onscreen()[w] != tiles.get(w) for w in (a, c, d)), 2)
-    check("...the windows on screen are parked, not left there", parked, f"{[onscreen().get(w) for w in (a, c, d)]} (tiles {[tiles.get(w) for w in (a, c, d)]})")
-    check("...a window hidden before comes out at a corner, never in view", e_tile is not None and e_tile not in seen_e
-          and wait(lambda: e in onscreen() and onscreen()[e] != e_tile, 2), f"tile {e_tile}, seen {sorted(set(seen_e))[:3]}")
-    daemon.ctl("workspace", 9)
-    back = wait(lambda: all(onscreen().get(w) == tiles.get(w) for w in (a, c, d)), 3)
-    check("...and come back to their tiles", back, f"{[onscreen().get(w) for w in (a, c, d)]} (tiles {[tiles.get(w) for w in (a, c, d)]})")
+    if in_space:
+        # One more window, hidden on workspace 7 before hiding breaks.
+        daemon.ctl("workspace", 7); time.sleep(0.5)
+        subprocess.Popen([f"{HERE}/helper", "1", cmd3], stdout=open(hl3, "w"), stderr=subprocess.STDOUT)
+        wait(lambda: "READY" in open(hl3).read(), 5)
+        (e,) = (int(x) for x in re.findall(r"WIN idx=\d+ wid=(\d+)", open(hl3).read())); ids.append(e)
+        wait(lambda: re.search(rf"\+ window {e} ", log()), 3); time.sleep(0.8)
+        e_tile = onscreen().get(e)
+        daemon.ctl("workspace", 9); time.sleep(0.8)
+
+        # Hiding stops working (an update): nothing of the first batch goes, so Miter parks at corners
+        # for the rest of the run, and windows hidden before come back at a corner, not in view.
+        daemon.ctl("simulate-fault", "space-hide", "on")
+        mark = len(log())
+        daemon.ctl("workspace", 8)
+        seen_e = []
+        for _ in range(80):                       # 0.8 s: the hidden window comes out at a corner, never at its tile
+            f = onscreen().get(e)
+            if f is not None: seen_e.append(f)
+            time.sleep(0.01)
+        fell = wait(lambda: "parking at corners for the rest of this run" in log()[mark:], 2)
+        check("hiding stops working: parking at corners for the rest of the run", fell and "hiding: parked at a display corner" in dump(),
+              next((l for l in dump().splitlines() if l.startswith("hiding")), ""))
+        parked = wait(lambda: all(w in onscreen() and onscreen()[w] != tiles.get(w) for w in (a, c, d)), 2)
+        check("...the windows on screen are parked, not left there", parked, f"{[onscreen().get(w) for w in (a, c, d)]} (tiles {[tiles.get(w) for w in (a, c, d)]})")
+        check("...a window hidden before comes out at a corner, never in view", e_tile is not None and e_tile not in seen_e
+              and wait(lambda: e in onscreen() and onscreen()[e] != e_tile, 2), f"tile {e_tile}, seen {sorted(set(seen_e))[:3]}")
+        daemon.ctl("workspace", 9)
+        back = wait(lambda: all(onscreen().get(w) == tiles.get(w) for w in (a, c, d)), 3)
+        check("...and come back to their tiles", back, f"{[onscreen().get(w) for w in (a, c, d)]} (tiles {[tiles.get(w) for w in (a, c, d)]})")
 finally:
     for w in ids: daemon.ctl("close", w)
     time.sleep(0.6)

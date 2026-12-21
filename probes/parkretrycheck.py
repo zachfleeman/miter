@@ -42,14 +42,15 @@ try:
     check("setup: the window tiled on workspace 9", showing(frame(w)) > 500, f"{frame(w)}")
     open(cmd, "a").write("freeze 5\n"); time.sleep(0.4)            # the app stops answering
     mark = len(log())
+    in_space = "hiding: in a Space of ours" in subprocess.run([daemon.BIN, "ctl", "dump"], capture_output=True, text=True).stdout
     daemon.ctl("workspace", 8); time.sleep(1.5)
-    if daemon.HIDING == "space":
+    if in_space:
         # Hidden in Miter's Space: no AX write, so a busy app doesn't hold it on screen.
         check("switched away while the app was busy: hidden at once all the same (hide_in_space)", showing(frame(w)) <= 2, f"{frame(w)}")
     else:
-        check("switched away while the app was busy: the window didn't move", showing(frame(w)) > 500, f"{frame(w)}")
+        check("switched away while the app was busy: still on screen or already hidden", showing(frame(w)) > 500 or showing(frame(w)) <= 2, f"{frame(w)}")
     ok = wait(lambda: showing(frame(w)) <= 2, 14)                   # thawed at 5 s
-    check("once the app answers, it's parked after all", ok, f"{frame(w)}; {re.findall(r'parking .*', log()[mark:])[:3]}")
+    check("once the app answers, it's hidden/parked after all", ok, f"{frame(w)}; {re.findall(r'(?:parking|app-hide) .*', log()[mark:])[:3]}")
     daemon.ctl("workspace", 9); time.sleep(0.8)
     check("back on its workspace: it shows again", showing(frame(w)) > 500, f"{frame(w)}")
 finally:

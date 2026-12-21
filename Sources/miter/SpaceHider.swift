@@ -128,11 +128,63 @@ final class SpaceHider {
         SpaceHider.staticCid = cid
     }
 
-    /// Everything it needs is there (macOS 26+; the entry point isn't exported and may go).
-    var available: Bool {
+    private var bridgedPermitted: Bool?
+
+    private var symbolsPresent: Bool {
         perform != nil && initOp != nil && create != nil && spacesFor != nil
             && NSClassFromString("SLSBridgedSpaceAddWindowsAndRemoveFromSpacesOperation") != nil
     }
+
+    /// Probes once on an invisible 1×1 window of Miter's own whether `WindowManager` permits
+    /// bridged Space operations on this OS (~4 ms when permitted on macOS 26–27.2, ~40 ms when
+    /// rejected on macOS 27.3+). Avoids OS-version hardcoding and prevents rejected XPC spam.
+    func probeBridgedPermission() -> Bool {
+        if let cached = bridgedPermitted { return cached }
+        guard symbolsPresent, let create, let destroy, let perform, let initOp,
+              let cls = NSClassFromString("SLSBridgedSpaceAddWindowsAndRemoveFromSpacesOperation") as? NSObject.Type else {
+            bridgedPermitted = false
+            return false
+        }
+        let w = NSWindow(contentRect: NSRect(x: -100, y: -100, width: 1, height: 1),
+                         styleMask: .borderless, backing: .buffered, defer: false)
+        w.alphaValue = 0
+        w.ignoresMouseEvents = true
+        w.isReleasedWhenClosed = false
+        w.orderFront(nil)
+        let wid = CGWindowID(w.windowNumber)
+        var before: [UInt64] = []
+        if wid != 0 {
+            for _ in 0..<5 {
+                before = spaces(of: wid)
+                if !before.isEmpty { break }
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+        }
+        guard wid != 0, !before.isEmpty else {
+            w.orderOut(nil); w.close()
+            return true   // e.g. lock screen: defer decision to runtime verifyHidden
+        }
+        let sid = create(cid, 1, 0)
+        var ok = false
+        if sid != 0,
+           let alloc = cls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
+           let op = initOp(alloc, NSSelectorFromString("initWithSpaceID:windows:options:"),
+                           sid, [NSNumber(value: wid)] as NSArray, 7)?.takeRetainedValue() {
+            perform(op)
+            for _ in 0..<8 {
+                usleep(5_000)
+                if spaces(of: wid).contains(sid) { ok = true; break }
+            }
+        }
+        w.orderOut(nil)
+        w.close()
+        if sid != 0 { _ = destroy(cid, sid) }
+        bridgedPermitted = ok
+        return ok
+    }
+
+    /// Everything it needs is there and permitted (macOS 26–27.2; macOS 27.3 rejects bridged ops).
+    var available: Bool { symbolsPresent && probeBridgedPermission() }
 
     var compositorAvailable: Bool {
         available && txnCreate != nil && txnCommit != nil && txnShowSpace != nil && txnHideSpace != nil
@@ -872,10 +924,11 @@ final class SpaceHider {
         return home
     }
 
-    /// While windows live in our Spaces, a main thread that stops answering for `seconds` makes Miter
-    /// exit on purpose: the WindowServer gives the windows back when it goes, and launchd starts it
-    /// again (KeepAlive on a failed exit).
-    nonisolated func startWatchdog(seconds: Double, armed: @escaping @Sendable () -> Bool) {
+    /// While windows live in our Spaces or Miter-hidden apps, a main thread that stops answering
+    /// for `seconds` runs `onHang` (unhiding apps) and exits on purpose so WindowServer restores
+    /// Spaces and launchd restarts Miter (KeepAlive on a failed exit).
+    nonisolated func startWatchdog(seconds: Double, armed: @escaping @Sendable () -> Bool,
+                                   onHang: (@Sendable () -> Void)? = nil) {
         let pong = AtomicCount()                       // when main last answered, in ms
         pong.set(Int(nowNS() / 1_000_000))
         Thread.detachNewThread {
@@ -884,8 +937,9 @@ final class SpaceHider {
                 DispatchQueue.main.async { pong.set(Int(nowNS() / 1_000_000)) }
                 let silent = Double(Int(nowNS() / 1_000_000) - pong.load()) / 1000
                 if silent > seconds, armed() {
-                    let msg = "main thread not answering for \(Int(silent)) s with windows in our Spaces: exiting so they come back\n"
+                    let msg = "main thread not answering for \(Int(silent)) s with hidden windows: restoring and exiting\n"
                     FileHandle.standardOutput.write(msg.data(using: .utf8)!)
+                    onHang?()
                     _exit(3)
                 }
             }

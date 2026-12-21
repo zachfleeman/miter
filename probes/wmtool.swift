@@ -114,12 +114,19 @@ case "list":   // normal-layer windows, front to back (Miter's own left out: its
         let on = Set(windowList([.optionOnScreenOnly]).compactMap { $0[kCGWindowNumber as String] as? Int })
         for w in windowList([.excludeDesktopElements]) where (w[kCGWindowLayer as String] as? Int) == 0 {
             guard let id = w[kCGWindowNumber as String] as? Int, !on.contains(id),
-                  (w[kCGWindowOwnerName as String] as? String)?.lowercased() != "miter",
-                  let sp = spacesFor(cid, 7, [id] as CFArray)?.takeRetainedValue() as? [NSNumber], sp.isEmpty else { continue }
-            var inOrder = false                     // ordered out (an app hiding it, closing it) isn't this
-            guard orderedIn(cid, UInt32(id), &inOrder) == 0, inOrder else { continue }
+                  (w[kCGWindowOwnerName as String] as? String)?.lowercased() != "miter" else { continue }
+            let pid = w[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            let appHidden = pid != 0 && NSRunningApplication(processIdentifier: pid)?.isHidden == true
+            var spaceHidden = false
+            if !appHidden,
+               let sp = spacesFor(cid, 7, [id] as CFArray)?.takeRetainedValue() as? [NSNumber], sp.isEmpty {
+                var inOrder = false                     // ordered out (an app hiding it, closing it) isn't this
+                if orderedIn(cid, UInt32(id), &inOrder) == 0, inOrder { spaceHidden = true }
+            }
+            guard appHidden || spaceHidden else { continue }
             let b = bounds(w)
-            print(id, w[kCGWindowOwnerPID as String]!, (w[kCGWindowOwnerName as String] as? String ?? "?").replacingOccurrences(of: " ", with: "_"),
+            guard b.width > 1 && b.height > 1 else { continue }
+            print(id, pid, (w[kCGWindowOwnerName as String] as? String ?? "?").replacingOccurrences(of: " ", with: "_"),
                   -100000, -100000, Int(b.width), Int(b.height))
         }
     }

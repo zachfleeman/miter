@@ -132,6 +132,7 @@ final class ParkingCovers {
         w.hasShadow = false
         w.ignoresMouseEvents = true
         w.isReleasedWhenClosed = false
+        if #available(macOS 27.3, *) { w.disablesDirectTouchSystemGestures = true }
         w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         let v = NSView()
         v.wantsLayer = true

@@ -258,18 +258,22 @@ print("Miter running — emergency quit: Cmd+Alt+Ctrl+Shift+Escape, or `miter ct
 let execHost = args.contains("--exec-host")
 if execHost {
     print("Miter exec host (managing nothing); allowed: \(allowedExec.sorted())")
-} else if AXIsProcessTrusted() {
+} else if AXTrust.isTrustedForAllApps() {
     startManaging()
 } else {
     statusBar = StatusBar()                      // the glyph, saying why nothing's tiling
     // Poll for permission without blocking main (exiting would make launchd restart us in a loop).
-    print("Miter needs Accessibility permission (System Settings → Privacy & Security → "
-        + "Accessibility). Waiting for it… (Listed and on already? That grant is an older build's: "
-        + "`tccutil reset Accessibility \(Bundle.main.bundleIdentifier ?? "dev.miter")`, then restart Miter.)")
-    let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-    _ = AXIsProcessTrustedWithOptions(prompt)
+    if AXIsProcessTrusted() {
+        print("Miter has partial Accessibility permission (macOS 27.3+ per-app grant). "
+            + "Allow all applications in System Settings → Privacy & Security → Accessibility → Miter.")
+    } else {
+        print("Miter needs Accessibility permission (System Settings → Privacy & Security → "
+            + "Accessibility). Waiting for it… (Listed and on already? That grant is an older build's: "
+            + "`tccutil reset Accessibility \(Bundle.main.bundleIdentifier ?? "dev.miter")`, then restart Miter.)")
+    }
+    _ = AXTrust.isTrustedForAllApps(prompt: true)
     Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in
-        guard AXIsProcessTrusted() else { return }
+        guard AXTrust.isTrustedForAllApps() else { return }
         timer.invalidate()
         print("permission granted")
         MainActor.assumeIsolated { startManaging() }

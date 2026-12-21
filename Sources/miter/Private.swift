@@ -1,5 +1,5 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import Darwin
 
 // Private APIs. SkyLight calls are resolved at runtime (the linker can't see that framework).
@@ -9,6 +9,45 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutablePointer<C
 
 @_silgen_name("GetProcessForPID")
 func GetProcessForPID(_ pid: pid_t, _ psn: UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
+
+/// Accessibility permission checks. On macOS 27.3+, Apple introduced per-app Accessibility grants,
+/// so `AXIsProcessTrusted()` returns true even if only a single app was allowed; checking
+/// `kAXTrustedCheckTargetAllApplications` verifies full window-manager access.
+enum AXTrust {
+    static func isTrustedForAllApps(prompt: Bool = false) -> Bool {
+        if #available(macOS 27.3, *) {
+            var opts: [String: Any] = [
+                kAXTrustedCheckOptionTargetBundleIdentifier as String: kAXTrustedCheckTargetAllApplications
+            ]
+            if prompt {
+                opts[kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String] = true
+            }
+            return AXIsProcessTrustedWithOptions(opts as CFDictionary)
+        }
+        if prompt {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            return AXIsProcessTrustedWithOptions(opts)
+        }
+        return AXIsProcessTrusted()
+    }
+}
+
+/// Private `HIServices` Accessibility entry points resolved once via `dlsym`.
+enum HIServices {
+    nonisolated(unsafe) private static let handle = dlopen(
+        "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices", RTLD_LAZY)
+
+    typealias CopyHierarchyFn = @convention(c) (AXUIElement, CFArray, CFDictionary?, UnsafeMutablePointer<CFTypeRef?>) -> AXError
+    typealias AddNotificationAsyncFn = @convention(c) (AXObserver, AXUIElement, CFString, UnsafeMutableRawPointer?) -> AXError
+
+    /// Single-IPC attribute hierarchy fetch (`AXCHAA`, `AXCHMD`, `AXCHRE`).
+    static let copyHierarchy: CopyHierarchyFn? =
+        handle.flatMap { dlsym($0, "AXUIElementCopyHierarchy") }.map { unsafeBitCast($0, to: CopyHierarchyFn.self) }
+
+    /// Asynchronous variant of `AXObserverAddNotification` (identical 4-arg ABI, `sync = 0`).
+    static let addNotificationAsync: AddNotificationAsyncFn? =
+        handle.flatMap { dlsym($0, "AXObserverAddNotificationAsync") }.map { unsafeBitCast($0, to: AddNotificationAsyncFn.self) }
+}
 
 enum SkyLight {
     nonisolated(unsafe) private static let handle = dlopen(
