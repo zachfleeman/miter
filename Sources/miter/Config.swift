@@ -126,7 +126,7 @@ struct Config {
     var scratchpadAnimation = true
     /// Opt-in: 115 ms uniform GPU pop-out (`scale 1.0 → 0.94`, `alpha 1 → 0`) on `Meta+W` close.
     /// Off by default so closes are instant and confirmation modals (e.g. Zoom End Meeting) never
-    /// cause the window to vanish and snap back (enabled by `--hyprland`).
+    /// cause the window to vanish and snap back (enabled by `--compositor-effects`).
     var closeAnimation = false
 
     /// ~/.config/miter/config.toml, or the legacy ~/.config/macwm one if only it exists.
@@ -499,19 +499,24 @@ struct Config {
     static func builtInDefaults(mod: CGEventFlags) -> [KeyBinding] {
         let shift = mod.union(.maskShift)
         var b: [KeyBinding] = []
-        let arrows: [(Int, Direction)] = [(kVK_LeftArrow, .left), (kVK_RightArrow, .right),
-                                          (kVK_UpArrow, .up), (kVK_DownArrow, .down)]
-        for (k, d) in arrows {
-            b.append(KeyBinding(key: Int64(k), mods: mod, command: .focus(d), repeats: false, label: "Super+\(d)"))
-            b.append(KeyBinding(key: Int64(k), mods: shift, command: .swap(d), repeats: false, label: "Super+Shift+\(d)"))
+        let hjkl: [(Int, Direction)] = [(kVK_ANSI_H, .left), (kVK_ANSI_J, .down),
+                                        (kVK_ANSI_K, .up), (kVK_ANSI_L, .right)]
+        for (k, d) in hjkl {
+            b.append(KeyBinding(key: Int64(k), mods: mod, command: .focus(d), repeats: false, label: "Mod+\(d)"))
+            b.append(KeyBinding(key: Int64(k), mods: shift, command: .swap(d), repeats: false, label: "Mod+Shift+\(d)"))
+        }
+        let digits = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5]
+        for (idx, k) in digits.enumerated() {
+            b.append(KeyBinding(key: Int64(k), mods: mod, command: .switchWorkspace(idx), repeats: false, label: "Mod+\(idx + 1)"))
+            b.append(KeyBinding(key: Int64(k), mods: shift, command: .moveToWorkspace(idx, follow: true), repeats: false, label: "Mod+Shift+\(idx + 1)"))
         }
         b += [
-            KeyBinding(key: Int64(kVK_ANSI_J), mods: mod, command: .toggleSplit, repeats: false, label: "Super+J"),
-            KeyBinding(key: Int64(kVK_ANSI_T), mods: mod, command: .toggleFloat, repeats: false, label: "Super+T"),
-            KeyBinding(key: Int64(kVK_ANSI_W), mods: mod, command: .close, repeats: false, label: "Super+W"),
-            KeyBinding(key: Int64(kVK_ANSI_Minus), mods: mod, command: .resize(pixels: -50, axis: nil, window: nil), repeats: true, label: "Super+-"),
-            KeyBinding(key: Int64(kVK_ANSI_Equal), mods: mod, command: .resize(pixels: 50, axis: nil, window: nil), repeats: true, label: "Super+="),
-            KeyBinding(key: Int64(kVK_ANSI_R), mods: shift, command: .retile, repeats: false, label: "Super+Shift+R"),
+            KeyBinding(key: Int64(kVK_ANSI_Slash), mods: mod, command: .toggleSplit, repeats: false, label: "Mod+/"),
+            KeyBinding(key: Int64(kVK_ANSI_T), mods: mod, command: .toggleFloat, repeats: false, label: "Mod+T"),
+            KeyBinding(key: Int64(kVK_ANSI_Q), mods: shift, command: .close, repeats: false, label: "Mod+Shift+Q"),
+            KeyBinding(key: Int64(kVK_ANSI_Minus), mods: mod, command: .resize(pixels: -50, axis: nil, window: nil), repeats: true, label: "Mod+-"),
+            KeyBinding(key: Int64(kVK_ANSI_Equal), mods: mod, command: .resize(pixels: 50, axis: nil, window: nil), repeats: true, label: "Mod+="),
+            KeyBinding(key: Int64(kVK_ANSI_R), mods: shift, command: .retile, repeats: false, label: "Mod+Shift+R"),
         ]
         return b
     }

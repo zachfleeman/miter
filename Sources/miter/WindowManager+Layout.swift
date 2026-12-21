@@ -330,11 +330,18 @@ extension WindowManager {
         return tree.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap, stackOffset: config.stackOffset)
     }
 
-    // MARK: Animation (ProMotion 120 Hz CADisplayLink + interruptible springs)
+    // MARK: Animation (display-synced CADisplayLink + interruptible springs)
+
+    func activeAnimationDisplayID() -> CGDirectDisplayID? {
+        if let f = focused, anims[f] != nil, let d = windows[f]?.display { return d }
+        if let first = anims.keys.first, let d = windows[first]?.display { return d }
+        if let d = wsTransitions.keys.first { return d }
+        if let f = focused, let d = windows[f]?.display { return d }
+        return focusedDisplay
+    }
 
     func ensureTickerRunning() {
-        guard !displayLink.isRunning else { return }
-        displayLink.start { [weak self] _, _, dt in
+        displayLink.start(for: activeAnimationDisplayID()) { [weak self] _, _, dt in
             self?.tickAll(dt: dt)
         }
     }

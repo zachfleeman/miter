@@ -1,0 +1,1624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Miter — Native Tiling Window Manager for macOS</title>
+<meta name="description" content="The fastest native tiling window manager for macOS. Pure Swift, display-synced GPU borders, native per-display menu bars, SIP stays on." />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%23161822'/%3E%3Cdefs%3E%3ClinearGradient id='g' x1='12' y1='12' x2='52' y2='52' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%2333ccff'/%3E%3Cstop offset='1' stop-color='%2300ff99'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M16 14H52V24H26L16 14Z' fill='url(%23g)'/%3E%3Cpath d='M14 16L24 26V52H14V16Z' fill='url(%23g)'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    --bg: #080a0f;
+    --surface: #10131c;
+    --surface-2: #161b28;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #f4f6fa;
+    --muted: #8b95aa;
+    --dim: #5c6578;
+    --cyan: #33ccff;
+    --green: #00ff99;
+    --grad: linear-gradient(135deg, #33ccff, #00ff99);
+    --radius: 18px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    background:
+      radial-gradient(1000px 520px at 50% -120px, rgba(51, 204, 255, 0.12), transparent 65%),
+      radial-gradient(700px 440px at 80% 10%, rgba(0, 255, 153, 0.06), transparent 60%),
+      var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, monospace; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 28px; }
+
+  header {
+    position: sticky; top: 0; z-index: 50;
+    background: rgba(8, 10, 15, 0.78); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+  }
+  .nav-inner {
+    max-width: 1120px; margin: 0 auto; padding: 14px 28px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 11px;
+    font-weight: 650; font-size: 16.5px; letter-spacing: -0.02em; color: var(--text); text-decoration: none;
+  }
+  nav { display: flex; gap: 26px; align-items: center; font-size: 13.5px; color: var(--muted); }
+  nav a { color: inherit; text-decoration: none; transition: color .15s; }
+  nav a:hover { color: var(--text); }
+  .nav-cta {
+    background: var(--text); color: #080a0f; padding: 7px 14px; border-radius: 999px;
+    font-weight: 600; font-size: 13px; transition: transform .15s, opacity .15s;
+  }
+  .nav-cta:hover { color: #080a0f; opacity: 0.92; transform: translateY(-1px); }
+
+  /* Hero */
+  .hero { padding: 72px 0 42px; text-align: center; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 14px; border-radius: 999px; font-size: 12px; color: #c4cfe4;
+    background: rgba(255,255,255,0.04); border: 1px solid var(--border); margin-bottom: 24px;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+  h1 {
+    font-size: clamp(40px, 6vw, 68px); font-weight: 700; letter-spacing: -0.04em;
+    line-height: 1.04; margin-bottom: 18px;
+  }
+  h1 span { background: var(--grad); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .sub {
+    max-width: 620px; margin: 0 auto 28px; color: var(--muted); font-size: clamp(16px, 2vw, 18.5px);
+    font-weight: 400; line-height: 1.55;
+  }
+  .hero-actions {
+    display: flex; flex-direction: column; align-items: center; gap: 16px;
+  }
+  .install-box {
+    display: inline-flex; align-items: center; gap: 14px; max-width: 100%;
+    background: var(--surface); border: 1px solid var(--border-strong); border-radius: 14px;
+    padding: 11px 14px 11px 18px; font-size: 13px; color: #dce7fa;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+  }
+  .install-code { overflow-x: auto; white-space: nowrap; }
+  .prompt { color: var(--green); user-select: none; margin-right: 8px; }
+  .copy-btn {
+    background: rgba(255,255,255,0.08); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 12px; border-radius: 8px; font-size: 12px; cursor: pointer; font-weight: 500;
+    flex-shrink: 0; transition: all .15s;
+  }
+  .copy-btn:hover { background: rgba(255,255,255,0.16); }
+  .copy-btn.copied { border-color: rgba(0,255,153,0.5); color: var(--green); }
+  .telemetry {
+    display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; margin-top: 8px;
+  }
+  .stat-pill {
+    background: rgba(255,255,255,0.028); border: 1px solid var(--border); border-radius: 10px;
+    padding: 7px 13px; font-size: 12px; color: var(--muted);
+  }
+  .stat-pill strong { color: var(--text); font-weight: 600; }
+
+  /* Interactive macOS Demo */
+  .stage-section { padding: 14px 0 84px; }
+  .stage-bar {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    gap: 10px; margin-bottom: 12px;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; }
+  .ctl-btn {
+    background: var(--surface); border: 1px solid var(--border); color: #c8d2e5;
+    padding: 6px 10px; border-radius: 8px; font-size: 11.5px; cursor: pointer; transition: all .15s;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .ctl-btn:hover { border-color: rgba(51,204,255,0.45); color: var(--text); background: var(--surface-2); }
+  .ctl-btn.warn-active { border-color: rgba(255, 190, 80, 0.55); color: #ffd080; }
+  .kbd { color: var(--cyan); font-weight: 600; font-size: 11px; }
+  .stage-hint { font-size: 11.5px; color: var(--dim); }
+
+  .desk-shell {
+    position: relative;
+    background:
+      radial-gradient(900px 420px at 50% 0%, rgba(51, 204, 255, 0.055), transparent 70%),
+      linear-gradient(180deg, #0d1018, #090b11);
+    border: 1px solid var(--border-strong); border-radius: 22px; padding: 22px 22px 16px;
+    box-shadow: 0 40px 110px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255,255,255,0.06);
+    overflow: hidden;
+    user-select: none;
+  }
+  .desk {
+    display: grid; grid-template-columns: 1fr 1.54fr; gap: 20px; align-items: end;
+    position: relative; transition: grid-template-columns .42s cubic-bezier(.22,1,.36,1);
+  }
+  .desk.single-mon { grid-template-columns: 1fr 0fr; gap: 0; }
+  .mon-col { min-width: 0; transition: opacity .32s ease, transform .42s cubic-bezier(.22,1,.36,1); }
+  .desk.single-mon .mon-col.ext-col { opacity: 0; transform: translateX(36px) scale(0.95); pointer-events: none; overflow: hidden; }
+
+  /* Realistic Display Bezels & Wallpapers */
+  .bezel {
+    background: #0b0c10;
+    padding: 5px;
+    border-radius: 15px;
+    border: 1px solid rgba(255,255,255,0.14);
+    box-shadow: 0 22px 54px rgba(0,0,0,0.65), inset 0 0 0 1px rgba(255,255,255,0.05);
+    transition: border-color .22s, box-shadow .22s;
+  }
+  .bezel.active-bezel {
+    border-color: rgba(255,255,255,0.24);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.72), 0 0 0 1px rgba(51,204,255,0.12);
+  }
+  .bezel.laptop-bezel { border-radius: 15px 15px 9px 9px; padding-bottom: 6px; }
+  .laptop-base {
+    height: 6px; width: 104%; margin-left: -2%;
+    background: linear-gradient(180deg, #3c424f 0%, #242833 55%, #151820 100%);
+    border-radius: 0 0 7px 7px;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.55);
+  }
+  .ext-stand {
+    width: 64px; height: 9px; margin: 0 auto;
+    background: linear-gradient(180deg, #2d323e, #1a1e28);
+    border-radius: 0 0 4px 4px;
+    opacity: 0.85;
+  }
+  .ext-foot {
+    width: 112px; height: 3px; margin: 0 auto;
+    background: linear-gradient(90deg, transparent, #444b5a 20%, #444b5a 80%, transparent);
+    border-radius: 99px;
+  }
+
+  .monitor {
+    position: relative;
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex; flex-direction: column;
+    background:
+      radial-gradient(110% 80% at 18% 92%, rgba(25, 118, 168, 0.52), transparent 56%),
+      radial-gradient(90% 75% at 86% 18%, rgba(124, 68, 178, 0.44), transparent 58%),
+      radial-gradient(75% 65% at 54% 58%, rgba(20, 148, 134, 0.32), transparent 60%),
+      linear-gradient(155deg, #0c1222 0%, #141a31 46%, #0b1320 100%);
+  }
+  .monitor.laptop { aspect-ratio: 16 / 10.3; }
+  .monitor.external { aspect-ratio: 16 / 9.3; }
+  .desk.single-mon .mon-col:first-child { max-width: 720px; margin: 0 auto; width: 100%; }
+
+  /* Authentic macOS Menu Bar */
+  .menubar {
+    height: 22px; flex-shrink: 0;
+    background: rgba(14, 17, 26, 0.62);
+    backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 9px; font-size: 9.5px; color: rgba(255,255,255,0.48);
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    position: relative; z-index: 8; transition: color .18s;
+  }
+  .monitor.active-mon .menubar { color: rgba(255,255,255,0.88); }
+  .mb-left { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+  .mb-apple { font-size: 11px; line-height: 1; }
+  .mb-app { font-weight: 700; letter-spacing: -0.01em; color: rgba(255,255,255,0.62); transition: color .18s; }
+  .monitor.active-mon .mb-app { color: #ffffff; }
+  .mb-menu { opacity: 0.72; white-space: nowrap; }
+  .notch {
+    position: absolute; left: 50%; top: 0; transform: translateX(-50%);
+    width: 56px; height: 13px; background: #07080b; border-radius: 0 0 6px 6px;
+    z-index: 9;
+  }
+  .mb-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .ws-strip { display: flex; gap: 3px; font-size: 9.5px; align-items: center; }
+  .ws-num {
+    cursor: pointer; color: rgba(255,255,255,0.28); padding: 1px 3.5px; border-radius: 3.5px;
+    transition: color .14s, background .14s; font-weight: 500;
+  }
+  .ws-num:hover { background: rgba(255,255,255,0.12); color: rgba(255,255,255,0.88); }
+  .ws-num.occ { color: rgba(255,255,255,0.64); }
+  .ws-num.cur { color: rgba(255,255,255,0.78); font-weight: 700; }
+  .monitor.active-mon .ws-num.cur { color: #ffffff; }
+  .mb-sys { display: flex; align-items: center; gap: 6px; opacity: 0.72; }
+  .mb-sys svg { width: 10px; height: 10px; display: block; }
+  .mb-clock { font-size: 9px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; white-space: nowrap; }
+
+  /* Desktop Workspace Canvas (Absolute BSP Positioning) */
+  .canvas {
+    position: relative; flex: 1; min-height: 0; overflow: hidden;
+  }
+  .tiles-layer { position: absolute; inset: 0; }
+
+  /* Floating Miter GPU-Style Active Border Ring */
+  .miter-border {
+    position: absolute; pointer-events: none; z-index: 6;
+    border-radius: 9.5px; padding: 2px;
+    background: linear-gradient(135deg, #33ccff, #00ff99);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    opacity: 0;
+    transition: left .303s cubic-bezier(.22,1,.36,1), top .303s cubic-bezier(.22,1,.36,1),
+                width .303s cubic-bezier(.22,1,.36,1), height .303s cubic-bezier(.22,1,.36,1),
+                opacity .16s ease;
+  }
+  .miter-border-glow {
+    position: absolute; pointer-events: none; z-index: 5;
+    border-radius: 9.5px;
+    box-shadow: 0 0 18px rgba(51, 204, 255, 0.28), 0 0 8px rgba(0, 255, 153, 0.16);
+    opacity: 0;
+    transition: left .303s cubic-bezier(.22,1,.36,1), top .303s cubic-bezier(.22,1,.36,1),
+                width .303s cubic-bezier(.22,1,.36,1), height .303s cubic-bezier(.22,1,.36,1),
+                opacity .16s ease;
+  }
+  .canvas.dragging .miter-border,
+  .canvas.dragging .miter-border-glow,
+  .canvas.dragging .win { transition: none !important; }
+
+  /* Interactive Split Divider Handles */
+  .divider-handle {
+    position: absolute; z-index: 7; border-radius: 4px;
+    transition: background .14s;
+  }
+  .divider-handle.v { cursor: ew-resize; }
+  .divider-handle.h { cursor: ns-resize; }
+  .divider-handle:hover, .divider-handle.active-drag { background: rgba(51, 204, 255, 0.28); }
+
+  /* Realistic macOS App Windows */
+  .win {
+    position: absolute; z-index: 2;
+    border-radius: 8px;
+    background: rgba(20, 23, 33, 0.92);
+    backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), inset 0 0 0 0.5px rgba(255, 255, 255, 0.11);
+    display: flex; flex-direction: column; overflow: hidden;
+    cursor: pointer;
+    transition: left .303s cubic-bezier(.22,1,.36,1), top .303s cubic-bezier(.22,1,.36,1),
+                width .303s cubic-bezier(.22,1,.36,1), height .303s cubic-bezier(.22,1,.36,1),
+                opacity .22s ease, transform .28s cubic-bezier(.22,1,.36,1);
+  }
+  .win.entering { opacity: 0; transform: scale(0.95); }
+  .win.focused {
+    z-index: 4;
+    background: rgba(22, 25, 36, 0.96);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.58), inset 0 0 0 0.5px rgba(255, 255, 255, 0.16);
+  }
+  .win-bar {
+    height: 22px; flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.032);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+    display: flex; align-items: center; padding: 0 8px; position: relative;
+  }
+  .traffic { display: flex; gap: 4.5px; z-index: 1; }
+  .tl { width: 6.5px; height: 6.5px; border-radius: 50%; background: rgba(255,255,255,0.16); transition: background .15s; }
+  .win.focused .tl.r { background: #ff5f57; }
+  .win.focused .tl.y { background: #febc2e; }
+  .win.focused .tl.g { background: #28c840; }
+  .win-title {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    font-size: 9px; font-weight: 500; color: rgba(255,255,255,0.48);
+    white-space: nowrap; max-width: 62%; overflow: hidden; text-overflow: ellipsis;
+  }
+  .win.focused .win-title { color: rgba(255,255,255,0.82); }
+  .win-content { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+
+  /* App-Specific Realistic Interiors */
+  /* Terminal */
+  .app-term {
+    flex: 1; padding: 8px 9px; font-size: 8.5px; line-height: 1.55; color: #b8c5de;
+    background: rgba(13, 16, 23, 0.94); overflow: hidden;
+  }
+  .t-path { color: #33ccff; }
+  .t-git { color: #00ff99; }
+  .t-cmd { color: #f2f6ff; }
+  .t-dim { color: #616e86; }
+  .t-ok { color: #36d68f; }
+  .t-cursor {
+    display: inline-block; width: 4.5px; height: 9px; background: #33ccff;
+    vertical-align: -1px; margin-left: 2px; animation: blink 1.1s steps(2, start) infinite;
+  }
+  @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+
+  /* Code Editor */
+  .app-editor { flex: 1; display: grid; grid-template-columns: 74px 1fr; min-height: 0; background: #141824; }
+  .ed-side {
+    background: rgba(255,255,255,0.02); border-right: 1px solid rgba(255,255,255,0.05);
+    padding: 6px 5px; font-size: 7.5px; color: #707d96; line-height: 1.8; overflow: hidden;
+  }
+  .ed-file.active { color: #e6eefc; background: rgba(51,204,255,0.12); border-radius: 3px; padding: 0 3px; margin: 0 -3px; }
+  .ed-code { padding: 7px 8px; font-size: 8px; line-height: 1.62; color: #c4d0e8; overflow: hidden; white-space: pre; }
+  .ed-ln { color: #475268; margin-right: 7px; user-select: none; }
+  .kw { color: #ff7ab2; } .ty { color: #6bdfff; } .fn { color: #a79cff; } .st { color: #7ce8a5; } .cm { color: #5c6882; }
+
+  /* Safari Browser */
+  .safari-bar {
+    height: 24px; background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 8px; gap: 8px;
+  }
+  .safari-url {
+    flex: 1; max-width: 190px; margin: 0 auto; text-align: center;
+    background: rgba(255,255,255,0.06); border-radius: 5px; padding: 2px 8px;
+    font-size: 8px; color: rgba(255,255,255,0.72); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .app-web { flex: 1; padding: 10px 12px; background: #10141f; overflow: hidden; }
+  .web-h { font-size: 11px; font-weight: 700; color: #eef3ff; margin-bottom: 3px; letter-spacing: -0.02em; }
+  .web-p { font-size: 8px; color: #8391ac; margin-bottom: 8px; line-height: 1.45; }
+  .web-pills { display: flex; gap: 5px; flex-wrap: wrap; }
+  .web-pill { font-size: 7px; padding: 2px 6px; border-radius: 99px; background: rgba(51,204,255,0.12); color: #7edfff; }
+
+  /* Music */
+  .app-music { flex: 1; display: grid; grid-template-columns: 64px 1fr; background: #171620; min-height: 0; }
+  .mu-side { background: rgba(255,255,255,0.025); border-right: 1px solid rgba(255,255,255,0.05); padding: 7px 6px; font-size: 7.5px; color: #7f879e; line-height: 1.9; }
+  .mu-side .on { color: #ff4f79; font-weight: 600; }
+  .mu-main { padding: 10px; display: flex; flex-direction: column; justify-content: space-between; min-height: 0; }
+  .mu-top { display: flex; gap: 9px; align-items: center; }
+  .mu-art {
+    width: 38px; height: 38px; border-radius: 6px; flex-shrink: 0;
+    background: linear-gradient(135deg, #2b6cb0, #805ad5 55%, #ed64a6);
+    box-shadow: 0 6px 14px rgba(0,0,0,0.45);
+  }
+  .mu-track { font-size: 9.5px; font-weight: 600; color: #f2f5ff; }
+  .mu-artist { font-size: 7.5px; color: #8b94ab; }
+  .mu-prog { height: 3px; background: rgba(255,255,255,0.1); border-radius: 99px; overflow: hidden; margin-top: 8px; }
+  .mu-prog > i { display: block; width: 42%; height: 100%; background: linear-gradient(90deg, #ff4f79, #ff856d); }
+
+  /* Notes */
+  .app-notes { flex: 1; display: grid; grid-template-columns: 62px 1fr; background: #191a22; min-height: 0; }
+  .no-side { background: rgba(255,255,255,0.02); border-right: 1px solid rgba(255,255,255,0.05); padding: 6px 5px; font-size: 7.5px; color: #838ca3; }
+  .no-item { background: rgba(246, 196, 69, 0.14); color: #f7d674; padding: 3px 4px; border-radius: 4px; margin-bottom: 4px; font-weight: 600; }
+  .no-body { padding: 8px 9px; font-size: 8px; color: #c7d0e2; line-height: 1.65; overflow: hidden; }
+  .no-h { font-size: 9.5px; font-weight: 700; color: #f4f6fc; margin-bottom: 3px; }
+
+  /* Finder */
+  .app-finder { flex: 1; display: grid; grid-template-columns: 64px 1fr; background: #151822; min-height: 0; }
+  .fi-side { background: rgba(255,255,255,0.03); border-right: 1px solid rgba(255,255,255,0.05); padding: 6px; font-size: 7.5px; color: #8792aa; line-height: 1.85; }
+  .fi-list { padding: 6px 8px; font-size: 8px; color: #c7d3eb; line-height: 1.85; overflow: hidden; }
+  .fi-row { display: flex; justify-content: space-between; padding: 0 4px; border-radius: 3px; }
+  .fi-row.sel { background: rgba(51, 204, 255, 0.16); color: #ffffff; }
+
+  /* Empty Desktop Hint */
+  .empty-hint {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 4px; color: rgba(255,255,255,0.34); font-size: 10.5px; cursor: pointer; z-index: 1;
+    transition: opacity .2s;
+  }
+
+  /* Keycastr-Style On-Screen Keycap Toast */
+  .key-toast {
+    position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%) translateY(8px);
+    z-index: 12; pointer-events: none;
+    display: inline-flex; align-items: center; gap: 7px;
+    background: rgba(11, 14, 22, 0.84); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255,255,255,0.14); border-radius: 9px; padding: 5px 10px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.55);
+    opacity: 0; transition: opacity .18s ease, transform .22s cubic-bezier(.22,1,.36,1);
+    white-space: nowrap;
+  }
+  .key-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .kt-caps { display: inline-flex; gap: 3px; }
+  .kt-cap {
+    background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 4px; padding: 1px 5px; font-size: 10px; font-weight: 600; color: #ffffff;
+  }
+  .kt-label { font-size: 10.5px; color: #b5c3dd; }
+
+  .mon-label {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; color: var(--muted); margin-top: 8px; padding: 0 4px;
+  }
+
+  .sim-cursor {
+    position: absolute; width: 17px; height: 17px; pointer-events: none; z-index: 30;
+    opacity: 0; transition: left .36s cubic-bezier(.22,1,.36,1), top .36s cubic-bezier(.22,1,.36,1), opacity .22s;
+    filter: drop-shadow(0 2px 5px rgba(0,0,0,0.7));
+  }
+  .sim-cursor.instant { transition: opacity .22s; }
+  .sim-cursor.visible { opacity: 1; }
+
+  /* Video-Style Playback & Chapter Scrubber */
+  .player-bar {
+    margin-top: 16px; padding-top: 13px; border-top: 1px solid rgba(255,255,255,0.07);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .player-top {
+    display: flex; align-items: center; gap: 12px;
+  }
+  .play-btn {
+    width: 30px; height: 30px; border-radius: 50%; border: none; flex-shrink: 0;
+    background: var(--text); color: #080a0f; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 11px;
+    transition: transform .14s, opacity .14s;
+  }
+  .play-btn:hover { transform: scale(1.06); }
+  .scrub-wrap { flex: 1; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .scrub-track {
+    height: 4px; background: rgba(255,255,255,0.09); border-radius: 99px;
+    position: relative; overflow: hidden; cursor: pointer;
+  }
+  .scrub-fill {
+    height: 100%; width: 0%; border-radius: 99px; background: var(--grad);
+    transition: width .12s linear;
+  }
+  .chapters {
+    display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  }
+  .chap-btn {
+    background: none; border: none; color: var(--dim); font-size: 11px; cursor: pointer;
+    padding: 2px 6px; border-radius: 5px; transition: color .14s, background .14s;
+  }
+  .chap-btn:hover { color: #d5dff2; background: rgba(255,255,255,0.05); }
+  .chap-btn.active { color: var(--cyan); background: rgba(51,204,255,0.1); font-weight: 600; }
+  .player-time { font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .player-status {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+    font-size: 11.5px; color: var(--muted);
+  }
+  .hud-event { display: flex; align-items: center; gap: 8px; }
+  .hud-key {
+    background: rgba(51, 204, 255, 0.12); color: var(--cyan); border: 1px solid rgba(51,204,255,0.26);
+    padding: 2px 7px; border-radius: 5px; font-weight: 600; font-size: 11px;
+  }
+  .hud-msg { color: #d5dff2; }
+
+  /* Sections */
+  section.block { padding: 68px 0; border-top: 1px solid rgba(255,255,255,0.055); }
+  .sec-head { max-width: 640px; margin-bottom: 36px; }
+  h2 { font-size: clamp(26px, 3.8vw, 38px); font-weight: 700; letter-spacing: -0.032em; line-height: 1.12; margin-bottom: 10px; }
+  .sec-sub { font-size: 15.5px; color: var(--muted); }
+
+  /* Performance & Config */
+  .perf-grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 20px; align-items: stretch; }
+  .perf-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 26px;
+  }
+  .bench-row { margin-bottom: 20px; }
+  .bench-row:last-child { margin-bottom: 0; }
+  .bench-top { display: flex; justify-content: space-between; gap: 12px; font-size: 13.5px; margin-bottom: 7px; }
+  .bench-top span { color: var(--muted); }
+  .bench-top strong { color: var(--text); font-weight: 600; white-space: nowrap; }
+  .bar-track { height: 7px; background: rgba(255,255,255,0.06); border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; background: var(--grad); }
+  .code-card {
+    background: #0a0d14; border: 1px solid var(--border); border-radius: var(--radius); padding: 22px;
+    font-size: 12px; color: #b5c3dd; line-height: 1.65; white-space: pre; overflow-x: auto;
+  }
+  .code-head {
+    display: flex; justify-content: space-between; color: var(--dim); font-size: 11.5px;
+    margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+  .c-sec { color: var(--cyan); }
+  .c-str { color: var(--green); }
+  .c-com { color: var(--dim); }
+
+  /* Feature Grid */
+  .bento { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 24px; transition: border-color .2s;
+  }
+  .card:hover { border-color: rgba(51, 204, 255, 0.25); }
+  .card h3 { font-size: 16.5px; letter-spacing: -0.018em; margin-bottom: 8px; }
+  .card p { font-size: 14px; color: var(--muted); line-height: 1.58; }
+
+  /* Keybindings Tabs */
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+  .tab {
+    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+    padding: 8px 15px; border-radius: 999px; font-size: 13px; cursor: pointer; font-weight: 500;
+  }
+  .tab.active { background: var(--text); color: #080a0f; border-color: var(--text); font-weight: 600; }
+  .keys-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 6px 24px;
+  }
+  .key-line {
+    display: flex; justify-content: space-between; align-items: center; gap: 16px;
+    padding: 13px 0; border-bottom: 1px solid rgba(255,255,255,0.055); font-size: 14px;
+  }
+  .key-line:last-child { border-bottom: none; }
+  .key-line .combo {
+    color: var(--cyan); font-size: 12.5px; background: rgba(51,204,255,0.08);
+    border: 1px solid rgba(51,204,255,0.2); padding: 4px 10px; border-radius: 7px; white-space: nowrap;
+  }
+  .key-line .what { color: #d3dcf0; text-align: right; }
+  .preset-note {
+    margin-top: 14px; font-size: 13px; color: var(--muted);
+  }
+
+  /* Bottom Install CTA */
+  .cta-box {
+    background: linear-gradient(135deg, rgba(51,204,255,0.08), rgba(0,255,153,0.05));
+    border: 1px solid rgba(51,204,255,0.2); border-radius: 22px; padding: 40px 36px;
+    display: grid; grid-template-columns: 1fr 1.15fr; gap: 32px; align-items: center;
+  }
+  .cta-box h2 { font-size: clamp(24px, 3.2vw, 34px); margin-bottom: 10px; }
+  .cta-box p { color: var(--muted); font-size: 15px; margin-bottom: 20px; }
+  .cta-links { display: flex; gap: 12px; flex-wrap: wrap; }
+  .btn-primary {
+    background: var(--text); color: #080a0f; padding: 10px 18px; border-radius: 10px;
+    font-weight: 600; font-size: 13.5px; text-decoration: none;
+  }
+  .btn-ghost {
+    background: rgba(255,255,255,0.06); border: 1px solid var(--border-strong); color: var(--text);
+    padding: 10px 18px; border-radius: 10px; font-weight: 500; font-size: 13.5px; text-decoration: none;
+  }
+  .steps-code {
+    background: #090c12; border: 1px solid var(--border-strong); border-radius: 14px;
+    padding: 18px 20px; font-size: 12.5px; color: #d8e4fa; line-height: 1.85; overflow-x: auto;
+  }
+  .steps-code .c { color: var(--dim); }
+
+  footer {
+    padding: 34px 0 46px; border-top: 1px solid rgba(255,255,255,0.055);
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;
+    font-size: 13px; color: var(--dim);
+  }
+  footer a { color: var(--muted); text-decoration: none; }
+  footer a:hover { color: var(--text); }
+
+  @media (max-width: 880px) {
+    .desk, .perf-grid, .bento, .cta-box { grid-template-columns: 1fr; }
+    .desk.single-mon { grid-template-columns: 1fr; }
+    nav a:not(.nav-cta) { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="nav-inner">
+    <a class="brand" href="#">
+      <svg width="26" height="26" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <rect width="64" height="64" rx="15" fill="#181b26"/>
+        <defs><linearGradient id="logoGrad" x1="12" y1="12" x2="52" y2="52" gradientUnits="userSpaceOnUse"><stop stop-color="#33ccff"/><stop offset="1" stop-color="#00ff99"/></linearGradient></defs>
+        <path d="M16 14H52V24H26L16 14Z" fill="url(#logoGrad)"/>
+        <path d="M14 16L24 26V52H14V16Z" fill="url(#logoGrad)"/>
+      </svg>
+      Miter
+    </a>
+    <nav>
+      <a href="#demo">Demo</a>
+      <a href="#performance">Performance</a>
+      <a href="#features">Features</a>
+      <a href="#keys">Shortcuts</a>
+      <a href="https://github.com/zachfleeman/miter">GitHub</a>
+      <a class="nav-cta" href="#install">Install</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <div class="badge"><span class="dot"></span> macOS 14+ · Universal Binary · SIP On · Apple Notarized</div>
+    <h1>The fastest native tiling<br />manager <span>for macOS.</span></h1>
+    <p class="sub">Written in Swift on macOS's native compositor and Accessibility APIs. Display-synced GPU borders, per-display menu bar workspaces, and macOS-safe shortcuts out of the box.</p>
+    <div class="hero-actions">
+      <div class="install-box mono">
+        <div class="install-code"><span class="prompt">$</span><span id="hero-cmd">brew tap zachfleeman/miter https://github.com/zachfleeman/miter && brew install --cask miter</span></div>
+        <button class="copy-btn" onclick="copyText('hero-cmd', this)">Copy</button>
+      </div>
+      <div class="telemetry mono">
+        <div class="stat-pill"><strong>0.3 ms</strong> key delivery</div>
+        <div class="stat-pill"><strong>~0.17 ms</strong> border tracking</div>
+        <div class="stat-pill"><strong>~0.1%</strong> avg CPU</div>
+        <div class="stat-pill"><strong>16 MB</strong> private RAM</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive macOS Dual-Display Demo + Guided Playback -->
+  <section class="stage-section" id="demo">
+    <div class="stage-bar">
+      <div class="controls">
+        <button class="ctl-btn" onclick="userAct(spawnWin)"><span class="kbd mono">⌥↩</span>New Window</button>
+        <button class="ctl-btn" onclick="userAct(swapFocused)"><span class="kbd mono">⌥⇧H</span>Swap</button>
+        <button class="ctl-btn" onclick="userAct(toggleSplit)"><span class="kbd mono">⌥/</span>Toggle Split</button>
+        <button class="ctl-btn" onclick="userAct(() => stepResize(0.08))"><span class="kbd mono">⌥=</span>Grow</button>
+        <button class="ctl-btn" onclick="userAct(() => moveWinOther())"><span class="kbd mono">⌃⌥⇧→</span>Send Across</button>
+        <button class="ctl-btn" onclick="userAct(swapWS)"><span class="kbd mono">⌃⌥⇧⇥</span>Swap Workspaces</button>
+        <button class="ctl-btn" onclick="userAct(closeFocused)"><span class="kbd mono">⌥⇧Q</span>Close</button>
+        <button class="ctl-btn" id="unplug-btn" onclick="userAct(toggleUnplug)">Disconnect External</button>
+      </div>
+      <span class="stage-hint">Click any tile, drag dividers to resize, or click menu bar numbers</span>
+    </div>
+
+    <div class="desk-shell" id="desk-shell">
+      <svg class="sim-cursor" id="sim-cursor" viewBox="0 0 24 24" fill="none">
+        <path d="M5 3L19 12L12.5 13.5L15.5 20L13 21L10 14.5L5 19V3Z" fill="#ffffff" stroke="#080a0f" stroke-width="1.6" stroke-linejoin="round"/>
+      </svg>
+
+      <div class="desk" id="desk">
+        <div class="mon-col">
+          <div class="bezel laptop-bezel" id="bezel0">
+            <div class="monitor laptop" id="mon0">
+              <div class="menubar">
+                <div class="mb-left">
+                  <span class="mb-apple"></span>
+                  <span class="mb-app" id="app0">Music</span>
+                  <span class="mb-menu">File</span>
+                  <span class="mb-menu">Edit</span>
+                </div>
+                <div class="notch"></div>
+                <div class="mb-right">
+                  <div class="ws-strip mono" id="bar0"></div>
+                  <div class="mb-sys">
+                    <svg viewBox="0 0 16 12" fill="currentColor"><path d="M8 9.2a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6zm-3.2-2a4.6 4.6 0 0 1 6.4 0l-1 1a3.2 3.2 0 0 0-4.4 0l-1-1zm-2.4-2.4a8 8 0 0 1 11.2 0l-1 1a6.6 6.6 0 0 0-9.2 0l-1-1z"/></svg>
+                    <svg viewBox="0 0 20 11" fill="none" style="width:14px"><rect x=".7" y="1" width="16" height="9" rx="2.2" stroke="currentColor" stroke-width="1.2"/><rect x="2.4" y="2.7" width="11.5" height="5.6" rx="1" fill="currentColor"/><path d="M18 3.6v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                    <span class="mb-clock">2:14 PM</span>
+                  </div>
+                </div>
+              </div>
+              <div class="canvas" id="canvas0">
+                <div class="tiles-layer" id="tiles0"></div>
+                <div class="miter-border-glow" id="glow0"></div>
+                <div class="miter-border" id="border0"></div>
+                <div class="key-toast" id="toast0"></div>
+              </div>
+            </div>
+          </div>
+          <div class="laptop-base"></div>
+          <div class="mon-label mono">
+            <span>Built-in Display</span>
+            <span id="lbl0">Workspace 1</span>
+          </div>
+        </div>
+
+        <div class="mon-col ext-col">
+          <div class="bezel active-bezel" id="bezel1">
+            <div class="monitor external active-mon" id="mon1">
+              <div class="menubar">
+                <div class="mb-left">
+                  <span class="mb-apple"></span>
+                  <span class="mb-app" id="app1">Editor</span>
+                  <span class="mb-menu">File</span>
+                  <span class="mb-menu">Edit</span>
+                  <span class="mb-menu">View</span>
+                  <span class="mb-menu">Window</span>
+                </div>
+                <div class="mb-right">
+                  <div class="ws-strip mono" id="bar1"></div>
+                  <div class="mb-sys">
+                    <svg viewBox="0 0 16 12" fill="currentColor"><path d="M8 9.2a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6zm-3.2-2a4.6 4.6 0 0 1 6.4 0l-1 1a3.2 3.2 0 0 0-4.4 0l-1-1zm-2.4-2.4a8 8 0 0 1 11.2 0l-1 1a6.6 6.6 0 0 0-9.2 0l-1-1z"/></svg>
+                    <svg viewBox="0 0 20 11" fill="none" style="width:14px"><rect x=".7" y="1" width="16" height="9" rx="2.2" stroke="currentColor" stroke-width="1.2"/><rect x="2.4" y="2.7" width="11.5" height="5.6" rx="1" fill="currentColor"/><path d="M18 3.6v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                    <span class="mb-clock">Mon 2:14 PM</span>
+                  </div>
+                </div>
+              </div>
+              <div class="canvas" id="canvas1">
+                <div class="tiles-layer" id="tiles1"></div>
+                <div class="miter-border-glow" id="glow1"></div>
+                <div class="miter-border" id="border1"></div>
+                <div class="key-toast" id="toast1"></div>
+              </div>
+            </div>
+          </div>
+          <div class="ext-stand"></div>
+          <div class="ext-foot"></div>
+          <div class="mon-label mono">
+            <span>External Display</span>
+            <span id="lbl1">Workspace 1</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="player-bar">
+        <div class="player-top">
+          <button class="play-btn" id="play-btn" onclick="toggleTour()" title="Play or pause walkthrough">▶</button>
+          <div class="scrub-wrap">
+            <div class="scrub-track" id="scrub-track" onclick="scrubClick(event)">
+              <div class="scrub-fill" id="scrub-fill"></div>
+            </div>
+            <div class="chapters" id="chapters"></div>
+          </div>
+          <span class="player-time mono" id="player-time">0:00 / 0:18</span>
+        </div>
+        <div class="player-status mono">
+          <div class="hud-event">
+            <span class="hud-key" id="hud-key">READY</span>
+            <span class="hud-msg" id="hud-msg">Interactive dual-display desktop. Press Play for a walkthrough or grab any tile directly.</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Performance & Config -->
+  <section class="block" id="performance">
+    <div class="sec-head">
+      <h2>Fast where you feel it. Quiet in the background.</h2>
+      <p class="sec-sub">Measured on Apple Silicon with dual displays using <span class="mono">miter ctl dump</span> and <span class="mono">top</span>.</p>
+    </div>
+    <div class="perf-grid">
+      <div class="perf-card">
+        <div class="bench-row">
+          <div class="bench-top"><span>Border z-order update</span><strong class="mono">~0.04 ms median</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width: 8%"></div></div>
+        </div>
+        <div class="bench-row">
+          <div class="bench-top"><span>Live-resize border tracking lag</span><strong class="mono">~0.17 ms</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width: 15%"></div></div>
+        </div>
+        <div class="bench-row">
+          <div class="bench-top"><span>Key delivery on dedicated tap thread</span><strong class="mono">0.3 ms median / 0.4 ms p90</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width: 24%"></div></div>
+        </div>
+        <div class="bench-row">
+          <div class="bench-top"><span>Workspace switch main-thread path</span><strong class="mono">0.1 – 0.5 ms</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width: 30%"></div></div>
+        </div>
+        <div class="bench-row">
+          <div class="bench-top"><span>Sustained footprint</span><strong class="mono">~0.1% CPU · 0 idle wakeups/s · 16 MB</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width: 10%"></div></div>
+        </div>
+      </div>
+
+      <div class="code-card mono">
+        <div class="code-head"><span>~/.config/miter/config.toml</span><span>hot-reloads on save</span></div><span class="c-sec">[settings]</span>
+animate = true
+mouse_follows_focus = <span class="c-str">"monitors"</span>
+hot_reload = true
+
+<span class="c-sec">[settings.border]</span>
+enabled = true
+width = 2.0
+radius = <span class="c-str">"auto"</span>
+active_colors = [<span class="c-str">"#33ccffee"</span>, <span class="c-str">"#00ff99ee"</span>]
+
+<span class="c-sec">[virtual_workspaces]</span>
+mode = <span class="c-str">"per_display"</span>   <span class="c-com"># or "global"</span>
+default_workspace_count = 10
+app_rules = [
+  { app_id = <span class="c-str">"com.apple.calculator"</span>, floating = true },
+]</div>
+    </div>
+  </section>
+
+  <!-- Features -->
+  <section class="block" id="features">
+    <div class="sec-head">
+      <h2>Native macOS primitives throughout.</h2>
+      <p class="sec-sub">Built to work cleanly with WindowServer, AppKit, and Accessibility while keeping SIP enabled.</p>
+    </div>
+    <div class="bento">
+      <div class="card">
+        <h3>Display-synced GPU borders</h3>
+        <p>Borders render in a GPU <span class="mono">CAContext</span> layer synchronized via <span class="mono">CAFenceHandle</span> and tracked on an event thread. They follow drags and resizes without fading out and stay tucked behind floating windows and popovers.</p>
+      </div>
+      <div class="card">
+        <h3>Native per-display menu bars</h3>
+        <p>Each monitor's menu bar shows only that monitor's workspaces through AppKit's status-item replicants, preserving native spacing, notch clearance, light and dark vibrancy, and fullscreen hiding.</p>
+      </div>
+      <div class="card">
+        <h3>Isolated input and app workers</h3>
+        <p>Hotkeys run on a high-priority event-tap thread so typing never wakes the main thread. Each application gets its own serial Accessibility queue so one busy app cannot stall the rest of your desktop.</p>
+      </div>
+      <div class="card">
+        <h3>Multi-display workspaces</h3>
+        <p>Independent 1–10 workspaces per monitor (or a shared global pool), pointer warping across displays, edge-crossing into empty screens, and automatic layout recovery when monitors disconnect or reconnect.</p>
+      </div>
+      <div class="card">
+        <h3>SIP on, Accessibility only</h3>
+        <p>Signed and notarized universal app. Does not ask for Screen Recording, does not inject code into WindowServer, and runs a crash watchdog that restores hidden windows if anything goes wrong.</p>
+      </div>
+      <div class="card">
+        <h3>Settings window and TOML</h3>
+        <p>Configure focus, gaps, borders, display behavior, shortcut presets, and app rules in <span class="mono">Menu Bar › Settings…</span> or directly in <span class="mono">config.toml</span>. UI edits change single lines in place and keep your comments.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Keybindings -->
+  <section class="block" id="keys">
+    <div class="sec-head">
+      <h2>Shortcuts that respect macOS.</h2>
+      <p class="sec-sub">Default bindings use <span class="mono">Option</span> and <span class="mono">Ctrl + Option</span> so <span class="mono">Cmd+Tab</span>, <span class="mono">Cmd+W</span>, <span class="mono">Cmd+1..9</span>, <span class="mono">Cmd+Arrows</span>, and <span class="mono">Option+Arrow</span> word movement keep working.</p>
+    </div>
+    <div class="tabs" id="key-tabs">
+      <button class="tab active" onclick="showKeys('focus', this)">Focus &amp; Layout</button>
+      <button class="tab" onclick="showKeys('ws', this)">Workspaces</button>
+      <button class="tab" onclick="showKeys('multi', this)">Multi-Display (⌃⌥⇧)</button>
+      <button class="tab" onclick="showKeys('sys', this)">Launchers &amp; System</button>
+    </div>
+    <div class="keys-card" id="keys-card"></div>
+    <p class="preset-note">Prefer a two-modifier layout for international keyboards (<span class="mono">Ctrl + Option</span>) or dedicated <span class="mono">Cmd</span> bindings? Switch presets anytime in <strong>Settings › Keyboard Shortcuts › Presets</strong>.</p>
+  </section>
+
+  <!-- Install -->
+  <section class="block" id="install">
+    <div class="cta-box">
+      <div>
+        <h2>Install via Homebrew.</h2>
+        <p>Signed, notarized universal app for Apple Silicon and Intel Macs running macOS 14 or later.</p>
+        <div class="cta-links">
+          <a class="btn-primary" href="https://github.com/zachfleeman/miter/releases/latest">Latest Release</a>
+          <a class="btn-ghost" href="https://github.com/zachfleeman/miter">Source on GitHub</a>
+        </div>
+      </div>
+      <div class="steps-code mono">
+        <div><span class="c"># 1. Install</span></div>
+        <div><span class="prompt">$</span>brew tap zachfleeman/miter https://github.com/zachfleeman/miter</div>
+        <div><span class="prompt">$</span>brew trust zachfleeman/miter &amp;&amp; brew install --cask miter</div>
+        <div><span class="c"># 2. Grant Accessibility in System Settings, then start at login</span></div>
+        <div><span class="prompt">$</span>miter service install &amp;&amp; miter service start</div>
+        <div><span class="c"># 3. Check setup anytime</span></div>
+        <div><span class="prompt">$</span>miter doctor</div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="mono">Miter · Pure Swift · macOS 14+</div>
+    <div style="display:flex;gap:20px;">
+      <a href="https://github.com/zachfleeman/miter">GitHub</a>
+      <a href="https://github.com/zachfleeman/miter/releases">Releases</a>
+      <a href="https://github.com/zachfleeman/miter/blob/main/Resources/default-config.toml">Default Config</a>
+    </div>
+  </footer>
+</main>
+
+<script>
+function copyText(id, btn) {
+  const text = document.getElementById(id).textContent;
+  navigator.clipboard?.writeText(text);
+  const old = btn.textContent;
+  btn.textContent = 'Copied';
+  btn.classList.add('copied');
+  setTimeout(() => { btn.textContent = old; btn.classList.remove('copied'); }, 1500);
+}
+
+const appTemplates = {
+  editor: {
+    app: 'Editor',
+    title: 'Dwindle.swift — miter',
+    render: () => `
+      <div class="app-editor">
+        <div class="ed-side mono">
+          <div style="opacity:.5;margin-bottom:2px">Sources</div>
+          <div class="ed-file active">Dwindle.swift</div>
+          <div class="ed-file">Border.swift</div>
+          <div class="ed-file">StatusBar.swift</div>
+          <div class="ed-file">Hotkeys.swift</div>
+        </div>
+        <div class="ed-code mono"><span class="ed-ln">1</span><span class="kw">func</span> <span class="fn">layout</span>(<span class="kw">in</span> area: <span class="ty">CGRect</span>) {
+<span class="ed-ln">2</span>  <span class="kw">let</span> gap = config.innerGap
+<span class="ed-ln">3</span>  <span class="kw">for</span> (id, frame) <span class="kw">in</span> tree.<span class="fn">frames</span>(area, gap) {
+<span class="ed-ln">4</span>    <span class="fn">place</span>(id, to: frame)
+<span class="ed-ln">5</span>  }
+<span class="ed-ln">6</span>  border.<span class="fn">sync</span>(focusedFrame)
+<span class="ed-ln">7</span>}</div>
+      </div>`
+  },
+  terminal: {
+    app: 'Terminal',
+    title: 'zsh — ~/Projects/miter',
+    render: () => `
+      <div class="app-term mono">
+        <div><span class="t-path">~/miter</span> <span class="t-git">main</span> <span class="t-cmd">$ swift test</span></div>
+        <div><span class="t-ok">✔</span> LayoutCore: 58 passed (0.5s)</div>
+        <div><span class="t-ok">✔</span> ConfigText: 20 passed (0.0s)</div>
+        <div style="margin-top:4px"><span class="t-path">~/miter</span> <span class="t-git">main</span> <span class="t-cmd">$ miter doctor</span></div>
+        <div><span class="t-ok">ok</span> Accessibility granted</div>
+        <div><span class="t-path">~/miter</span> <span class="t-git">main</span> <span class="t-cmd">$</span><span class="t-cursor"></span></div>
+      </div>`
+  },
+  terminal2: {
+    app: 'Terminal',
+    title: 'zsh — miter ctl dump',
+    render: () => `
+      <div class="app-term mono">
+        <div><span class="t-path">~/miter</span> <span class="t-cmd">$ miter ctl dump</span></div>
+        <div><span class="t-dim">border:</span> <span class="t-ok">0 px off</span> target frame</div>
+        <div><span class="t-dim">order:</span>  directly above window</div>
+        <div><span class="t-dim">tap:</span>    0.3 ms median</div>
+        <div><span class="t-path">~/miter</span> <span class="t-cmd">$</span><span class="t-cursor"></span></div>
+      </div>`
+  },
+  safari: {
+    app: 'Safari',
+    chrome: 'safari',
+    url: 'github.com/zachfleeman/miter',
+    render: () => `
+      <div class="app-web">
+        <div class="web-h">zachfleeman / miter</div>
+        <div class="web-p">Fast native tiling window manager for macOS. Written in Swift with display-synced borders and per-display menu bars.</div>
+        <div class="web-pills mono">
+          <span class="web-pill">Swift 6</span>
+          <span class="web-pill">macOS 14+</span>
+          <span class="web-pill">SIP On</span>
+        </div>
+      </div>`
+  },
+  music: {
+    app: 'Music',
+    title: 'Music',
+    render: () => `
+      <div class="app-music">
+        <div class="mu-side">
+          <div class="on">Home</div>
+          <div>New</div>
+          <div>Radio</div>
+          <div style="margin-top:5px;opacity:.5">Library</div>
+          <div>Playlists</div>
+        </div>
+        <div class="mu-main">
+          <div class="mu-top">
+            <div class="mu-art"></div>
+            <div>
+              <div class="mu-track">Midnight Drive</div>
+              <div class="mu-artist">Ambient Focus</div>
+            </div>
+          </div>
+          <div>
+            <div class="mu-prog"><i></i></div>
+          </div>
+        </div>
+      </div>`
+  },
+  notes: {
+    app: 'Notes',
+    title: 'Notes',
+    render: () => `
+      <div class="app-notes">
+        <div class="no-side">
+          <div class="no-item">Release</div>
+          <div style="padding:2px 4px">Shortcuts</div>
+        </div>
+        <div class="no-body">
+          <div class="no-h">Release Checklist</div>
+          <div>• Option-based defaults</div>
+          <div>• Settings key presets</div>
+          <div>• Notarize universal build</div>
+        </div>
+      </div>`
+  },
+  finder: {
+    app: 'Finder',
+    title: 'miter',
+    render: () => `
+      <div class="app-finder">
+        <div class="fi-side">
+          <div>Recents</div>
+          <div>Desktop</div>
+          <div style="color:#fff;font-weight:600">Projects</div>
+          <div>Downloads</div>
+        </div>
+        <div class="fi-list mono">
+          <div class="fi-row sel"><span>Sources</span><span style="opacity:.6">Folder</span></div>
+          <div class="fi-row"><span>Tests</span><span style="opacity:.6">Folder</span></div>
+          <div class="fi-row"><span>Resources</span><span style="opacity:.6">Folder</span></div>
+          <div class="fi-row"><span>Package.swift</span><span style="opacity:.6">2 KB</span></div>
+        </div>
+      </div>`
+  }
+};
+
+const spawnCycle = ['terminal2', 'notes', 'finder', 'safari'];
+let spawnIdx = 0;
+
+function makeWS(wins = [], rootVert = false, ratios = [0.54, 0.5, 0.5]) {
+  return { wins, rootVert, ratios: [...ratios] };
+}
+
+function makeInitialState() {
+  return {
+    activeMon: 1,
+    focusedId: 'e1',
+    unplugged: false,
+    savedExternal: null,
+    mon: [
+      {
+        active: 1,
+        ws: {
+          1: makeWS([{ id: 'm1', kind: 'music' }], false, [0.5, 0.5, 0.5]),
+          2: makeWS([]), 3: makeWS([]), 4: makeWS([]), 5: makeWS([])
+        }
+      },
+      {
+        active: 1,
+        ws: {
+          1: makeWS([{ id: 'e1', kind: 'editor' }, { id: 't1', kind: 'terminal' }], false, [0.56, 0.52, 0.5]),
+          2: makeWS([{ id: 's1', kind: 'safari' }]),
+          3: makeWS([]), 4: makeWS([]), 5: makeWS([])
+        }
+      }
+    ]
+  };
+}
+
+let state = makeInitialState();
+const toastTimers = [null, null];
+
+function setHud(key, msg) {
+  document.getElementById('hud-key').textContent = key;
+  document.getElementById('hud-msg').textContent = msg;
+}
+
+function showToast(monIdx, keys, label) {
+  const el = document.getElementById('toast' + monIdx);
+  if (!el) return;
+  const caps = keys.map(k => `<span class="kt-cap mono">${k}</span>`).join('');
+  el.innerHTML = `<span class="kt-caps">${caps}</span><span class="kt-label">${label}</span>`;
+  el.classList.add('show');
+  if (toastTimers[monIdx]) clearTimeout(toastTimers[monIdx]);
+  toastTimers[monIdx] = setTimeout(() => el.classList.remove('show'), 1550);
+}
+
+// True Dwindle BSP geometry + interactive split dividers
+function computeBSP(wins, W, H, rootVert, ratios) {
+  const outer = 7, gap = 6;
+  const frames = {};
+  const dividers = [];
+  if (!wins.length || W < 20 || H < 20) return { frames, dividers };
+
+  let rect = { x: outer, y: outer, w: W - outer * 2, h: H - outer * 2 };
+  for (let i = 0; i < wins.length; i++) {
+    if (i === wins.length - 1) {
+      frames[wins[i].id] = { ...rect };
+      break;
+    }
+    const vert = (i % 2 === 0) ? rootVert : !rootVert;
+    const r = Math.max(0.24, Math.min(0.76, ratios[i] ?? 0.5));
+    if (!vert) {
+      const w1 = (rect.w - gap) * r;
+      frames[wins[i].id] = { x: rect.x, y: rect.y, w: w1, h: rect.h };
+      dividers.push({ depth: i, vert: false, x: rect.x + w1, y: rect.y, w: gap, h: rect.h, parentRect: { ...rect } });
+      rect = { x: rect.x + w1 + gap, y: rect.y, w: rect.w - w1 - gap, h: rect.h };
+    } else {
+      const h1 = (rect.h - gap) * r;
+      frames[wins[i].id] = { x: rect.x, y: rect.y, w: rect.w, h: h1 };
+      dividers.push({ depth: i, vert: true, x: rect.x, y: rect.y + h1, w: rect.w, h: gap, parentRect: { ...rect } });
+      rect = { x: rect.x, y: rect.y + h1 + gap, w: rect.w, h: rect.h - h1 - gap };
+    }
+  }
+  return { frames, dividers };
+}
+
+function buildWinElement(win) {
+  const tpl = appTemplates[win.kind] || appTemplates.terminal;
+  const el = document.createElement('div');
+  el.className = 'win entering';
+  el.dataset.wid = win.id;
+  if (tpl.chrome === 'safari') {
+    el.innerHTML = `
+      <div class="safari-bar">
+        <div class="traffic"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span></div>
+        <div class="safari-url mono">${tpl.url}</div>
+        <div style="width:26px"></div>
+      </div>
+      <div class="win-content">${tpl.render()}</div>`;
+  } else {
+    el.innerHTML = `
+      <div class="win-bar">
+        <div class="traffic"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span></div>
+        <div class="win-title">${tpl.title || tpl.app}</div>
+      </div>
+      <div class="win-content">${tpl.render()}</div>`;
+  }
+  requestAnimationFrame(() => el.classList.remove('entering'));
+  return el;
+}
+
+function warpCursorToRect(monIdx, rect, instant = false) {
+  const shell = document.getElementById('desk-shell');
+  const canvas = document.getElementById('canvas' + monIdx);
+  const cur = document.getElementById('sim-cursor');
+  if (!shell || !canvas || !cur) return;
+  const sr = shell.getBoundingClientRect();
+  const cr = canvas.getBoundingClientRect();
+  cur.classList.toggle('instant', instant);
+  cur.style.left = Math.round(cr.left - sr.left + rect.x + rect.w * 0.5) + 'px';
+  cur.style.top = Math.round(cr.top - sr.top + rect.y + rect.h * 0.48) + 'px';
+  cur.classList.add('visible');
+}
+
+function setBorderRect(monIdx, rect, show) {
+  const b = document.getElementById('border' + monIdx);
+  const g = document.getElementById('glow' + monIdx);
+  if (!show || !rect) {
+    b.style.opacity = '0';
+    g.style.opacity = '0';
+    return;
+  }
+  const pad = 2;
+  const x = rect.x - pad, y = rect.y - pad, w = rect.w + pad * 2, h = rect.h + pad * 2;
+  for (const el of [b, g]) {
+    el.style.left = x + 'px';
+    el.style.top = y + 'px';
+    el.style.width = w + 'px';
+    el.style.height = h + 'px';
+    el.style.opacity = '1';
+  }
+}
+
+function attachDividerDrag(handle, m, div) {
+  handle.onpointerdown = (ev) => {
+    ev.stopPropagation();
+    stopTour();
+    const canvas = document.getElementById('canvas' + m);
+    canvas.classList.add('dragging');
+    handle.classList.add('active-drag');
+    handle.setPointerCapture(ev.pointerId);
+    const wsObj = state.mon[m].ws[state.mon[m].active];
+    state.activeMon = m;
+    if (!wsObj.wins.some(w => w.id === state.focusedId) && wsObj.wins.length) {
+      state.focusedId = wsObj.wins[0].id;
+    }
+    const cr = canvas.getBoundingClientRect();
+    const onMove = (e) => {
+      const px = e.clientX - cr.left, py = e.clientY - cr.top;
+      const pr = div.parentRect;
+      const ratio = div.vert ? (py - pr.y) / pr.h : (px - pr.x) / pr.w;
+      wsObj.ratios[div.depth] = Math.max(0.24, Math.min(0.76, ratio));
+      setHud('RESIZE', 'Dragging split divider. Active border tracks the window edge live.');
+      render(false);
+    };
+    const onUp = () => {
+      canvas.classList.remove('dragging');
+      handle.classList.remove('active-drag');
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      handle.removeEventListener('pointercancel', onUp);
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onUp);
+  };
+}
+
+let lastFrames = [{}, {}];
+
+function render(shouldWarp = false) {
+  const desk = document.getElementById('desk');
+  desk.classList.toggle('single-mon', state.unplugged);
+  const unplugBtn = document.getElementById('unplug-btn');
+  unplugBtn.textContent = state.unplugged ? 'Reconnect External' : 'Disconnect External';
+  unplugBtn.classList.toggle('warn-active', state.unplugged);
+
+  for (let m = 0; m < 2; m++) {
+    const monEl = document.getElementById('mon' + m);
+    const bezelEl = document.getElementById('bezel' + m);
+    const isActiveMon = state.activeMon === m;
+    monEl.classList.toggle('active-mon', isActiveMon);
+    bezelEl.classList.toggle('active-bezel', isActiveMon);
+
+    // Native per-display menu bar
+    const bar = document.getElementById('bar' + m);
+    bar.innerHTML = '';
+    for (let i = 1; i <= 5; i++) {
+      const s = document.createElement('span');
+      const occ = state.mon[m].ws[i].wins.length > 0;
+      const cur = state.mon[m].active === i;
+      s.className = 'ws-num' + (occ ? ' occ' : '') + (cur ? ' cur' : '');
+      s.textContent = i;
+      s.title = `Switch ${m === 0 ? 'Built-in' : 'External'} to Workspace ${i}`;
+      s.onclick = () => userAct(() => switchWS(m, i));
+      bar.appendChild(s);
+    }
+
+    const wsObj = state.mon[m].ws[state.mon[m].active];
+    const wins = wsObj.wins;
+    const focusedOnThis = wins.find(w => w.id === state.focusedId) || wins[0];
+    document.getElementById('app' + m).textContent = focusedOnThis ? (appTemplates[focusedOnThis.kind]?.app || 'Finder') : 'Finder';
+    document.getElementById('lbl' + m).textContent = `Workspace ${state.mon[m].active}`;
+
+    const canvas = document.getElementById('canvas' + m);
+    const layer = document.getElementById('tiles' + m);
+    const W = canvas.clientWidth, H = canvas.clientHeight;
+    const { frames, dividers } = computeBSP(wins, W, H, wsObj.rootVert, wsObj.ratios);
+    lastFrames[m] = frames;
+
+    // Reconcile window DOM nodes in place so CSS transitions glide smoothly
+    const wantedIds = new Set(wins.map(w => w.id));
+    layer.querySelectorAll('.win').forEach(el => {
+      if (!wantedIds.has(el.dataset.wid)) el.remove();
+    });
+    layer.querySelectorAll('.divider-handle, .empty-hint').forEach(el => el.remove());
+
+    if (!wins.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-hint mono';
+      empty.innerHTML = `<span>Workspace ${state.mon[m].active}</span><span style="font-size:9px;opacity:.6">Empty · click to focus</span>`;
+      empty.onclick = () => userAct(() => {
+        state.activeMon = m; state.focusedId = null;
+        setHud('FOCUS', `Focused empty ${m === 0 ? 'Built-in' : 'External'} Workspace ${state.mon[m].active}`);
+        render(true);
+      });
+      layer.appendChild(empty);
+      setBorderRect(m, null, false);
+    } else {
+      wins.forEach(w => {
+        let el = layer.querySelector(`.win[data-wid="${w.id}"]`);
+        if (!el) {
+          el = buildWinElement(w);
+          layer.appendChild(el);
+        }
+        const f = frames[w.id];
+        if (f) {
+          el.style.left = f.x + 'px';
+          el.style.top = f.y + 'px';
+          el.style.width = f.w + 'px';
+          el.style.height = f.h + 'px';
+        }
+        el.classList.toggle('focused', isActiveMon && state.focusedId === w.id);
+        el.onclick = () => userAct(() => {
+          state.activeMon = m; state.focusedId = w.id;
+          setHud('FOCUS', `Focused ${appTemplates[w.kind]?.app || 'Window'} on ${m === 0 ? 'Built-in' : 'External'} (Workspace ${state.mon[m].active})`);
+          render(false);
+        });
+      });
+
+      dividers.forEach(d => {
+        const h = document.createElement('div');
+        h.className = 'divider-handle ' + (d.vert ? 'h' : 'v');
+        const hit = 10;
+        h.style.left = (d.vert ? d.x : d.x + d.w / 2 - hit / 2) + 'px';
+        h.style.top = (d.vert ? d.y + d.h / 2 - hit / 2 : d.y) + 'px';
+        h.style.width = (d.vert ? d.w : hit) + 'px';
+        h.style.height = (d.vert ? hit : d.h) + 'px';
+        attachDividerDrag(h, m, d);
+        layer.appendChild(h);
+      });
+
+      const borderFrame = isActiveMon && state.focusedId ? frames[state.focusedId] : null;
+      setBorderRect(m, borderFrame, Boolean(borderFrame));
+    }
+  }
+
+  if (shouldWarp) {
+    const m = state.activeMon;
+    const f = state.focusedId ? lastFrames[m][state.focusedId] : null;
+    const canvas = document.getElementById('canvas' + m);
+    warpCursorToRect(m, f || { x: 0, y: 0, w: canvas.clientWidth, h: canvas.clientHeight });
+  }
+}
+
+function switchWS(m, ws) {
+  state.activeMon = m;
+  state.mon[m].active = ws;
+  const first = state.mon[m].ws[ws].wins[0];
+  state.focusedId = first ? first.id : null;
+  showToast(m, ['⌥', String(ws)], `Workspace ${ws}`);
+  setHud(`⌥${ws}`, `Switched ${m === 0 ? 'Built-in' : 'External'} to Workspace ${ws}`);
+  render(true);
+}
+
+function spawnWin() {
+  const m = state.activeMon, wsObj = state.mon[m].ws[state.mon[m].active];
+  if (wsObj.wins.length >= 4) {
+    setHud('⌥↩', 'Workspace has 4 tiles. Close one with ⌥⇧Q or switch workspace.');
+    return;
+  }
+  const kind = spawnCycle[spawnIdx++ % spawnCycle.length];
+  const id = 'w' + Date.now() + spawnIdx;
+  wsObj.wins.push({ id, kind });
+  state.focusedId = id;
+  showToast(m, ['⌥', '↩'], `New ${appTemplates[kind].app}`);
+  setHud('⌥↩', `Tiled ${appTemplates[kind].app} into ${m === 0 ? 'Built-in' : 'External'} Workspace ${state.mon[m].active} (BSP dwindle)`);
+  render(true);
+}
+
+function swapFocused() {
+  const m = state.activeMon, wsObj = state.mon[m].ws[state.mon[m].active];
+  if (wsObj.wins.length < 2) return;
+  const idx = Math.max(0, wsObj.wins.findIndex(w => w.id === state.focusedId));
+  const other = idx === 0 ? 1 : 0;
+  [wsObj.wins[idx], wsObj.wins[other]] = [wsObj.wins[other], wsObj.wins[idx]];
+  showToast(m, ['⌥', '⇧', 'H'], 'Swap Tile');
+  setHud('⌥⇧H', 'Swapped tile positions across the split');
+  render(true);
+}
+
+function closeFocused() {
+  const m = state.activeMon, wsObj = state.mon[m].ws[state.mon[m].active];
+  const idx = wsObj.wins.findIndex(w => w.id === state.focusedId);
+  if (idx < 0) return;
+  const [gone] = wsObj.wins.splice(idx, 1);
+  state.focusedId = wsObj.wins[Math.max(0, idx - 1)]?.id ?? null;
+  showToast(m, ['⌥', '⇧', 'Q'], `Close ${appTemplates[gone.kind].app}`);
+  setHud('⌥⇧Q', `Closed ${appTemplates[gone.kind].app} and returned focus to the previous tile`);
+  render(true);
+}
+
+function toggleSplit() {
+  const m = state.activeMon, wsObj = state.mon[m].ws[state.mon[m].active];
+  wsObj.rootVert = !wsObj.rootVert;
+  showToast(m, ['⌥', '/'], wsObj.rootVert ? 'Vertical Split' : 'Horizontal Split');
+  setHud('⌥/', `Toggled to ${wsObj.rootVert ? 'vertical' : 'horizontal'} split`);
+  render(false);
+}
+
+function stepResize(delta) {
+  const m = state.activeMon, wsObj = state.mon[m].ws[state.mon[m].active];
+  if (wsObj.wins.length < 2) return;
+  wsObj.ratios[0] = Math.max(0.28, Math.min(0.72, wsObj.ratios[0] + delta));
+  showToast(m, ['⌥', delta > 0 ? '=' : '-'], delta > 0 ? 'Grow Split' : 'Shrink Split');
+  setHud(delta > 0 ? '⌥=' : '⌥-', 'Adjusted split ratio. Border tracks the resize live.');
+  render(false);
+}
+
+function moveWinOther(targetWs = null) {
+  if (state.unplugged) { setHud('⌃⌥⇧→', 'Reconnect the external display to move windows across monitors.'); return; }
+  const src = state.activeMon, dst = 1 - src;
+  const srcObj = state.mon[src].ws[state.mon[src].active];
+  const idx = srcObj.wins.findIndex(w => w.id === state.focusedId);
+  if (idx < 0) return;
+  const [win] = srcObj.wins.splice(idx, 1);
+  if (targetWs !== null) state.mon[dst].active = targetWs;
+  state.mon[dst].ws[state.mon[dst].active].wins.push(win);
+  state.activeMon = dst;
+  state.focusedId = win.id;
+  const key = targetWs !== null ? ['⌃', '⌥', '⇧', String(targetWs)] : ['⌃', '⌥', '⇧', dst === 0 ? '←' : '→'];
+  showToast(dst, key, `Move to ${dst === 0 ? 'Built-in' : 'External'} WS ${state.mon[dst].active}`);
+  setHud(key.join(''), `Moved ${appTemplates[win.kind].app} to ${dst === 0 ? 'Built-in' : 'External'} Workspace ${state.mon[dst].active} and warped pointer`);
+  render(true);
+}
+
+function swapWS() {
+  if (state.unplugged) { setHud('⌃⌥⇧⇥', 'Reconnect the external display to swap active workspaces.'); return; }
+  const a = state.mon[0].active, b = state.mon[1].active;
+  const tmp = state.mon[0].ws[a];
+  state.mon[0].ws[a] = state.mon[1].ws[b];
+  state.mon[1].ws[b] = tmp;
+  state.activeMon = 1 - state.activeMon;
+  const first = state.mon[state.activeMon].ws[state.mon[state.activeMon].active].wins[0];
+  state.focusedId = first ? first.id : null;
+  showToast(state.activeMon, ['⌃', '⌥', '⇧', '⇥'], 'Swap Workspaces');
+  setHud('⌃⌥⇧⇥', `Swapped Built-in Workspace ${a} with External Workspace ${b}`);
+  render(true);
+}
+
+function toggleUnplug() {
+  if (!state.unplugged) {
+    state.unplugged = true;
+    state.savedExternal = JSON.parse(JSON.stringify(state.mon[1]));
+    const ext = state.mon[1];
+    const extActiveWins = ext.ws[ext.active].wins;
+    for (let i = 1; i <= 5; i++) {
+      ext.ws[i].wins.forEach(w => state.mon[0].ws[i].wins.push({ ...w, _fromExt: i }));
+    }
+    if (state.mon[0].ws[state.mon[0].active].wins.length === 0 && extActiveWins.length > 0) {
+      state.mon[0].active = ext.active;
+    }
+    state.activeMon = 0;
+    const first = state.mon[0].ws[state.mon[0].active].wins[0];
+    state.focusedId = first ? first.id : null;
+    showToast(0, ['DISPLAY'], 'External Disconnected');
+    setHud('DISCONNECT', 'External display disconnected. Workspaces merged cleanly onto Built-in.');
+    setTimeout(() => render(true), 340);
+  } else {
+    state.unplugged = false;
+    for (let i = 1; i <= 5; i++) {
+      state.mon[0].ws[i].wins = state.mon[0].ws[i].wins.filter(w => !w._fromExt);
+    }
+    if (state.savedExternal) {
+      state.mon[1] = state.savedExternal;
+      state.savedExternal = null;
+    }
+    state.activeMon = 1;
+    const first = state.mon[1].ws[state.mon[1].active].wins[0];
+    state.focusedId = first ? first.id : null;
+    showToast(1, ['DISPLAY'], 'External Reconnected');
+    setHud('RECONNECT', 'External display reconnected. Windows returned to their original workspaces.');
+    setTimeout(() => render(true), 340);
+  }
+  render(false);
+}
+
+// --- Guided Video-Like Walkthrough with Animated Live Resize Drag ---
+const TOUR_MS = 18000;
+const chapters = [
+  { t: 0, label: 'BSP Tiling', run: () => { spawnIdx = 0; spawnWin(); } },
+  { t: 2800, label: 'Live Resize', run: () => animateLiveResizeDrag() },
+  { t: 6200, label: 'Swap Tiles', run: () => swapFocused() },
+  { t: 8800, label: 'Cross-Display', run: () => moveWinOther(2) },
+  { t: 11600, label: 'Swap Workspaces', run: () => swapWS() },
+  { t: 14200, label: 'Disconnect', run: () => toggleUnplug() },
+  { t: 16400, label: 'Reconnect', run: () => toggleUnplug() },
+];
+
+let tourPlaying = false;
+let tourStart = 0;
+let tourRaf = null;
+let tourFired = new Set();
+let dragAnimRaf = null;
+
+function animateLiveResizeDrag() {
+  const m = 1, wsObj = state.mon[m].ws[state.mon[m].active];
+  if (wsObj.wins.length < 2) return;
+  const canvas = document.getElementById('canvas' + m);
+  const startRatio = wsObj.ratios[0];
+  const targetRatio = 0.38;
+  const t0 = performance.now();
+  const dur = 1500;
+  canvas.classList.add('dragging');
+  showToast(m, ['DRAG'], 'Live Split Resize');
+  setHud('RESIZE', 'Dragging tile divider. Active border tracks the window edge live.');
+
+  function frame(now) {
+    if (!tourPlaying) { canvas.classList.remove('dragging'); return; }
+    const u = Math.min(1, (now - t0) / dur);
+    let r;
+    if (u < 0.58) {
+      const k = 1 - Math.pow(1 - u / 0.58, 3);
+      r = startRatio + (targetRatio - startRatio) * k;
+    } else {
+      const k = 1 - Math.pow(1 - (u - 0.58) / 0.42, 3);
+      r = targetRatio + (0.50 - targetRatio) * k;
+    }
+    wsObj.ratios[0] = r;
+    render(false);
+    const W = canvas.clientWidth, H = canvas.clientHeight;
+    const divX = 10 + (W - 20) * r;
+    warpCursorToRect(m, { x: divX - 2, y: H * 0.42, w: 4, h: 4 }, true);
+    if (u < 1) {
+      dragAnimRaf = requestAnimationFrame(frame);
+    } else {
+      canvas.classList.remove('dragging');
+      document.getElementById('sim-cursor').classList.remove('instant');
+    }
+  }
+  dragAnimRaf = requestAnimationFrame(frame);
+}
+
+function buildChaptersUI() {
+  const wrap = document.getElementById('chapters');
+  wrap.innerHTML = '';
+  chapters.forEach((c, idx) => {
+    const b = document.createElement('button');
+    b.className = 'chap-btn mono';
+    b.dataset.idx = idx;
+    b.textContent = c.label;
+    b.onclick = () => jumpToChapter(idx);
+    wrap.appendChild(b);
+  });
+}
+
+function updatePlayerUI(elapsedMs) {
+  const pct = Math.max(0, Math.min(100, (elapsedMs / TOUR_MS) * 100));
+  document.getElementById('scrub-fill').style.width = pct + '%';
+  const sec = Math.floor(elapsedMs / 1000);
+  document.getElementById('player-time').textContent = `0:${String(sec).padStart(2, '0')} / 0:18`;
+  let activeIdx = 0;
+  chapters.forEach((c, i) => { if (elapsedMs >= c.t) activeIdx = i; });
+  document.querySelectorAll('.chap-btn').forEach((b, i) => b.classList.toggle('active', i === activeIdx && tourPlaying));
+}
+
+function stopTour() {
+  tourPlaying = false;
+  if (tourRaf) { cancelAnimationFrame(tourRaf); tourRaf = null; }
+  if (dragAnimRaf) { cancelAnimationFrame(dragAnimRaf); dragAnimRaf = null; }
+  document.getElementById('canvas0')?.classList.remove('dragging');
+  document.getElementById('canvas1')?.classList.remove('dragging');
+  document.getElementById('play-btn').textContent = '▶';
+  document.querySelectorAll('.chap-btn').forEach(b => b.classList.remove('active'));
+}
+
+function userAct(fn) {
+  stopTour();
+  fn();
+}
+
+function startTour(fromMs = 0) {
+  stopTour();
+  state = makeInitialState();
+  render(false);
+  tourPlaying = true;
+  tourFired = new Set();
+  tourStart = performance.now() - fromMs;
+  document.getElementById('play-btn').textContent = '❚❚';
+
+  // Fast-forward earlier chapters silently if jumping mid-timeline
+  chapters.forEach((c, idx) => {
+    if (c.t < fromMs) {
+      tourFired.add(idx);
+      if (c.label !== 'Live Resize') c.run();
+    }
+  });
+
+  function tick(now) {
+    if (!tourPlaying) return;
+    const elapsed = now - tourStart;
+    updatePlayerUI(elapsed);
+    chapters.forEach((c, idx) => {
+      if (!tourFired.has(idx) && elapsed >= c.t) {
+        tourFired.add(idx);
+        c.run();
+      }
+    });
+    if (elapsed >= TOUR_MS) {
+      stopTour();
+      updatePlayerUI(TOUR_MS);
+      setHud('INTERACTIVE', 'Walkthrough complete. Click any tile, drag dividers, or press Play to replay.');
+      return;
+    }
+    tourRaf = requestAnimationFrame(tick);
+  }
+  tourRaf = requestAnimationFrame(tick);
+}
+
+function toggleTour() {
+  if (tourPlaying) {
+    stopTour();
+    setHud('PAUSED', 'Paused. Click any tile, drag a divider, or press Play to restart.');
+  } else {
+    startTour(0);
+  }
+}
+
+function jumpToChapter(idx) {
+  startTour(chapters[idx].t);
+}
+
+function scrubClick(ev) {
+  const r = ev.currentTarget.getBoundingClientRect();
+  const ms = Math.max(0, Math.min(TOUR_MS - 100, ((ev.clientX - r.left) / r.width) * TOUR_MS));
+  startTour(ms);
+}
+
+buildChaptersUI();
+
+// Keep BSP pixel coordinates exact on viewport resize
+const ro = new ResizeObserver(() => render(false));
+ro.observe(document.getElementById('canvas0'));
+ro.observe(document.getElementById('canvas1'));
+
+// Auto-play once when demo enters viewport (pauses immediately on any user click)
+let autoStarted = false;
+const io = new IntersectionObserver((entries) => {
+  if (!autoStarted && entries.some(e => e.isIntersecting)) {
+    autoStarted = true;
+    setTimeout(() => { if (!tourPlaying) startTour(0); }, 450);
+  }
+}, { threshold: 0.35 });
+io.observe(document.getElementById('desk-shell'));
+
+const keyData = {
+  focus: [
+    ['⌥ + H J K L  /  ⌃ + ⌥ + Arrows', 'Focus window in direction (crosses displays, including empty ones)'],
+    ['⌥ + ⇧ + H J K L', 'Swap tile in direction (or move onto an empty adjacent display)'],
+    ['⌥ + .  /  ⌥ + ,', 'Next / previous window in workspace or stack'],
+    ['⌥ + /', 'Toggle horizontal / vertical split orientation'],
+    ['⌥ + F', 'Zoom (fullscreen within gaps)'],
+    ['⌃ + ⌥ + F', 'Toggle native macOS fullscreen'],
+    ['⌥ + T', 'Toggle floating / tiled'],
+    ['⌥ + ⇧ + Space', 'Toggle focus between tiles and floating windows'],
+    ['⌥ + G  /  ⌃ + ⌥ + H J K L', 'Toggle stack / join neighbor into stack (⌃⌥G to unjoin)'],
+    ['⌥ + -  /  ⌥ + =', 'Shrink / grow horizontally (add ⇧ for vertical)'],
+    ['⌥ + S  /  ⌥ + ⇧ + S', 'Toggle scratchpad / move window to scratchpad'],
+    ['⌥ + ⇧ + Q', 'Close focused window'],
+  ],
+  ws: [
+    ['⌥ + 1 .. 0', 'Switch focused display to workspace 1-10'],
+    ['⌥ + ⇧ + 1 .. 0', 'Move focused window to workspace 1-10 and follow'],
+    ['⌃ + ⌥ + 1 .. 0', 'Move focused window to workspace 1-10 without following'],
+    ['⌥ + Tab  /  ⌥ + ⇧ + Tab', 'Next / previous occupied workspace'],
+    ['⌥ + \\', 'Switch to last workspace'],
+    ['⌥ + [  /  ⌥ + ]', 'Previous / next workspace (including empty)'],
+  ],
+  multi: [
+    ['⌃ + ⌥ + ⇧ + 1 .. 0', 'Move focused window to workspace 1-10 on the other display'],
+    ['⌃ + ⌥ + ⇧ + Arrows', 'Move focused window to display in that direction'],
+    ['⌃ + ⌥ + ⇧ + Tab', 'Swap active workspaces between displays'],
+    ['⌃ + ⌥ + ⇧ + H J K L', 'Move current workspace to display in that direction'],
+    ['⌃ + ⌥ + Tab', 'Focus next display'],
+  ],
+  sys: [
+    ['⌥ + Return', 'Open a new Terminal window (configurable)'],
+    ['⌥ + ⇧ + B  /  ⌥ + ⇧ + F', 'New default browser / Finder window'],
+    ['⌃ + ⌥ + Space', 'Cycle layout (dwindle / master-stack)'],
+    ['⌃ + ⌥ + Escape', 'Reload ~/.config/miter/config.toml'],
+    ['⌘ + ⌥ + ⌃ + ⇧ + Escape', 'Emergency quit (always active; restores every hidden window)'],
+  ]
+};
+
+function showKeys(cat, btn) {
+  document.querySelectorAll('#key-tabs .tab').forEach(t => t.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  const card = document.getElementById('keys-card');
+  card.innerHTML = keyData[cat].map(([k, v]) =>
+    `<div class="key-line"><span class="combo mono">${k}</span><span class="what">${v}</span></div>`
+  ).join('');
+}
+
+render(false);
+showKeys('focus');
+</script>
+</body>
+</html>

@@ -4,7 +4,7 @@ cask "miter" do
 
   url "https://github.com/@REPO@/releases/download/v#{version}/Miter-#{version}.zip"
   name "Miter"
-  desc "Keyboard-driven tiling window manager"
+  desc "Fast native tiling window manager for macOS"
   homepage "https://github.com/@REPO@"
 
   depends_on macos: :ventura
@@ -36,8 +36,8 @@ cask "miter" do
       System Settings › Privacy & Security › Accessibility › Miter
     Start it at login:
       miter service install && miter service start
-    Settings: the menu bar › Settings…, or ~/.config/miter/config.toml.
-    Cmd is the main key: Cmd+W, Cmd+1…0, Cmd+arrows and Cmd+Tab are Miter's
-    (the config's first lines list them). Something wrong? Run: miter doctor
+    Settings & shortcut presets: Menu Bar › Settings…, or ~/.config/miter/config.toml.
+    Default keys use Option (Option+H/J/K/L, Option+1…0, Option+Return) so macOS Cmd
+    shortcuts keep working. Run `miter doctor` to check permissions and macOS settings.
   EOS
 end

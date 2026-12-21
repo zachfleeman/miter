@@ -80,6 +80,30 @@ public enum TOMLEdit {
         replace(text, section: section, key: old, with: new, value)
     }
 
+    /// `text` with the entire body of `[section]` replaced by `body`, keeping all
+    /// other sections and comments intact; appends `[section]` if absent.
+    public static func replaceSection(_ text: String, section: String, body: String) -> String {
+        guard isSectionName(section) else { return text }
+        let crlf = text.contains("\r\n")
+        let normalized = crlf ? text.replacingOccurrences(of: "\r\n", with: "\n") : text
+        let eol = crlf ? "\r\n" : "\n"
+        var lines = normalized.components(separatedBy: "\n")
+        let bodyLines = body.replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
+            .components(separatedBy: "\n")
+        guard let header = lines.firstIndex(where: { headerName($0) == section }) else {
+            while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
+            if !lines.isEmpty { lines.append("") }
+            lines += ["[\(section)]"] + bodyLines + [""]
+            return lines.joined(separator: eol)
+        }
+        let end = lines[(header + 1)...].firstIndex(where: { headerName($0) != nil }) ?? lines.count
+        var replacement = bodyLines
+        if end < lines.count { replacement.append("") } else { replacement.append("") }
+        lines.replaceSubrange((header + 1)..<end, with: replacement)
+        return lines.joined(separator: eol)
+    }
+
     private static func replace(_ text: String, section: String, key: String, with newKey: String, _ value: Value) -> String {
         guard isSectionName(section) else { return text }
         let crlf = text.contains("\r\n")

@@ -250,6 +250,8 @@ final class GPUBorderSurface: @unchecked Sendable {
     private var currentLevel: Int32
     private var currentAlpha: Float = 0
     private var liveFrame: CGRect?
+    private var placeToken: UInt64 = 0
+    private var targetWID: UInt32 = 0
     private var closed = false
 
     init?(width: Double, colors: [HexColor], angle: Double, scale: Double, level: Int32,
@@ -380,6 +382,7 @@ final class GPUBorderSurface: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         guard !closed else { return false }
+        placeToken &+= 1
         currentOrigin = outerOrigin
         liveFrame = CGRect(origin: outerOrigin, size: currentSize).insetBy(dx: outerPad, dy: outerPad)
         return abs(outerSize.width - currentSize.width) > 0.25 || abs(outerSize.height - currentSize.height) > 0.25
@@ -391,27 +394,46 @@ final class GPUBorderSurface: @unchecked Sendable {
         return liveFrame
     }
 
+    /// Sets which target window `BorderFollower` is currently allowed to live-track on this surface.
+    func setTarget(_ wid: UInt32) {
+        os_unfair_lock_lock(&lock)
+        targetWID = wid
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Reserves a monotonic placement epoch on the caller thread so older queued `Border.queue`
+    /// placements cannot overwrite fresher `BorderFollower` frames or newer `Border.show` calls.
+    @discardableResult
+    func beginPlacement(clearLive: Bool = true) -> UInt64 {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        if clearLive { liveFrame = nil }
+        placeToken &+= 1
+        return placeToken
+    }
+
     func clearLiveFrame() {
         os_unfair_lock_lock(&lock); liveFrame = nil; os_unfair_lock_unlock(&lock)
     }
 
     /// Unified live-tracking update called from `BorderFollower` on `806`/`807`. Compares `outer.size`
     /// directly against `currentSize` under `lock` so size never desyncs with `Border.queue` placements.
-    /// Returns `true` if resized, `false` if moved only, or `nil` if skipped (closed/hidden/no-op).
-    func liveTrack(outer: CGRect, space: UInt64 = 0) -> Bool? {
+    /// Returns `true` if resized, `false` if moved only, or `nil` if skipped (closed/hidden/stale/no-op).
+    func liveTrack(for target: UInt32, outer: CGRect, space: UInt64 = 0) -> Bool? {
         guard outer.width > 1, outer.height > 1 else { return nil }
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        guard !closed, currentAlpha > 0.5 else { return nil }
+        guard !closed, currentAlpha > 0.5, target != 0, targetWID == target else { return nil }
         let sizeChanged = abs(outer.width - currentSize.width) > 0.25 || abs(outer.height - currentSize.height) > 0.25
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
         if !sizeChanged && moveSpace == 0 {
             if abs(outer.origin.x - currentOrigin.x) < 0.25 && abs(outer.origin.y - currentOrigin.y) < 0.25 {
                 return nil
             }
+            placeToken &+= 1
             currentOrigin = outer.origin
             liveFrame = CGRect(origin: outer.origin, size: currentSize).insetBy(dx: outerPad, dy: outerPad)
-            let id = wid
+            let id = self.wid
             autoreleasepool {
                 guard let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() else { return }
                 _ = RawWindowAPI.txnMove?(txn, id, outer.origin)
@@ -419,12 +441,13 @@ final class GPUBorderSurface: @unchecked Sendable {
             }
             return false
         }
+        placeToken &+= 1
         let prevSpace = currentSpace
         if moveSpace != 0 { currentSpace = moveSpace }
         currentOrigin = outer.origin
         currentSize = outer.size
         liveFrame = outer.insetBy(dx: outerPad, dy: outerPad)
-        let id = wid, corner = currentCorner
+        let id = self.wid, corner = currentCorner
         autoreleasepool {
             if moveSpace != 0 { RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace) }
             if sizeChanged {
@@ -457,6 +480,7 @@ final class GPUBorderSurface: @unchecked Sendable {
         if abs(outerOrigin.x - currentOrigin.x) < 0.25 && abs(outerOrigin.y - currentOrigin.y) < 0.25 {
             return
         }
+        placeToken &+= 1
         currentOrigin = outerOrigin
         liveFrame = CGRect(origin: outerOrigin, size: currentSize).insetBy(dx: outerPad, dy: outerPad)
         let id = wid
@@ -488,6 +512,7 @@ final class GPUBorderSurface: @unchecked Sendable {
         guard outer.width > 1, outer.height > 1 else { return }
         os_unfair_lock_lock(&lock)
         guard !closed, currentAlpha > 0.5 else { os_unfair_lock_unlock(&lock); return }
+        placeToken &+= 1
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
         let prevSpace = currentSpace
         if moveSpace != 0 { currentSpace = moveSpace }
@@ -515,11 +540,14 @@ final class GPUBorderSurface: @unchecked Sendable {
     }
 
     /// Full placement (size, origin, corner radius, reveal alpha, Space).
-    func place(outer: CGRect, corner: CGFloat, reveal: Bool, space: UInt64) {
+    /// When `expectedToken` is supplied and no longer matches `placeToken`, a newer placement or
+    /// fresher `BorderFollower` live-resize already superseded this frame, so skip overwriting it.
+    func place(outer: CGRect, corner: CGFloat, reveal: Bool, space: UInt64, expectedToken: UInt64? = nil) {
         guard outer.width > 1, outer.height > 1 else { return }
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         guard !closed else { return }
+        if let expectedToken, expectedToken != placeToken { return }
         liveFrame = nil
         let needShape = abs(outer.width - currentSize.width) > 0.25 || abs(outer.height - currentSize.height) > 0.25
         let needOrigin = abs(outer.origin.x - currentOrigin.x) > 0.25 || abs(outer.origin.y - currentOrigin.y) > 0.25
@@ -563,10 +591,11 @@ final class GPUBorderSurface: @unchecked Sendable {
         }
     }
 
-    func setAlpha(_ alpha: Float) {
+    func setAlpha(_ alpha: Float, expectedToken: UInt64? = nil) {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         guard !closed else { return }
+        if let expectedToken, expectedToken != placeToken { return }
         if abs(currentAlpha - alpha) < 0.01 { return }
         currentAlpha = alpha
         let id = wid
@@ -619,7 +648,7 @@ final class GPUBorderSurface: @unchecked Sendable {
 }
 
 /// Lightweight pure-GPU dark squircle overlay ordered directly above an unfocused tile via
-/// `SLSWMBridgedWindow` (`dim_inactive`): true Hyprland dimming without wallpaper transparency
+/// `SLSWMBridgedWindow` (`dim_inactive`): pure-GPU dimming without wallpaper transparency
 /// bleed, zero Space moves, zero offscreen mask texture (~18 µs).
 final class GPUDimSurface: @unchecked Sendable {
     let wid: UInt32
@@ -848,7 +877,9 @@ final class Border {
         guard !closed, let surface else { return }
         guard let frame else {
             hidden = true
-            Border.queue.async { surface.setAlpha(0) }
+            surface.setTarget(0)
+            let tok = surface.beginPlacement(clearLive: true)
+            Border.queue.async { surface.setAlpha(0, expectedToken: tok) }
             return
         }
         if let corner { self.corner = corner }
@@ -892,10 +923,10 @@ final class Border {
         let outer = frame.insetBy(dx: -pad, dy: -pad)
         guard outer.width > 1, outer.height > 1 else { return }
         placed = frame
-        surface.clearLiveFrame()
+        let tok = surface.beginPlacement(clearLive: true)
         let c = resolvedCorner
         Border.queue.async {
-            surface.place(outer: outer, corner: c, reveal: reveal, space: space)
+            surface.place(outer: outer, corner: c, reveal: reveal, space: space, expectedToken: tok)
         }
     }
 }

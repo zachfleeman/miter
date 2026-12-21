@@ -3,8 +3,8 @@ import ConfigText
 @preconcurrency import ApplicationServices
 
 // miter              run the daemon with ~/.config/miter/config.toml
-//                    (TOML; without one, built-in keys with Cmd as Super)
-// miter --mod alt    Super key for the built-in keys when there's no config (default cmd)
+//                    (TOML; without one, built-in Option-based keys)
+// miter --mod alt    modifier for built-in keys when there's no config (default alt)
 // miter --verbose    log every command and window event
 // miter ctl <cmd>    send a command to the running daemon, e.g.
 //                    `miter ctl focus left`, `miter ctl dump`, `miter ctl quit`
@@ -84,12 +84,12 @@ if let first = args.first, !first.hasPrefix("-") {
     exit(2)
 }
 
-var fallbackMod: CGEventFlags = .maskCommand
+var fallbackMod: CGEventFlags = .maskAlternate
 if let i = args.firstIndex(of: "--mod"), i + 1 < args.count {
     switch args[i + 1] {
-    case "alt", "option": fallbackMod = .maskAlternate
-    case "ctrl": fallbackMod = .maskControl
-    default: fallbackMod = .maskCommand
+    case "cmd", "meta", "command": fallbackMod = .maskCommand
+    case "ctrl", "control": fallbackMod = .maskControl
+    default: fallbackMod = .maskAlternate
     }
 }
 
@@ -200,9 +200,13 @@ manager.onConfigReload = { keys.update($0.bindings); SettingsWindow.shared.refre
 manager.onOpenSettings = { SettingsWindow.shared.show(config: manager.config) }
 manager.onCloseSettings = { SettingsWindow.shared.close() }
 manager.onKey = { args in
-    // ctl key set <Meta+Shift+K> <action> [arg] | ctl key delete <combo>: the shortcut editor's save and delete.
+    // ctl key set <Meta+Shift+K> <action> [arg] | ctl key delete <combo> | ctl key preset <option|ctrl_option|command>
     let m = SettingsWindow.shared.model
     m.refresh(manager.config)
+    if args.first == "preset", args.count > 1, let preset = KeyPreset(rawValue: args[1]) {
+        m.applyKeyPreset(preset)
+        return
+    }
     guard args.count > 1, let combo = KeyCombo.normalize(args[1]) else { return }
     let existing = manager.config.rawKeys.first { KeyCombo.same($0.combo, combo) }?.combo
     if args[0] == "delete" { if let existing { m.deleteKey(existing) }; return }

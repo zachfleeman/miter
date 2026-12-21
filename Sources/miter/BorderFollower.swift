@@ -104,12 +104,15 @@ final class BorderFollower: @unchecked Sendable {
     func follow(_ window: UInt32, surface: GPUBorderSurface?, size: CGSize, level: Int = 0, space: UInt64 = 0) {
         guard let api else { return }
         os_unfair_lock_lock(&lock)
+        let prevSurface = self.surface
         target = window
         targetLevel = Int32(level)
         targetSpace = space
         self.surface = surface
         lastSize = size
         os_unfair_lock_unlock(&lock)
+        if let prevSurface, prevSurface !== surface { prevSurface.setTarget(0) }
+        surface?.setTarget(window)
         rerequest(api)
     }
 
@@ -238,7 +241,7 @@ final class BorderFollower: @unchecked Sendable {
         changed(wid)
 
         let bw = surf.outerPad
-        if let resized = surf.liveTrack(outer: r.insetBy(dx: -bw, dy: -bw), space: sp) {
+        if let resized = surf.liveTrack(for: wid, outer: r.insetBy(dx: -bw, dy: -bw), space: sp) {
             os_unfair_lock_lock(&lock)
             if resized {
                 if target == wid { lastSize = r.size }

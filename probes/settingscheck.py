@@ -168,12 +168,13 @@ try:
     now = keys_lines()
     check("changed: the same line, new action", now.index('"Meta + Ctrl + K" = { switch_to_workspace = 2 }') == after.index(added[0])
           and len(now) == len(after), f"{[l for l in now if 'Ctrl + K' in l]}")
-    w_line = next(i for i, l in enumerate(now) if l.startswith('"Meta + W"'))
-    daemon.ctl("key", "set", "cmd+w", "toggle_stack"); time.sleep(0.8)
+    w_line = next(i for i, l in enumerate(now) if '= "close_window"' in l)
+    w_combo = now[w_line].split('"')[1]
+    daemon.ctl("key", "set", w_combo.replace(" ", "").lower(), "toggle_stack"); time.sleep(0.8)
     now2 = keys_lines()
     check("an existing shortcut given a new action is replaced where it was",
-          now2[w_line] == '"Meta + W" = "toggle_stack"' and len(now2) == len(now), now2[w_line])
-    daemon.ctl("key", "set", "cmd+w", "close_window"); time.sleep(0.6)
+          now2[w_line] == f'"{w_combo}" = "toggle_stack"' and len(now2) == len(now), now2[w_line])
+    daemon.ctl("key", "set", w_combo.replace(" ", "").lower(), "close_window"); time.sleep(0.6)
     daemon.ctl("key", "delete", "Meta+Ctrl+K"); time.sleep(0.8)
     check("deleted: the file's shortcuts are as they were", keys_lines() == before)
 

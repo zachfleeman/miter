@@ -204,3 +204,29 @@ private func value(_ text: String, _ section: String, _ key: String) throws -> T
     #expect(TOMLEdit.Value.number(0.0001).toml == "0")
     #expect(TOMLEdit.Value.number(1.25).toml == "1.25")
 }
+
+@Test func replaceSectionKeepsOtherSectionsAndComments() throws {
+    let body = """
+    # Option preset
+    "Alt + H" = { move_focus = "left" }
+    "Alt + Shift + Q" = "close_window"
+    """
+    let out = TOMLEdit.replaceSection(sample, section: "keys", body: body)
+    #expect(try value(out, "keys", "Meta + W") == nil)
+    #expect(try value(out, "keys", "Alt + H")?.table?["move_focus"] == .string("left"))
+    #expect(try value(out, "keys", "Alt + Shift + Q") == .string("close_window"))
+    #expect(try value(out, "settings", "focus_follows_mouse") == .bool(false))
+    #expect(out.contains("# Miter config, with comments to keep."))
+
+    // Middle section replacement leaves the trailing section untouched.
+    let mid = TOMLEdit.replaceSection(sample, section: "settings.border", body: "enabled = false\nwidth = 4")
+    #expect(try value(mid, "settings.border", "enabled") == .bool(false))
+    #expect(try value(mid, "settings.border", "width") == .number(4))
+    #expect(try value(mid, "settings.layout.gaps.outer", "top") == .number(8))
+    #expect(try value(mid, "keys", "Meta + W") == .string("close_window"))
+
+    // Missing section is appended cleanly.
+    let added = TOMLEdit.replaceSection(sample, section: "virtual_workspaces", body: "mode = \"per_display\"")
+    #expect(try value(added, "virtual_workspaces", "mode") == .string("per_display"))
+    #expect(try value(added, "keys", "Meta + W") == .string("close_window"))
+}

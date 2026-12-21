@@ -70,7 +70,7 @@ final class SpaceHider {
 
     private var space: UInt64 = 0                                   // hidden Space
     private var floatSpace: UInt64 = 0                              // shown level-1 Space for floating windows
-    private var scratchSpace: UInt64 = 0                            // level-2 Space for Hyprland scratchpad slide/fade
+    private var scratchSpace: UInt64 = 0                            // level-2 Space for scratchpad slide/fade
     private var pinnedFloat = Set<CGWindowID>()                     // windows currently in floatSpace
     private var scratchWindows = Set<CGWindowID>()                  // windows currently in scratchSpace
     private var clipSpaces: [CGWindowID: UInt64] = [:]              // per-window shown clipped Space (level 0)
@@ -517,7 +517,7 @@ final class SpaceHider {
         }
     }
 
-    /// Uniform aspect-preserving scale around `center` + Space alpha (`~30 µs`), used for Hyprland
+    /// Uniform aspect-preserving scale around `center` + Space alpha (`~30 µs`), used for GPU
     /// close pop-out (`scale 1.0 → 0.94`, `alpha 1.0 → 0.0`) with zero text distortion.
     func stepPopout(_ wid: CGWindowID, center: CGPoint, scale: CGFloat, alpha: Float) {
         guard let sid = animSpaces[wid], scale > 0.05 else { return }
@@ -632,7 +632,7 @@ final class SpaceHider {
         }
     }
 
-    // MARK: Per-workspace compositor Spaces + Hyprland GPU slide/fade transitions
+    // MARK: Per-workspace compositor Spaces + GPU slide/fade transitions
 
     private func wsKey(_ d: CGDirectDisplayID, _ ws: Int) -> String { "\(d):\(ws)" }
 
@@ -836,7 +836,7 @@ final class SpaceHider {
         }
     }
 
-    // MARK: Dedicated Level-2 Hyprland Scratchpad Space (special workspace slide/fade)
+    // MARK: Dedicated Level-2 Scratchpad Space (special workspace slide/fade)
 
     var scratchSpaceID: UInt64 { scratchSpace }
     func isInScratchSpace(_ wid: CGWindowID) -> Bool { scratchWindows.contains(wid) }

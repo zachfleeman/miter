@@ -26,18 +26,36 @@ final class DisplayLinkTicker: NSObject {
     private var proxy: Proxy?
     private var fallbackTimer: DispatchSourceTimer?
     private var lastTimestamp: CFTimeInterval = 0
+    private var boundDisplayID: CGDirectDisplayID?
     private var callback: Callback?
 
     var isRunning: Bool { linkObj != nil || fallbackTimer != nil }
 
-    func start(_ callback: @escaping Callback) {
+    private static func screen(for displayID: CGDirectDisplayID?) -> NSScreen? {
+        if let displayID,
+           let match = NSScreen.screens.first(where: {
+               ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+           }) {
+            return match
+        }
+        return NSScreen.screens.max(by: { $0.maximumFramesPerSecond < $1.maximumFramesPerSecond })
+            ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    func start(for displayID: CGDirectDisplayID? = nil, _ callback: @escaping Callback) {
         self.callback = callback
-        guard !isRunning else { return }
+        if isRunning {
+            // Rebind if animating on a different display so its own refresh rate drives vsync.
+            if let displayID, boundDisplayID != displayID {
+                stop()
+                self.callback = callback
+            } else {
+                return
+            }
+        }
         lastTimestamp = 0
 
-        if #available(macOS 14.0, *),
-           let screen = NSScreen.screens.max(by: { $0.maximumFramesPerSecond < $1.maximumFramesPerSecond })
-               ?? NSScreen.main ?? NSScreen.screens.first {
+        if #available(macOS 14.0, *), let screen = DisplayLinkTicker.screen(for: displayID) {
             let p = Proxy(self)
             let dl = screen.displayLink(target: p, selector: #selector(Proxy.tick(_:)))
             let maxFPS = Float(max(60, min(120, screen.maximumFramesPerSecond)))
@@ -45,6 +63,7 @@ final class DisplayLinkTicker: NSObject {
             dl.add(to: .main, forMode: .common)
             proxy = p
             linkObj = dl
+            boundDisplayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
         } else {
             let t = DispatchSource.makeTimerSource(queue: .main)
             t.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8), leeway: .milliseconds(1))
@@ -52,6 +71,7 @@ final class DisplayLinkTicker: NSObject {
                 MainActor.assumeIsolated { self?.onFallbackTick() }
             }
             fallbackTimer = t
+            boundDisplayID = nil
             t.resume()
         }
     }
@@ -59,8 +79,9 @@ final class DisplayLinkTicker: NSObject {
     /// Rebinds the `CADisplayLink` to a live screen if displays changed mid-animation.
     func rebindIfRunning() {
         guard isRunning, let cb = callback else { return }
+        let target = boundDisplayID
         stop()
-        start(cb)
+        start(for: target, cb)
     }
 
     func stop() {
@@ -71,6 +92,7 @@ final class DisplayLinkTicker: NSObject {
         proxy = nil
         fallbackTimer?.cancel()
         fallbackTimer = nil
+        boundDisplayID = nil
         callback = nil
         lastTimestamp = 0
     }

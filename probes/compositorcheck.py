@@ -1,5 +1,5 @@
-"""Unified GPU compositor, border-follower, and Apple Hyprland end-to-end suite:
-  Part 1 — Default Omarchy-speed compositor mode (hide_in_space + gpu_translations +
+"""Unified GPU compositor, border-follower, and visual-effects end-to-end suite:
+  Part 1 — Default high-speed compositor mode (hide_in_space + gpu_translations +
            CAFenceHandle border follower + floating_on_top + clip_self_resizing):
     1. Always-on-top floating Space (level 1, below menu bar): floating F stays above focused &
        raised tile T, borders directly above each.
@@ -13,7 +13,7 @@
     6. Active tiles stay on Desktop Space 1 (type 0, preserving AppKit `isOnActiveSpace` / Chromium
        popup menus) while hidden workspace windows stay isolated from `focus left/right` & `swap`,
        plus auto-focus on newly opened front-app windows & MRU focus restore on close.
-  Part 2 — Optional `--hyprland` showcase preset (workspace_spaces + spring + slidefade + dim_inactive + glow):
+  Part 2 — Optional `--compositor-effects` showcase preset (workspace_spaces + spring + slidefade + dim_inactive + glow):
     7. Pure-GPU `dim_inactive` overlay dims unfocused tile and follows focus.
     8. Interruptible 120 Hz GPU workspace `slidefade` (rapid mid-flight mash `8 → 9 → 10 → 8`).
     9. Level-2 GPU `scratchpad` slide/fade toggle (`hide → show → hide → show`).
@@ -30,7 +30,7 @@ import daemon
 BT = os.path.join(HERE, "bordertool")
 TMP = tempfile.mkdtemp()
 LOG1 = f"{TMP}/daemon_default.log"
-LOG2 = f"{TMP}/daemon_hyprland.log"
+LOG2 = f"{TMP}/daemon_effects.log"
 results = []
 
 def check(name, ok, detail=""):
@@ -130,6 +130,7 @@ def desktop_spaces(wid):
     return out
 
 daemon.build()
+daemon.TEST_SETTINGS["animate"] = "true"
 daemon.TEST_SETTINGS["floating_on_top"] = "true"
 daemon.TEST_SETTINGS["clip_self_resizing"] = "true"
 
@@ -298,9 +299,9 @@ try:
         check("close restores MRU focus: closing N returns focus & border to last window A in workspace",
               bool(back_to_a), f"want={a} bo={daemon.border_of(a)} dump_foc={[l for l in dump().splitlines() if l.startswith('focused:')]}")
 
-    # Part 2: --hyprland visual preset (dim_inactive + spring slidefade + scratchpad + close_animation)
+    # Part 2: --compositor-effects visual preset (dim_inactive + spring slidefade + scratchpad + close_animation)
     daemon.stop()
-    assert daemon.start(LOG2, extra=["--hyprland"]), "daemon --hyprland didn't start"
+    assert daemon.start(LOG2, extra=["--compositor-effects"]), "daemon --compositor-effects didn't start"
     wait(lambda: all(re.search(rf"\+ window {w} ", log(LOG2)) for w in (a, q)), 5)
     daemon.ctl("ffm", "off")
     daemon.ctl("focus", a); time.sleep(0.4)
@@ -311,7 +312,7 @@ try:
     daemon.ctl("focus", q); time.sleep(0.4)
     dim_a2 = wait(lambda: dim_overlay_on(a), 2)
     dim_q2 = dim_overlay_on(q)
-    check("hyprland dim_inactive: pure-GPU dark squircle dims unfocused tile and follows focus",
+    check("effects dim_inactive: pure-GPU dark squircle dims unfocused tile and follows focus",
           bool(dim_q) and dim_a is None and bool(dim_a2) and dim_q2 is None,
           f"foc=A: dim(Q)={dim_q} dim(A)={dim_a} | foc=Q: dim(A)={dim_a2} dim(Q)={dim_q2}")
 
@@ -322,11 +323,11 @@ try:
     daemon.ctl("workspace", 10); time.sleep(0.05)
     daemon.ctl("workspace", 8); time.sleep(0.7)
     fb8_after = frames().get(b)
-    check("hyprland workspace slidefade: rapid interruptible switching lands cleanly at exact frame",
+    check("effects workspace slidefade: rapid interruptible switching lands cleanly at exact frame",
           b in on_screen() and a not in on_screen() and fb8_after == fb8 and wait(lambda: daemon.border_right(b), 2),
           f"B {fb8}->{fb8_after}")
 
-    # 9. Level-2 Hyprland scratchpad GPU slide+fade toggle
+    # 9. Level-2 scratchpad GPU slide+fade toggle
     daemon.ctl("toscratch"); time.sleep(0.5)
     hidden_after_send = b not in on_screen()
     daemon.ctl("scratchpad"); time.sleep(0.6)
@@ -335,7 +336,7 @@ try:
     hidden_scratch = b not in on_screen()
     daemon.ctl("scratchpad"); time.sleep(0.6)
     reshown_scratch = b in on_screen()
-    check("hyprland scratchpad: level-2 GPU slide+fade toggles hide -> show -> hide -> show cleanly",
+    check("effects scratchpad: level-2 GPU slide+fade toggles hide -> show -> hide -> show cleanly",
           hidden_after_send and shown_scratch and hidden_scratch and reshown_scratch,
           f"send_hide={hidden_after_send} show={shown_scratch} hide={hidden_scratch} reshow={reshown_scratch}")
 
@@ -344,7 +345,7 @@ try:
     daemon.ctl("focus", q); time.sleep(0.35)
     daemon.ctl("close", q); time.sleep(0.35)
     recovered = wait(lambda: q in on_screen() and daemon.border_right(q), 2.5)
-    check("hyprland close_animation: unsaved-doc (--close-asks) restores window & border cleanly",
+    check("effects close_animation: unsaved-doc (--close-asks) restores window & border cleanly",
           bool(recovered), f"on_screen={q in on_screen()}, border={daemon.border_of(q)}")
 
     mark = len(log(LOG2))
@@ -352,10 +353,11 @@ try:
     daemon.ctl("close", b)
     gone_b = wait(lambda: re.search(rf"- window {b}\b", log(LOG2)[mark:]) is not None, 3)
     took = time.time() - t0
-    check("hyprland close_animation: normal window pops out and closes promptly (< 0.6 s)",
+    check("effects close_animation: normal window pops out and closes promptly (< 0.6 s)",
           bool(gone_b) and took < 0.6, f"gone={bool(gone_b)} in {took * 1000:.0f} ms")
 
-    # 11. Clean quit restores remaining windows to desktop Space 1
+    # 11. Clean quit restores remaining windows to desktop Space 1 (return to workspace 1 first so state.json stays clean)
+    daemon.ctl("workspace", 1); time.sleep(0.4)
     daemon.stop(); time.sleep(0.6)
     sp_a, sp_q = desktop_spaces(a), desktop_spaces(q)
     check("clean quit: returns all remaining windows to desktop Space",

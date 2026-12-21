@@ -214,6 +214,15 @@ final class SettingsModel: ObservableObject {
         if ConfigFile.edit(config.file, { $0 = TOMLEdit.remove($0, section: "keys", key: combo) }) { manager.run(.reload) }
     }
 
+    func applyKeyPreset(_ preset: KeyPreset) {
+        if ConfigFile.edit(config.file, { $0 = TOMLEdit.replaceSection($0, section: "keys", body: preset.tomlBody) }) {
+            error = nil
+            manager.run(.reload)
+        } else {
+            error = "Couldn't write \(config.file)"
+        }
+    }
+
     /// Rewrites app_rules, one rule per line, keeping unknown fields.
     private func writeRules(_ rules: [[String: TOMLValue]]) {
         let order = ["app_id", "app_name", "title_regex", "ax_role", "ax_subrole", "workspace", "floating", "focus"]
@@ -508,7 +517,7 @@ private struct WorkspacesPane: View {
                                      set: { model.set("virtual_workspaces", "mode", .string($0 ? "global" : "per_display")) })) {
                     Text("Share workspaces across displays")
                     Text(c.globalWorkspaces
-                         ? "Numbered once, like Hyprland: each workspace is on one display, and its key goes there. A display that connects shows the lowest free one."
+                         ? "Numbered once across displays: each workspace lives on one display, and its key goes there. A display that connects shows the lowest free one."
                          : "Every display has its own 1 to \(c.workspaceCount); workspace keys act on the display in use.")
                 }
                 Picker(selection: Binding(get: { c.menuBarDisplays },
@@ -582,6 +591,7 @@ private struct DisplayPicker: View {
 private struct KeysPane: View {
     @ObservedObject var model: SettingsModel
     @State private var search = ""
+    @State private var pendingPreset: KeyPreset?
 
     var body: some View {
         let rows = model.config.rawKeys.filter {
@@ -613,15 +623,39 @@ private struct KeysPane: View {
             }
             Section {
             } footer: {
-                Text("\(model.config.rawKeys.count) shortcuts, in [keys] of the config file. Click one to change it.")
+                Text("\(model.config.rawKeys.count) shortcuts in [keys]. Click one to edit, or pick a preset from the toolbar.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
         .searchable(text: $search, placement: .toolbar, prompt: "Search shortcuts")
         .toolbar {
+            Menu {
+                ForEach(KeyPreset.allCases) { preset in
+                    Button {
+                        pendingPreset = preset
+                    } label: {
+                        Text(preset.title)
+                        Text(preset.subtitle)
+                    }
+                }
+            } label: {
+                Label("Presets", systemImage: "keyboard")
+            }
+            .help("Apply a shortcut preset")
             Button { model.editingKey = KeyDraft(original: nil, value: nil) } label: { Label("Add Shortcut", systemImage: "plus") }
                 .help("Add a shortcut")
+        }
+        .alert("Replace Keyboard Shortcuts?",
+               isPresented: Binding(get: { pendingPreset != nil }, set: { if !$0 { pendingPreset = nil } }),
+               presenting: pendingPreset) { preset in
+            Button("Replace", role: .destructive) {
+                model.applyKeyPreset(preset)
+                pendingPreset = nil
+            }
+            Button("Cancel", role: .cancel) { pendingPreset = nil }
+        } message: { preset in
+            Text(preset.confirmMessage)
         }
         .sheet(item: $model.editingKey) { draft in
             KeyEditor(draft: draft, model: model)

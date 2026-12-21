@@ -131,7 +131,7 @@ symbol and a 0 return don't mean the call worked.
     bar, zero focus-hopping). A window's border must live in the same Space
     (`SpaceHider.borderSpace`) to order directly above it.
   - **Hard compositor tile clipping (`clip_self_resizing = false` default,
-    opt-in or enabled by `--hyprland`)**: a tile that self-resizes (e.g. Zoom
+    opt-in or enabled by `--compositor-effects`)**: a tile that self-resizes (e.g. Zoom
     opening chat) can be latched into a per-window shown level-0 private Space
     clipped via `SLSTransactionSetSpaceShape` to its exact tile rect (padded
     outward by `borderWidth` while bordered so the ring isn't clipped),
@@ -139,7 +139,7 @@ symbol and a 0 return don't mean the call worked.
     for the same macOS 27.2.1 `isOnActiveSpace` / popup-menu reason as
     `workspace_spaces`.
   - **Per-workspace compositor Spaces (`workspace_spaces = false` default,
-    opt-in or auto-enabled with `workspace_transition != "none"` / `--hyprland`)**:
+    opt-in or auto-enabled with `workspace_transition != "none"` / `--compositor-effects`)**:
     one private Space per `(display, ws)` switched atomically via
     `SLSTransactionHideSpace` + `ShowSpace` on `txnQueue` (0.33 ms, zero XPC
     on switch). **Why off by default (verified on macOS 27.2.1):** keeping
@@ -151,10 +151,10 @@ symbol and a 0 return don't mean the call worked.
     stay natively on Desktop Space 1 (`isOnActiveSpace = true`), off-workspace
     windows hide in Miter's private Space (~3.6 ms XPC, zero AX writes), and
     `focus(..., afterFrames: !hidesInSpace)` lands immediately.
-  - **"Apple Hyprland" compositor stack (defaults: `hide_in_space`,
+  - **GPU compositor stack (defaults: `hide_in_space`,
     `gpu_translations`, `scratchpad_animation`; optional `close_animation`,
     `clip_self_resizing`, `workspace_spaces`, and visual extras via `[settings]`
-    or `--hyprland`; tested by `probes/compositorcheck.py`)**:
+    or `--compositor-effects`; tested by `probes/compositorcheck.py`)**:
     - **ProMotion 120 Hz `CADisplayLink` + analytical springs (`DisplayLinkTicker.swift`,
       `LayoutCore/Easing.swift`)**: `NSScreen.displayLink(target:selector:)`
       with `preferredFrameRateRange(80...120, preferred: 120)` locks ProMotion
@@ -180,7 +180,7 @@ symbol and a 0 return don't mean the call worked.
       fenced GPU border for resizes. Non-uniform GPU scaling (`--compositor-animations`)
       and legacy `--border-cutouts` / `--border-no-follow` were removed.
     - **Level-2 Scratchpad (`scratchpad_animation = true`) & Opt-in `Meta+W`
-      Close Pop-Out (`close_animation = false` default, enabled by `--hyprland`)**:
+      Close Pop-Out (`close_animation = false` default, enabled by `--compositor-effects`)**:
       scratchpad lives in a dedicated `AbsoluteLevel = 2` Space (strictly below
       menu bar `level 2147483646`) with 120 Hz spring slide+fade; when opted in,
       `Meta+W` plays a 115 ms uniform scale (`1.0 → 0.94`) + alpha pop-out on a
@@ -195,8 +195,7 @@ symbol and a 0 return don't mean the call worked.
       overlay directly above unfocused tiles via `SLSWMBridgedWindow` (~18 µs,
       no wallpaper bleed, no Space moves); `glow_radius` renders a native
       `CALayer` shadow halo inside `GPUBorderSurface`'s outer margin.
-  Tested by `probes/phase2check.py`, `probes/phase3check.py`, and
-  `probes/hyprlandcheck.py`.
+  Tested by `probes/compositorcheck.py`.
 - **Border (`Border.swift`, `BorderFollower.swift`)**: a pure GPU `CAContext`
   raw SkyLight window (`SLSNewWindowWithOpaqueShapeAndContext`,
   `backingType = 5`, `options = 0xd`, `tags = 1 << 32` `kCGSWindowTagWMManaged`,
@@ -526,7 +525,7 @@ the next two points.
 display has its own independent 1–10 workspaces, its own native menu bar
 workspace list (`NSStatusItemDelegate` replicants), and `Meta+Ctrl+Shift+1..0`
 sends a window directly to workspace 1–10 on the other display (`display =
-"next"`). `mode = "global"` (Hyprland shared-pool mode) numbers workspaces once
+"next"`). `mode = "global"` (shared-pool mode) numbers workspaces once
 across displays so each workspace lives on one display at a time.
 
 - The model didn't change shape: each display keeps its `WorkspaceSet`, and in
@@ -544,9 +543,8 @@ across displays so each workspace lives on one display at a time.
   one opens on the display in use, or the one `workspace_rules` pins it to
   (`display`: builtin/left/right/top/bottom/name/UUID). With fewer workspaces
   than displays the mode falls back to per display. Both `global` and
-  `per_display` support `swap_workspaces_with_display` (Hyprland
-  `swapactiveworkspaces`), `move_workspace_to_display`, and per-monitor cycling
-  (`next_workspace_on_display` / `prev_workspace_on_display`, Hyprland `m+1`/`m-1`).
+  `per_display` support `swap_workspaces_with_display`, `move_workspace_to_display`,
+  and per-monitor cycling (`next_workspace_on_display` / `prev_workspace_on_display`).
 - **Native per-display menu bar items (`StatusBar.swift`)**: in `per_display`
   mode (or `settings.ui.menu_bar.multi_display = "per_display"`) with 2+
   displays, Miter implements AppKit's private `NSStatusItemDelegate`

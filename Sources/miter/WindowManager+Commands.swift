@@ -452,7 +452,7 @@ extension WindowManager {
             || config.workspaceTransition != .none
             || WindowManager.cliArg("--workspace-transition").flatMap(Config.WorkspaceTransition.init) != nil
             || CommandLine.arguments.contains("--workspace-spaces")
-            || WindowManager.hyprlandMode)
+            || WindowManager.compositorEffects)
             && hidesInSpace && SpaceHider.shared.compositorAvailable
         if desiredWS != usesWorkspaceSpaces {
             for (_, t) in wsTransitions {
@@ -795,7 +795,7 @@ extension WindowManager {
             layout([fm.display, tm.display])
             return "swap \(dir) \(f)↔\(target)"
         }
-        // Omarchy/Hyprland: moving a window past the display edge into an empty adjacent display.
+        // Moving a window past the display edge into an empty adjacent display.
         if let t = display(dir, from: fm.display, wrap: false), trees[t]?.isEmpty == true {
             return handleMoveToDisplay(dir)
         }

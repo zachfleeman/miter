@@ -447,7 +447,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             guard !off.isEmpty else { return }
             let held = off
             queue.asyncAfter(deadline: .now() + 0.03) { [self] in
-                for (wid, rect, el, g, before, first) in held where generation[wid] == g { settle(wid, rect, el, before, first) }
+                for (wid, rect, el, g, before, first) in held where generation[wid] == g { settle(wid, rect, el, g, before, first) }
             }
         }
         // Re-apply resting frames that didn't land at +25 ms.
@@ -498,11 +498,29 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// that's its minimum. A size still as before says nothing (at its limit already, or an
     /// app that hasn't started resizing), and one still changing is an app animating its
     /// own frame: both are left to the later check.
-    private func settle(_ wid: WindowID, _ rect: Rect, _ el: AXUIElement, _ before: Rect?, _ first: Rect) {
+    private func settle(_ wid: WindowID, _ rect: Rect, _ el: AXUIElement, _ g: Int, _ before: Rect?, _ first: Rect) {
         guard let now = frame(of: el) else { return }
         lastSeen[wid] = now
-        guard AppWorker.differ(now, rect, by: 1) else { return noteLanding(wid, rect, now) }
-        guard !AppWorker.differ(now, first, by: 0.5), let before,
+        guard AppWorker.differ(now, rect, by: 1) else {
+            landedGen[wid] = g
+            noteLanding(wid, rect, now)
+            onSettled?(wid)
+            return
+        }
+        guard !AppWorker.differ(now, first, by: 0.5) else { return }
+        // A cell-snapping app (e.g. Terminal / Ghostty) often settles at the exact requested origin
+        // a few pixels smaller than `rect` (up to one character cell). Accept it immediately so the
+        // +150 ms retry doesn't re-apply the same AX write and cause a visible second hitch.
+        if abs(now.x - rect.x) <= 2 && abs(now.y - rect.y) <= 2
+            && now.width <= rect.width + 1 && now.height <= rect.height + 1
+            && rect.width - now.width <= AppWorker.minSizeSlack
+            && rect.height - now.height <= AppWorker.minSizeSlack {
+            landedGen[wid] = g
+            noteLanding(wid, rect, now)
+            onSettled?(wid)
+            return
+        }
+        guard let before,
               abs(now.width - before.width) > 0.5 || abs(now.height - before.height) > 0.5 else { return }
         noteLanding(wid, rect, now)
         guard onMinSize != nil else { return }
@@ -530,7 +548,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 if slightH { h = nil }
             }
         }
-        if w != nil || h != nil { onMinSize?(wid, w, h) }
+        if w != nil || h != nil {
+            onMinSize?(wid, w, h)
+        } else if snapsToSteps && abs(now.x - rect.x) <= 2 && abs(now.y - rect.y) <= 2 {
+            landedGen[wid] = g
+            onSettled?(wid)
+        }
     }
 
     /// Run AX writes with AXEnhancedUserInterface off (it makes apps animate their own frames).
@@ -554,13 +577,15 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     func askForLess(_ wid: WindowID, width: Double?, height: Double?, done: @escaping @Sendable (Rect?) -> Void) {
         afterFrames { [self] in
             guard let el = elements[wid], let was = frame(of: el) else { return done(nil) }
+            // Cancel any pending +150 ms retry for the larger frame so it can't overwrite this probe.
+            let g = (generation[wid] ?? 0) + 1
+            generation[wid] = g
             let less = Rect(x: was.x, y: was.y, width: width ?? was.width, height: height ?? was.height)
             quietly { setSize(el, less) }
             if let got = frame(of: el), got.width < was.width - 1 || got.height < was.height - 1 {
                 return done(tookLess(wid, was, got))
             }
             // No change at once: an app that resizes late may still take it.
-            let g = generation[wid]
             queue.asyncAfter(deadline: .now() + 0.25) { [self] in
                 done(generation[wid] == g ? tookLess(wid, was, frame(of: el)) : nil)
             }

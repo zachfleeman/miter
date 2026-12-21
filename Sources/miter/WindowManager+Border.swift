@@ -51,8 +51,8 @@ extension WindowManager {
             let sp = borderSpace(for: f)
             if !BorderFollower.shared.isFollowing(f), let cur = SkyLight.bounds(f) {
                 borderDrawnAt = cur
-                border.show(around: cur, corner: corner(of: f), space: sp)
                 followBorder(f, around: cur)
+                border.show(around: cur, corner: corner(of: f), space: sp)
             } else if anims[f]?.isCompositor == false {
                 BorderFollower.shared.updateSpace(sp)
             }
@@ -68,13 +68,22 @@ extension WindowManager {
             updateInactiveBorders()
             return
         }
+        // When `animate = false` (or an instant layout), the focused window's AX resize/move is
+        // still in flight: jumping the border ahead here causes a ping-pong when BorderFollower
+        // receives the intermediate 806/807 frames a few ms later. Let BorderFollower track the
+        // live WindowServer frames, then `settled(f)` reconciles once landing finishes.
+        if isLanding(f), borderDrawnAt != nil, BorderFollower.shared.isFollowing(f) {
+            BorderFollower.shared.updateSpace(borderSpace(for: f))
+            updateInactiveBorders()
+            return
+        }
         let frame = restingFrame(f)?.cg
             ?? shown[f]?.cg
             ?? SkyLight.bounds(f)
         if !clippedTiles.isEmpty { syncCompositorSpaces() }
         borderDrawnAt = frame
-        border.show(around: frame, corner: corner(of: f), space: borderSpace(for: f))
         followBorder(f, around: frame)
+        border.show(around: frame, corner: corner(of: f), space: borderSpace(for: f))
         refreshBorderOrder()          // follow the order as the focus change lands
         updateInactiveBorders()
     }
@@ -232,6 +241,7 @@ extension WindowManager {
     func isLanding(_ wid: WindowID) -> Bool { landingSince[wid].map { nowNS() &- $0 < 1_000_000_000 } ?? false }
     func settled(_ wid: WindowID) {
         landingSince[wid] = nil
+        if wid == focused { updateBorder() }
         if pendingSelfCheck.remove(wid) != nil { noteSelfChange(wid) }
     }
 
@@ -342,8 +352,8 @@ extension WindowManager {
         updateInactiveBorders()
         guard wid == focused, let border else { return }
         if !BorderFollower.shared.isFollowing(wid), let now {
-            border.show(around: now, corner: corner(of: wid), space: borderSpace(for: wid))
             followBorder(wid, around: now)
+            border.show(around: now, corner: corner(of: wid), space: borderSpace(for: wid))
         }
         if BorderFollower.shared.isFollowing(wid) {
             dragFollowed = true

@@ -727,10 +727,10 @@ final class WindowManager {
     /// Workspaces that aren't showing put their windows in a Space of ours (`hide_in_space`, or
     /// --hide-in-space), not at a display corner; corner parking is the fallback for any window
     /// the operation doesn't take.
-    /// Curated "Apple Hyprland" CLI preset: enables per-workspace Spaces + slidefade transitions,
-    /// pure-GPU translations, Apple spring physics, scratchpad slide/fade, close pop-out, subtle
-    /// inactive dimming, and subtle border glow without editing the user's config file.
-    static let hyprlandMode = CommandLine.arguments.contains("--hyprland")
+    /// Curated compositor visual preset CLI flag: enables per-workspace Spaces + slidefade
+    /// transitions, pure-GPU translations, spring physics, scratchpad slide/fade, close pop-out,
+    /// subtle inactive dimming, and subtle border glow without editing the user's config file.
+    static let compositorEffects = CommandLine.arguments.contains("--compositor-effects")
 
     static func cliArg(_ flag: String) -> String? {
         guard let i = CommandLine.arguments.firstIndex(of: flag), i + 1 < CommandLine.arguments.count else { return nil }
@@ -740,45 +740,45 @@ final class WindowManager {
     lazy var hidesInSpace: Bool = (config.hideInSpace || CommandLine.arguments.contains("--hide-in-space"))
         && SpaceHider.shared.available
     var floatingOnTop: Bool { config.floatingOnTop && hidesInSpace && SpaceHider.shared.compositorAvailable }
-    var clipsSelfResizing: Bool { (config.clipSelfResizing || WindowManager.hyprlandMode) && hidesInSpace && SpaceHider.shared.compositorAvailable }
+    var clipsSelfResizing: Bool { (config.clipSelfResizing || WindowManager.compositorEffects) && hidesInSpace && SpaceHider.shared.compositorAvailable }
     lazy var usesWorkspaceSpaces: Bool = (config.workspaceSpaces
         || config.workspaceTransition != .none
         || WindowManager.cliArg("--workspace-transition").flatMap(Config.WorkspaceTransition.init) != nil
         || CommandLine.arguments.contains("--workspace-spaces")
-        || WindowManager.hyprlandMode)
+        || WindowManager.compositorEffects)
         && hidesInSpace && SpaceHider.shared.compositorAvailable
     var workspaceTransition: Config.WorkspaceTransition {
         guard usesWorkspaceSpaces, SpaceHider.shared.transformAvailable else { return .none }
         if let raw = WindowManager.cliArg("--workspace-transition"), let t = Config.WorkspaceTransition(rawValue: raw) { return t }
         if config.workspaceTransition != .none { return config.workspaceTransition }
-        return WindowManager.hyprlandMode ? .slidefade : .none
+        return WindowManager.compositorEffects ? .slidefade : .none
     }
     var usesGPUTranslations: Bool {
-        (config.gpuTranslations || CommandLine.arguments.contains("--gpu-translations") || WindowManager.hyprlandMode)
+        (config.gpuTranslations || CommandLine.arguments.contains("--gpu-translations") || WindowManager.compositorEffects)
             && hidesInSpace && SpaceHider.shared.transformAvailable
     }
     var usesScratchpadAnimation: Bool {
-        (config.scratchpadAnimation || CommandLine.arguments.contains("--scratchpad-animation") || WindowManager.hyprlandMode)
+        (config.scratchpadAnimation || CommandLine.arguments.contains("--scratchpad-animation") || WindowManager.compositorEffects)
             && hidesInSpace && SpaceHider.shared.transformAvailable
     }
     var usesCloseAnimation: Bool {
-        (config.closeAnimation || CommandLine.arguments.contains("--close-animation") || WindowManager.hyprlandMode)
+        (config.closeAnimation || CommandLine.arguments.contains("--close-animation") || WindowManager.compositorEffects)
             && hidesInSpace && SpaceHider.shared.transformAvailable
     }
     var effectiveSpring: Spring? {
         if let s = config.animationSpring { return s }
-        if CommandLine.arguments.contains("--spring") || WindowManager.hyprlandMode { return .snappy }
+        if CommandLine.arguments.contains("--spring") || WindowManager.compositorEffects { return .snappy }
         return nil
     }
     var effectiveDimInactive: Double {
         if let raw = WindowManager.cliArg("--dim-inactive"), let v = Double(raw) { return min(0.6, max(0, v)) }
         if config.dimInactive > 0 { return config.dimInactive }
-        return WindowManager.hyprlandMode ? 0.12 : 0.0
+        return WindowManager.compositorEffects ? 0.12 : 0.0
     }
     var effectiveBorderGlowRadius: Double {
         if let raw = WindowManager.cliArg("--border-glow"), let v = Double(raw) { return min(20, max(0, v)) }
         if config.borderGlowRadius > 0 { return config.borderGlowRadius }
-        return WindowManager.hyprlandMode ? 6.0 : 0.0
+        return WindowManager.compositorEffects ? 6.0 : 0.0
     }
     /// Thread-safe mirror of `appHidden` PIDs so the hang watchdog can unhide apps off-main.
     final class LockedPIDSet: @unchecked Sendable {
@@ -1733,7 +1733,7 @@ final class WindowManager {
         if relayout { layout(touched) }
         if let (d, ws, fromScratch) = closedFocusedOn {
             closeHandoffPending = true
-            // Return focus to the most recently focused remaining window in this workspace (Hyprland style).
+            // Return focus to the most recently focused remaining window in this workspace (MRU).
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.closeHandoffPending = false
@@ -1986,13 +1986,19 @@ final class WindowManager {
             guard pressed, let m = windows[wid] else { return }
             // A button that happens to be down while a layout moves tiles isn't a drag.
             if !m.floating, !dragging.contains(wid), movedByUs(wid) { return }
-            // An app resizing itself on mouseDown (e.g. Zoom chat click in the window's interior)
+            // An app resizing itself on mouseDown (e.g. clicking inside the window's interior)
             // isn't a user edge-resize drag: defer to `noteSelfChange` on mouse-up instead.
-            if !m.floating, !dragging.contains(wid), let tile = restingFrame(wid), !nearWindowEdge(tile) {
-                if notification == kAXWindowResizedNotification
-                    || SkyLight.bounds(wid).map({ abs($0.width - tile.width) > 4 || abs($0.height - tile.height) > 4 }) == true {
-                    pendingSelfCheck.insert(wid)
-                    return
+            // Check both the resting tile and the live WindowServer bounds so a fast edge drag
+            // (>28 px before the first AX notification arrives) is still recognized as a drag.
+            if !m.floating, !dragging.contains(wid), let tile = restingFrame(wid) {
+                let live = SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+                let onEdge = nearWindowEdge(tile) || (live.map { nearWindowEdge($0) } ?? false)
+                if !onEdge {
+                    if notification == kAXWindowResizedNotification
+                        || live.map({ abs($0.width - tile.width) > 4 || abs($0.height - tile.height) > 4 }) == true {
+                        pendingSelfCheck.insert(wid)
+                        return
+                    }
                 }
             }
             // The border steps aside until mouse-up.

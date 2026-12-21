@@ -148,7 +148,7 @@ extension WindowManager {
                 ?? tiles.first { contains($0.value, p) }?.key
         }
         guard let hit, hit != focused, windows[hit] != nil else {
-            // Focus-follows-mouse onto an empty display's desktop (Omarchy/Hyprland behavior).
+            // Focus-follows-mouse onto an empty display's desktop.
             if hit == nil, displays.count > 1, nowNS() > suppressFollowUntil,
                let d = displays.first(where: { contains($0.visible, p) }),
                (focused != nil || focusedDisplay != d.id),
@@ -565,7 +565,7 @@ extension WindowManager {
         return switchWorkspace(to, to: i, focus: target, backAndForth: false)
     }
 
-    /// Next or previous workspace by number, restricted to the focused display (Hyprland `m+1`/`m-1`).
+    /// Next or previous workspace by number, restricted to the focused display.
     func stepOnDisplay(forward: Bool, skipEmpty: Bool) -> String {
         guard let d = commandDisplay(), let set = spaces[d] else { return "workspace: no display" }
         let map = workspaceMap()
@@ -710,7 +710,7 @@ extension WindowManager {
         return "workspace \(i + 1) moved to display \(b) " + focusDisplayContent(b)
     }
 
-    /// Swaps the active workspaces of the focused display and another display (Hyprland `swapactiveworkspaces`).
+    /// Swaps the active workspaces of the focused display and another display.
     func handleSwapWorkspacesWithDisplay(_ dir: Direction?, forward: Bool, wrap: Bool) -> String {
         guard let a = commandDisplay(), let sa = spaces[a] else { return "swap workspaces: no display" }
         let target: CGDirectDisplayID?
@@ -811,7 +811,7 @@ extension WindowManager {
             }
             let style = (config.animate && workspaceTransition != .none) ? workspaceTransition : .none
             if style != .none, let disp = displays.first(where: { $0.id == d }) {
-                // Interruptible 120 Hz Hyprland GPU workspace slide/fade (~45 µs/frame, display-clipped).
+                // Interruptible 120 Hz GPU workspace slide/fade (~45 µs/frame, display-clipped).
                 let (outSid, inSid) = SpaceHider.shared.beginWorkspaceTransition(display: d, from: old, to: new)
                 let dir: Double = new >= old ? 1.0 : -1.0
                 if outSid != 0 || inSid != 0, outSid != inSid {

@@ -84,18 +84,22 @@ def display2_to_test_ws():
 ids = []
 try:
     ctl("ffm", "off")
-    # Remember both displays' starting workspaces (the user's windows come back with them at the end).
-    found = re.findall(r"(?m)^display \d+ \((-?\d+),.*?\)\s+workspace (\d+)", dump())
+    # Remember both displays' starting workspaces and which user windows are actually showing on
+    # display 1 (hidden-workspace apps briefly unhide between suite tests when the prior test stops).
+    init_dump = dump()
+    found = re.findall(r"(?m)^display \d+ \((-?\d+),.*?\)\s+workspace (\d+)", init_dump)
     start1 = min(found, key=lambda t: int(t[0]))[1] if found else "1"
     start2 = max(found, key=lambda t: int(t[0]))[1] if len(found) > 1 else "1"
+    d1_sec = re.search(rf"(?m)^display \d+ \({d1[0]},.*?\)\s+workspace {start1}\n((?:  \d+ .*\n)*)", init_dump)
+    d1_showing = {int(m[1]) for m in re.finditer(r"(?m)^  (\d+) ", d1_sec[1])} if d1_sec else set()
+    user_d1_before = frames()
     display2_to_test_ws()               # empty test workspace 8 so display 2's user windows stay untouched
     a, b, c = helper(3, (d2[0] + 100, d2[1] + 150), "h2"); ids += [a, b, c]
     time.sleep(1)
     fr = frames()
     check("windows opened on display 2 tile inside it", all(inside(fr[w], d2) for w in (a, b, c)), str({w: fr[w] for w in (a, b, c)}))
-    # The user's windows showing on display 1 (any on display 2 are parked when it switches).
-    users = [w for w in user_before if w in fr and inside(user_before[w], d1)]
-    check("user's windows on display 1 untouched", all(fr.get(w) == user_before[w] for w in users))
+    users = [w for w in d1_showing if w in fr and w in user_d1_before]
+    check("user's windows on display 1 untouched", all(fr.get(w) == user_d1_before[w] for w in users))
 
     ctl("focus", a); expect_focus({a}, "focus A")
     check("border on display 2 around A", wait(lambda: hugs(border(), frames()[a])), f"{border()} {frames()[a]}")
@@ -160,7 +164,7 @@ try:
     ctl("workspace", start1); time.sleep(0.6)
     fr = frames()
     check("display 1 back to starting workspace: swapped window hides with workspace 9",
-          on_screen_area(fr[left_most]) <= 34 * 2 + 1 and all(fr.get(w) == user_before[w] for w in users),
+          on_screen_area(fr[left_most]) <= 34 * 2 + 1 and all(fr.get(w) == user_d1_before[w] for w in users),
           f"{left_most} {fr[left_most]}")
     ctl("workspace", 9); time.sleep(0.6)
 

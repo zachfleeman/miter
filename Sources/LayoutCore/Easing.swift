@@ -66,7 +66,7 @@ extension Rect {
     }
 }
 
-/// Analytical damped harmonic oscillator matching Apple / Hyprland spring physics.
+/// Analytical damped harmonic oscillator for native interactive spring physics.
 /// Unconditionally stable for any timestep `dt` and velocity-preserving across mid-flight retargets.
 public struct Spring: Sendable, Equatable {
     /// Undamped natural period in seconds (smaller = snappier).
@@ -83,7 +83,7 @@ public struct Spring: Sendable, Equatable {
     public static let snappy = Spring(response: 0.24, dampingRatio: 0.98)
     /// Critically damped smooth spring (zero overshoot).
     public static let smooth = Spring(response: 0.30, dampingRatio: 1.0)
-    /// Energetic Hyprland-style subtle overshoot spring.
+    /// Energetic subtle-overshoot spring.
     public static let bouncy = Spring(response: 0.28, dampingRatio: 0.82)
     /// Fast pop-in / scratchpad / close spring.
     public static let quick = Spring(response: 0.18, dampingRatio: 0.98)

@@ -232,3 +232,385 @@ enum KeyCombo {
         spelled[key] ?? (key.count == 1 ? key.uppercased() : key.prefix(1).uppercased() + key.dropFirst())
     }
 }
+
+/// Built-in [keys] presets offered in Settings › Keyboard Shortcuts.
+enum KeyPreset: String, CaseIterable, Identifiable {
+    case option
+    case ctrlOption = "ctrl_option"
+    case command
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .option: "Option (⌥) — Default"
+        case .ctrlOption: "Control + Option (⌃⌥) — Strict macOS"
+        case .command: "Command (⌘) — Super Style"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .option: "Leaves Cmd shortcuts and Option+Arrow word jump untouched"
+        case .ctrlOption: "Two-modifier layout for international keyboards (zero Option conflicts)"
+        case .command: "Dedicated Cmd bindings (replaces Cmd+Tab, Cmd+W, Cmd+1..0, Cmd+Arrows)"
+        }
+    }
+
+    var confirmMessage: String {
+        switch self {
+        case .option:
+            "Replaces the [keys] section in your config with Miter's Option-based default shortcuts. Your other settings, rules, and comments are kept."
+        case .ctrlOption:
+            "Replaces the [keys] section in your config with Control+Option shortcuts (leaves Option+number free for international keyboards). Your other settings and rules are kept."
+        case .command:
+            "Replaces the [keys] section in your config with Command-based shortcuts. Note: this overrides macOS shortcuts like Cmd+Tab, Cmd+W, Cmd+1..0, and Cmd+Arrows."
+        }
+    }
+
+    var tomlBody: String {
+        switch self {
+        case .option:
+            return """
+            # Focus windows (Option + H/J/K/L, or Ctrl + Option + Arrows).
+            # Leaves Cmd+Arrows (line jump) and Option+Arrows (word jump) untouched.
+            "Alt + H" = { move_focus = "left" }
+            "Alt + J" = { move_focus = "down" }
+            "Alt + K" = { move_focus = "up" }
+            "Alt + L" = { move_focus = "right" }
+            "Ctrl + Alt + Left" = { move_focus = "left" }
+            "Ctrl + Alt + Down" = { move_focus = "down" }
+            "Ctrl + Alt + Up" = { move_focus = "up" }
+            "Ctrl + Alt + Right" = { move_focus = "right" }
+            "Alt + Period" = "next_window"
+            "Alt + Comma" = "prev_window"
+            "Alt + Shift + Space" = "toggle_focus_floating"
+
+            # Move / swap windows.
+            "Alt + Shift + H" = { move_node = "left" }
+            "Alt + Shift + J" = { move_node = "down" }
+            "Alt + Shift + K" = { move_node = "up" }
+            "Alt + Shift + L" = { move_node = "right" }
+
+            # Layout, stacks, floating, and closing.
+            "Alt + Slash" = "toggle_orientation"
+            "Alt + F" = "toggle_fullscreen_within_gaps"
+            "Ctrl + Alt + F" = "toggle_fullscreen"
+            "Alt + T" = "toggle_window_floating"
+            "Alt + G" = "toggle_stack"
+            "Ctrl + Alt + H" = { join_window = "left" }
+            "Ctrl + Alt + J" = { join_window = "down" }
+            "Ctrl + Alt + K" = { join_window = "up" }
+            "Ctrl + Alt + L" = { join_window = "right" }
+            "Ctrl + Alt + G" = "unjoin_windows"
+            "Alt + Shift + Q" = "close_window"
+            "Alt + S" = "toggle_scratchpad"
+            "Alt + Shift + S" = "move_to_scratchpad"
+            "Ctrl + Alt + Space" = "cycle_layout"
+
+            # Resize.
+            "Alt + Minus" = { resize_window_shrink = "horizontal" }
+            "Alt + Equal" = { resize_window_grow = "horizontal" }
+            "Alt + Shift + Minus" = { resize_window_shrink = "vertical" }
+            "Alt + Shift + Equal" = { resize_window_grow = "vertical" }
+
+            # Switch workspaces (1-10 on the focused display).
+            "Alt + 1" = { switch_to_workspace = 0 }
+            "Alt + 2" = { switch_to_workspace = 1 }
+            "Alt + 3" = { switch_to_workspace = 2 }
+            "Alt + 4" = { switch_to_workspace = 3 }
+            "Alt + 5" = { switch_to_workspace = 4 }
+            "Alt + 6" = { switch_to_workspace = 5 }
+            "Alt + 7" = { switch_to_workspace = 6 }
+            "Alt + 8" = { switch_to_workspace = 7 }
+            "Alt + 9" = { switch_to_workspace = 8 }
+            "Alt + 0" = { switch_to_workspace = 9 }
+
+            # Move focused window to a workspace and follow it.
+            "Alt + Shift + 1" = { move_window_to_workspace = { workspace = 0, follow = true } }
+            "Alt + Shift + 2" = { move_window_to_workspace = { workspace = 1, follow = true } }
+            "Alt + Shift + 3" = { move_window_to_workspace = { workspace = 2, follow = true } }
+            "Alt + Shift + 4" = { move_window_to_workspace = { workspace = 3, follow = true } }
+            "Alt + Shift + 5" = { move_window_to_workspace = { workspace = 4, follow = true } }
+            "Alt + Shift + 6" = { move_window_to_workspace = { workspace = 5, follow = true } }
+            "Alt + Shift + 7" = { move_window_to_workspace = { workspace = 6, follow = true } }
+            "Alt + Shift + 8" = { move_window_to_workspace = { workspace = 7, follow = true } }
+            "Alt + Shift + 9" = { move_window_to_workspace = { workspace = 8, follow = true } }
+            "Alt + Shift + 0" = { move_window_to_workspace = { workspace = 9, follow = true } }
+
+            # Move focused window to a workspace without following it.
+            "Ctrl + Alt + 1" = { move_window_to_workspace = { workspace = 0, follow = false } }
+            "Ctrl + Alt + 2" = { move_window_to_workspace = { workspace = 1, follow = false } }
+            "Ctrl + Alt + 3" = { move_window_to_workspace = { workspace = 2, follow = false } }
+            "Ctrl + Alt + 4" = { move_window_to_workspace = { workspace = 3, follow = false } }
+            "Ctrl + Alt + 5" = { move_window_to_workspace = { workspace = 4, follow = false } }
+            "Ctrl + Alt + 6" = { move_window_to_workspace = { workspace = 5, follow = false } }
+            "Ctrl + Alt + 7" = { move_window_to_workspace = { workspace = 6, follow = false } }
+            "Ctrl + Alt + 8" = { move_window_to_workspace = { workspace = 7, follow = false } }
+            "Ctrl + Alt + 9" = { move_window_to_workspace = { workspace = 8, follow = false } }
+            "Ctrl + Alt + 0" = { move_window_to_workspace = { workspace = 9, follow = false } }
+
+            # Workspace navigation.
+            "Alt + Tab" = { next_workspace = true }
+            "Alt + Shift + Tab" = { prev_workspace = true }
+            "Alt + Backslash" = "switch_to_last_workspace"
+            "Alt + BracketLeft" = "prev_workspace"
+            "Alt + BracketRight" = "next_workspace"
+
+            # Multi-display (Ctrl + Option + Shift).
+            "Ctrl + Alt + Tab" = { focus_display = "next" }
+            "Ctrl + Alt + Shift + Tab" = { swap_workspaces_with_display = "next" }
+            "Ctrl + Alt + Shift + Left" = { move_window_to_display = "left" }
+            "Ctrl + Alt + Shift + Right" = { move_window_to_display = "right" }
+            "Ctrl + Alt + Shift + Up" = { move_window_to_display = "up" }
+            "Ctrl + Alt + Shift + Down" = { move_window_to_display = "down" }
+            "Ctrl + Alt + Shift + H" = { move_workspace_to_display = "left" }
+            "Ctrl + Alt + Shift + J" = { move_workspace_to_display = "down" }
+            "Ctrl + Alt + Shift + K" = { move_workspace_to_display = "up" }
+            "Ctrl + Alt + Shift + L" = { move_workspace_to_display = "right" }
+            "Ctrl + Alt + Shift + 1" = { move_window_to_workspace = { workspace = 0, display = "next", follow = true } }
+            "Ctrl + Alt + Shift + 2" = { move_window_to_workspace = { workspace = 1, display = "next", follow = true } }
+            "Ctrl + Alt + Shift + 3" = { move_window_to_workspace = { workspace = 2, display = "next", follow = true } }
+            "Ctrl + Alt + Shift + 4" = { move_window_to_workspace = { workspace = 3, display = "next", follow = true } }
+            "Ctrl + Alt + Shift + 5" = { move_window_to_workspace = { workspace = 4, display = "next", follow = true } }
+            "Ctrl + Alt + Shift + 6" = { move_window_to_workspace = { workspace = 5, display = "next", follow = true } }
+            "Ctrl + Alt + Shift + 7" = { move_window_to_workspace = { workspace = 6, display = "next", follow = true } }
+            "Ctrl + Alt + Shift + 8" = { move_window_to_workspace = { workspace = 7, display = "next", follow = true } }
+            "Ctrl + Alt + Shift + 9" = { move_window_to_workspace = { workspace = 8, display = "next", follow = true } }
+            "Ctrl + Alt + Shift + 0" = { move_window_to_workspace = { workspace = 9, display = "next", follow = true } }
+
+            # Launchers and config reload.
+            "Alt + Return" = { new_window = { app = "com.apple.Terminal" } }
+            "Alt + Shift + B" = { new_window = "default_browser" }
+            "Alt + Shift + F" = { new_window = { app = "com.apple.finder", item = "New Finder Window" } }
+            "Ctrl + Alt + Escape" = "reload_config"
+            """
+
+        case .ctrlOption:
+            return """
+            # Control + Option preset: leaves both Cmd and Option+key free
+            # (safe on international keyboards where Option+digit types symbols).
+
+            # Focus windows.
+            "Ctrl + Alt + H" = { move_focus = "left" }
+            "Ctrl + Alt + J" = { move_focus = "down" }
+            "Ctrl + Alt + K" = { move_focus = "up" }
+            "Ctrl + Alt + L" = { move_focus = "right" }
+            "Ctrl + Alt + Left" = { move_focus = "left" }
+            "Ctrl + Alt + Down" = { move_focus = "down" }
+            "Ctrl + Alt + Up" = { move_focus = "up" }
+            "Ctrl + Alt + Right" = { move_focus = "right" }
+            "Ctrl + Alt + Period" = "next_window"
+            "Ctrl + Alt + Comma" = "prev_window"
+            "Ctrl + Alt + Shift + Space" = "toggle_focus_floating"
+
+            # Move / swap windows.
+            "Ctrl + Alt + Shift + H" = { move_node = "left" }
+            "Ctrl + Alt + Shift + J" = { move_node = "down" }
+            "Ctrl + Alt + Shift + K" = { move_node = "up" }
+            "Ctrl + Alt + Shift + L" = { move_node = "right" }
+            "Ctrl + Alt + Shift + Left" = { move_node = "left" }
+            "Ctrl + Alt + Shift + Down" = { move_node = "down" }
+            "Ctrl + Alt + Shift + Up" = { move_node = "up" }
+            "Ctrl + Alt + Shift + Right" = { move_node = "right" }
+
+            # Layout, stacks, floating, and closing.
+            "Ctrl + Alt + Slash" = "toggle_orientation"
+            "Ctrl + Alt + F" = "toggle_fullscreen_within_gaps"
+            "Ctrl + Alt + Shift + F" = "toggle_fullscreen"
+            "Ctrl + Alt + T" = "toggle_window_floating"
+            "Ctrl + Alt + G" = "toggle_stack"
+            "Ctrl + Alt + Shift + G" = "unjoin_windows"
+            "Meta + Ctrl + Alt + H" = { join_window = "left" }
+            "Meta + Ctrl + Alt + J" = { join_window = "down" }
+            "Meta + Ctrl + Alt + K" = { join_window = "up" }
+            "Meta + Ctrl + Alt + L" = { join_window = "right" }
+            "Ctrl + Alt + Q" = "close_window"
+            "Ctrl + Alt + S" = "toggle_scratchpad"
+            "Ctrl + Alt + Shift + S" = "move_to_scratchpad"
+            "Ctrl + Alt + Space" = "cycle_layout"
+
+            # Resize.
+            "Ctrl + Alt + Minus" = { resize_window_shrink = "horizontal" }
+            "Ctrl + Alt + Equal" = { resize_window_grow = "horizontal" }
+            "Ctrl + Alt + Shift + Minus" = { resize_window_shrink = "vertical" }
+            "Ctrl + Alt + Shift + Equal" = { resize_window_grow = "vertical" }
+
+            # Switch workspaces (1-10 on the focused display).
+            "Ctrl + Alt + 1" = { switch_to_workspace = 0 }
+            "Ctrl + Alt + 2" = { switch_to_workspace = 1 }
+            "Ctrl + Alt + 3" = { switch_to_workspace = 2 }
+            "Ctrl + Alt + 4" = { switch_to_workspace = 3 }
+            "Ctrl + Alt + 5" = { switch_to_workspace = 4 }
+            "Ctrl + Alt + 6" = { switch_to_workspace = 5 }
+            "Ctrl + Alt + 7" = { switch_to_workspace = 6 }
+            "Ctrl + Alt + 8" = { switch_to_workspace = 7 }
+            "Ctrl + Alt + 9" = { switch_to_workspace = 8 }
+            "Ctrl + Alt + 0" = { switch_to_workspace = 9 }
+
+            # Move focused window to a workspace and follow it.
+            "Ctrl + Alt + Shift + 1" = { move_window_to_workspace = { workspace = 0, follow = true } }
+            "Ctrl + Alt + Shift + 2" = { move_window_to_workspace = { workspace = 1, follow = true } }
+            "Ctrl + Alt + Shift + 3" = { move_window_to_workspace = { workspace = 2, follow = true } }
+            "Ctrl + Alt + Shift + 4" = { move_window_to_workspace = { workspace = 3, follow = true } }
+            "Ctrl + Alt + Shift + 5" = { move_window_to_workspace = { workspace = 4, follow = true } }
+            "Ctrl + Alt + Shift + 6" = { move_window_to_workspace = { workspace = 5, follow = true } }
+            "Ctrl + Alt + Shift + 7" = { move_window_to_workspace = { workspace = 6, follow = true } }
+            "Ctrl + Alt + Shift + 8" = { move_window_to_workspace = { workspace = 7, follow = true } }
+            "Ctrl + Alt + Shift + 9" = { move_window_to_workspace = { workspace = 8, follow = true } }
+            "Ctrl + Alt + Shift + 0" = { move_window_to_workspace = { workspace = 9, follow = true } }
+
+            # Workspace navigation.
+            "Ctrl + Alt + Tab" = { next_workspace = true }
+            "Ctrl + Alt + Shift + Tab" = { prev_workspace = true }
+            "Ctrl + Alt + Backslash" = "switch_to_last_workspace"
+            "Ctrl + Alt + BracketLeft" = "prev_workspace"
+            "Ctrl + Alt + BracketRight" = "next_workspace"
+
+            # Multi-display (Cmd + Ctrl + Option).
+            "Meta + Ctrl + Alt + Space" = { focus_display = "next" }
+            "Meta + Ctrl + Alt + Tab" = { swap_workspaces_with_display = "next" }
+            "Meta + Ctrl + Alt + Left" = { move_window_to_display = "left" }
+            "Meta + Ctrl + Alt + Right" = { move_window_to_display = "right" }
+            "Meta + Ctrl + Alt + Up" = { move_window_to_display = "up" }
+            "Meta + Ctrl + Alt + Down" = { move_window_to_display = "down" }
+            "Meta + Ctrl + Alt + 1" = { move_window_to_workspace = { workspace = 0, display = "next", follow = true } }
+            "Meta + Ctrl + Alt + 2" = { move_window_to_workspace = { workspace = 1, display = "next", follow = true } }
+            "Meta + Ctrl + Alt + 3" = { move_window_to_workspace = { workspace = 2, display = "next", follow = true } }
+            "Meta + Ctrl + Alt + 4" = { move_window_to_workspace = { workspace = 3, display = "next", follow = true } }
+            "Meta + Ctrl + Alt + 5" = { move_window_to_workspace = { workspace = 4, display = "next", follow = true } }
+            "Meta + Ctrl + Alt + 6" = { move_window_to_workspace = { workspace = 5, display = "next", follow = true } }
+            "Meta + Ctrl + Alt + 7" = { move_window_to_workspace = { workspace = 6, display = "next", follow = true } }
+            "Meta + Ctrl + Alt + 8" = { move_window_to_workspace = { workspace = 7, display = "next", follow = true } }
+            "Meta + Ctrl + Alt + 9" = { move_window_to_workspace = { workspace = 8, display = "next", follow = true } }
+            "Meta + Ctrl + Alt + 0" = { move_window_to_workspace = { workspace = 9, display = "next", follow = true } }
+
+            # Launchers and config reload.
+            "Ctrl + Alt + Return" = { new_window = { app = "com.apple.Terminal" } }
+            "Ctrl + Alt + Shift + B" = { new_window = "default_browser" }
+            "Ctrl + Alt + Escape" = "reload_config"
+            """
+
+        case .command:
+            return """
+            # Command (Super) preset: dedicated Cmd bindings for window management.
+            # Overrides macOS Cmd+Tab, Cmd+W, Cmd+1..0, Cmd+Arrows, Cmd+G, Cmd+H, Cmd+-/=.
+
+            # Focus windows.
+            "Meta + Left" = { move_focus = "left" }
+            "Meta + Down" = { move_focus = "down" }
+            "Meta + Up" = { move_focus = "up" }
+            "Meta + Right" = { move_focus = "right" }
+            "Alt + H" = { move_focus = "left" }
+            "Alt + J" = { move_focus = "down" }
+            "Alt + K" = { move_focus = "up" }
+            "Alt + L" = { move_focus = "right" }
+            "Alt + Tab" = "next_window"
+            "Alt + Shift + Tab" = "prev_window"
+            "Meta + Shift + Space" = "toggle_focus_floating"
+
+            # Move / swap windows.
+            "Meta + Shift + Left" = { move_node = "left" }
+            "Meta + Shift + Down" = { move_node = "down" }
+            "Meta + Shift + Up" = { move_node = "up" }
+            "Meta + Shift + Right" = { move_node = "right" }
+            "Alt + Shift + H" = { move_node = "left" }
+            "Alt + Shift + J" = { move_node = "down" }
+            "Alt + Shift + K" = { move_node = "up" }
+            "Alt + Shift + L" = { move_node = "right" }
+
+            # Layout, stacks, floating, and closing.
+            "Meta + W" = "close_window"
+            "Meta + J" = "toggle_orientation"
+            "Meta + Ctrl + F" = "toggle_fullscreen_within_gaps"
+            "Alt + Ctrl + F" = "toggle_fullscreen"
+            "Alt + Ctrl + T" = "toggle_window_floating"
+            "Meta + G" = "toggle_stack"
+            "Meta + Alt + Left" = { join_window = "left" }
+            "Meta + Alt + Down" = { join_window = "down" }
+            "Meta + Alt + Up" = { join_window = "up" }
+            "Meta + Alt + Right" = { join_window = "right" }
+            "Meta + Alt + G" = "unjoin_windows"
+
+            # Resize.
+            "Meta + Minus" = { resize_window_shrink = "horizontal" }
+            "Meta + Equal" = { resize_window_grow = "horizontal" }
+            "Meta + Shift + Minus" = { resize_window_shrink = "vertical" }
+            "Meta + Shift + Equal" = { resize_window_grow = "vertical" }
+
+            # Switch workspaces.
+            "Meta + 1" = { switch_to_workspace = 0 }
+            "Meta + 2" = { switch_to_workspace = 1 }
+            "Meta + 3" = { switch_to_workspace = 2 }
+            "Meta + 4" = { switch_to_workspace = 3 }
+            "Meta + 5" = { switch_to_workspace = 4 }
+            "Meta + 6" = { switch_to_workspace = 5 }
+            "Meta + 7" = { switch_to_workspace = 6 }
+            "Meta + 8" = { switch_to_workspace = 7 }
+            "Meta + 9" = { switch_to_workspace = 8 }
+            "Meta + 0" = { switch_to_workspace = 9 }
+
+            # Move focused window to a workspace and follow it.
+            "Meta + Shift + 1" = { move_window_to_workspace = { workspace = 0, follow = true } }
+            "Meta + Shift + 2" = { move_window_to_workspace = { workspace = 1, follow = true } }
+            "Meta + Shift + 3" = { move_window_to_workspace = { workspace = 2, follow = true } }
+            "Meta + Shift + 4" = { move_window_to_workspace = { workspace = 3, follow = true } }
+            "Meta + Shift + 5" = { move_window_to_workspace = { workspace = 4, follow = true } }
+            "Meta + Shift + 6" = { move_window_to_workspace = { workspace = 5, follow = true } }
+            "Meta + Shift + 7" = { move_window_to_workspace = { workspace = 6, follow = true } }
+            "Meta + Shift + 8" = { move_window_to_workspace = { workspace = 7, follow = true } }
+            "Meta + Shift + 9" = { move_window_to_workspace = { workspace = 8, follow = true } }
+            "Meta + Shift + 0" = { move_window_to_workspace = { workspace = 9, follow = true } }
+
+            # Move to a workspace without following it.
+            "Meta + Shift + Alt + 1" = { move_window_to_workspace = { workspace = 0, follow = false } }
+            "Meta + Shift + Alt + 2" = { move_window_to_workspace = { workspace = 1, follow = false } }
+            "Meta + Shift + Alt + 3" = { move_window_to_workspace = { workspace = 2, follow = false } }
+            "Meta + Shift + Alt + 4" = { move_window_to_workspace = { workspace = 3, follow = false } }
+            "Meta + Shift + Alt + 5" = { move_window_to_workspace = { workspace = 4, follow = false } }
+            "Meta + Shift + Alt + 6" = { move_window_to_workspace = { workspace = 5, follow = false } }
+            "Meta + Shift + Alt + 7" = { move_window_to_workspace = { workspace = 6, follow = false } }
+            "Meta + Shift + Alt + 8" = { move_window_to_workspace = { workspace = 7, follow = false } }
+            "Meta + Shift + Alt + 9" = { move_window_to_workspace = { workspace = 8, follow = false } }
+            "Meta + Shift + Alt + 0" = { move_window_to_workspace = { workspace = 9, follow = false } }
+
+            # Workspace navigation.
+            "Meta + Tab" = { next_workspace = true }
+            "Meta + Shift + Tab" = { prev_workspace = true }
+            "Meta + Ctrl + Tab" = "switch_to_last_workspace"
+            "Meta + BracketLeft" = "prev_workspace"
+            "Meta + BracketRight" = "next_workspace"
+
+            # Multi-display (Cmd + Ctrl + Shift).
+            "Ctrl + Alt + Tab" = { focus_display = "next" }
+            "Meta + Ctrl + Shift + Tab" = { swap_workspaces_with_display = "next" }
+            "Meta + Ctrl + Shift + Left" = { move_window_to_display = "left" }
+            "Meta + Ctrl + Shift + Right" = { move_window_to_display = "right" }
+            "Meta + Shift + Alt + Left" = { move_workspace_to_display = "left" }
+            "Meta + Shift + Alt + Right" = { move_workspace_to_display = "right" }
+            "Meta + Shift + Alt + Up" = { move_workspace_to_display = "up" }
+            "Meta + Shift + Alt + Down" = { move_workspace_to_display = "down" }
+            "Meta + Ctrl + Shift + 1" = { move_window_to_workspace = { workspace = 0, display = "next", follow = true } }
+            "Meta + Ctrl + Shift + 2" = { move_window_to_workspace = { workspace = 1, display = "next", follow = true } }
+            "Meta + Ctrl + Shift + 3" = { move_window_to_workspace = { workspace = 2, display = "next", follow = true } }
+            "Meta + Ctrl + Shift + 4" = { move_window_to_workspace = { workspace = 3, display = "next", follow = true } }
+            "Meta + Ctrl + Shift + 5" = { move_window_to_workspace = { workspace = 4, display = "next", follow = true } }
+            "Meta + Ctrl + Shift + 6" = { move_window_to_workspace = { workspace = 5, display = "next", follow = true } }
+            "Meta + Ctrl + Shift + 7" = { move_window_to_workspace = { workspace = 6, display = "next", follow = true } }
+            "Meta + Ctrl + Shift + 8" = { move_window_to_workspace = { workspace = 7, display = "next", follow = true } }
+            "Meta + Ctrl + Shift + 9" = { move_window_to_workspace = { workspace = 8, display = "next", follow = true } }
+            "Meta + Ctrl + Shift + 0" = { move_window_to_workspace = { workspace = 9, display = "next", follow = true } }
+
+            # Launchers and config reload.
+            "Meta + Return" = { new_window = { app = "com.apple.Terminal" } }
+            "Meta + Shift + B" = { new_window = "default_browser" }
+            "Meta + Shift + F" = { new_window = { app = "com.apple.finder", item = "New Finder Window" } }
+            "Alt + Ctrl + Escape" = "reload_config"
+
+            # Swallow Cmd+H so apps don't disappear from tiling while using Cmd bindings.
+            "Meta + H" = "swallow"
+            "Meta + Alt + H" = "swallow"
+            """
+        }
+    }
+}

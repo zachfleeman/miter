@@ -166,7 +166,7 @@ try:
     ctl("workspace", 10); time.sleep(0.6)
     ctl("workspace", 8); time.sleep(0.6)
 
-    # Omarchy dual-display: directional focus crosses into an empty display (and never jumps the
+    # Dual-display edge crossing: directional focus crosses into an empty display (and never jumps the
     # wrong way from it), swap moves a window into an empty display, and mouse_follows_focus warps
     # the cursor across monitors.
     ctl("mff", "monitors"); time.sleep(0.2)
