@@ -30,6 +30,7 @@ struct KeyAction: Identifiable, Hashable {
         .init(name: "move_node", title: "Move window in direction", arg: .direction),
         .init(name: "move_window_to_display", title: "Move window to display in direction", arg: .direction),
         .init(name: "move_workspace_to_display", title: "Move workspace to display in direction", arg: .direction),
+        .init(name: "swap_workspaces_with_display", title: "Swap workspaces with display", arg: .direction),
         .init(name: "join_window", title: "Join window in direction (stack)", arg: .direction),
         .init(name: "unjoin_windows", title: "Unjoin windows", arg: .none),
         .init(name: "resize_window_by", title: "Resize by pixels", arg: .amount),
@@ -39,6 +40,8 @@ struct KeyAction: Identifiable, Hashable {
         .init(name: "move_window_to_workspace", title: "Move window to workspace", arg: .moveToWorkspace),
         .init(name: "next_workspace", title: "Next workspace", arg: .skipEmpty),
         .init(name: "prev_workspace", title: "Previous workspace", arg: .skipEmpty),
+        .init(name: "next_workspace_on_display", title: "Next workspace on this display", arg: .skipEmpty),
+        .init(name: "prev_workspace_on_display", title: "Previous workspace on this display", arg: .skipEmpty),
         .init(name: "switch_to_last_workspace", title: "Last workspace", arg: .none),
         .init(name: "toggle_scratchpad", title: "Show or hide the scratchpad", arg: .none),
         .init(name: "move_to_scratchpad", title: "Move window to the scratchpad", arg: .none),
@@ -74,6 +77,8 @@ struct KeyActionValue: Hashable {
     var item: String?
     /// `{ selector = …, wrap_around = … }` (move_workspace_to_display), kept as written.
     var wrapAround: Bool?
+    /// Optional target display on `switch_to_workspace` / `move_window_to_workspace`, preserved on edit.
+    var display: String?
 
     var action: KeyAction? { KeyAction.named(name) }
 
@@ -93,10 +98,16 @@ struct KeyActionValue: Hashable {
         case .direction:   // "left", "next", 0, or { selector = "right", wrap_around = true }
             direction = arg.string ?? arg.table?["selector"]?.string ?? arg.number.map { String(Int($0)) } ?? "left"
             wrapAround = arg.table?["wrap_around"]?.bool
-        case .workspace: workspace = Int(arg.number ?? 0)
+        case .workspace:
+            if let n = arg.number { workspace = Int(n) }
+            else { workspace = Int(arg.table?["workspace"]?.number ?? 0); display = arg.table?["display"]?.string }
         case .moveToWorkspace:
             if let n = arg.number { workspace = Int(n) }
-            else { workspace = Int(arg.table?["workspace"]?.number ?? 0); follow = arg.table?["follow"]?.bool ?? true }
+            else {
+                workspace = Int(arg.table?["workspace"]?.number ?? 0)
+                follow = arg.table?["follow"]?.bool ?? true
+                display = arg.table?["display"]?.string
+            }
         case .skipEmpty: skipEmpty = arg.bool ?? false
         case .axis: axis = arg.string ?? "horizontal"
         case .amount: amount = arg.table?["amount"]?.number ?? 50
@@ -120,8 +131,17 @@ struct KeyActionValue: Hashable {
         case .direction:
             let v: TOMLEdit.Value = Int(direction).map { .number(Double($0)) } ?? .string(direction)
             return wrapAround.map { one(.table([.init("selector", v), .init("wrap_around", .bool($0))])) } ?? one(v)
-        case .workspace: return one(.number(Double(workspace)))
+        case .workspace:
+            if let display {
+                return one(.table([.init("workspace", .number(Double(workspace))), .init("display", .string(display))]))
+            }
+            return one(.number(Double(workspace)))
         case .moveToWorkspace:
+            if let display {
+                var fields: [TOMLEdit.Value.Field] = [.init("workspace", .number(Double(workspace))), .init("display", .string(display))]
+                if !follow { fields.append(.init("follow", .bool(false))) }
+                return one(.table(fields))
+            }
             return follow ? one(.number(Double(workspace)))
                           : one(.table([.init("workspace", .number(Double(workspace))), .init("follow", .bool(false))]))
         case .skipEmpty: return skipEmpty ? one(.bool(true)) : .string(name)
@@ -145,8 +165,8 @@ struct KeyActionValue: Hashable {
         switch a.arg {
         case .none: return a.title
         case .direction: return "\(a.title.replacingOccurrences(of: " in direction", with: "")) \(direction)"
-        case .workspace: return "\(a.title) \(workspace + 1)"
-        case .moveToWorkspace: return "\(a.title) \(workspace + 1)" + (follow ? "" : " (stay)")
+        case .workspace: return "\(a.title) \(workspace + 1)" + (display.map { " (\($0) display)" } ?? "")
+        case .moveToWorkspace: return "\(a.title) \(workspace + 1)" + (display.map { " (\($0) display)" } ?? "") + (follow ? "" : " (stay)")
         case .skipEmpty: return a.title + (skipEmpty ? " (skip empty)" : "")
         case .axis: return "\(a.title) \(axis)ly"
         case .amount: return "Resize by \(Int(amount)) px"

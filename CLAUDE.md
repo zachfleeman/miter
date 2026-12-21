@@ -520,12 +520,14 @@ the next two points.
   (`com.apple.WindowManager` EnableTilingByEdgeDrag/Top/OptionAccelerator;
   a key that isn't there means on): it moves windows Miter tiles.
 
-## Displays: workspaces shared across them
+## Displays: per-display & shared workspaces
 
-`virtual_workspaces.mode = "global"` (the default; Rift's name): workspaces are
-numbered once, as in Hyprland/Omarchy. Before (still `"per_display"`) every
-display had its own 1–10, so a second display sat on its own empty "1" and every
-workspace key acted on the display in use: nothing reached the external one.
+`virtual_workspaces.mode = "per_display"` (the default since 0.2.3): every
+display has its own independent 1–10 workspaces, its own native menu bar
+workspace list (`NSStatusItemDelegate` replicants), and `Meta+Ctrl+Shift+1..0`
+sends a window directly to workspace 1–10 on the other display (`display =
+"next"`). `mode = "global"` (Hyprland shared-pool mode) numbers workspaces once
+across displays so each workspace lives on one display at a time.
 
 - The model didn't change shape: each display keeps its `WorkspaceSet`, and in
   global mode a workspace number has windows on one display only.
@@ -541,15 +543,40 @@ workspace key acted on the display in use: nothing reached the external one.
 - A workspace key goes to the display that has it (focus moves there); a free
   one opens on the display in use, or the one `workspace_rules` pins it to
   (`display`: builtin/left/right/top/bottom/name/UUID). With fewer workspaces
-  than displays the mode falls back to per display.
+  than displays the mode falls back to per display. Both `global` and
+  `per_display` support `swap_workspaces_with_display` (Hyprland
+  `swapactiveworkspaces`), `move_workspace_to_display`, and per-monitor cycling
+  (`next_workspace_on_display` / `prev_workspace_on_display`, Hyprland `m+1`/`m-1`).
+- **Native per-display menu bar items (`StatusBar.swift`)**: in `per_display`
+  mode (or `settings.ui.menu_bar.multi_display = "per_display"`) with 2+
+  displays, Miter implements AppKit's private `NSStatusItemDelegate`
+  (`createReplicantViewOfStatusItem:` / `statusItemContentViewsDidChange:`) on
+  its single `NSStatusItem`, returning a real `NSStatusBarButton` inside each
+  display's Apple-managed `NSStatusBarWindow` replicant (`_replicants`, keyed
+  by each replicant's `_displayIdentifier` UUID). Zero custom overlay windows:
+  Apple's own menu bar handles exact layout, height (`33 pt` notched vs `30 pt`
+  external), vertical centering, vibrancy, dark/light adaptation, notch
+  avoidance, Cmd-drag reordering, and fullscreen hiding while each display
+  shows only its own workspaces and clicking switches that specific display.
 - Focusing an empty display moves the pointer there and activates Finder; a
   hidden window taking focus then (Finder's) is ignored, so commands and new
-  windows stay on that display. New tiled windows (after the first 2 s) open on
-  the display in use, wherever their app put them: apps open windows on the
-  display of their key window, which is never the empty one.
-- `settle` moves windows after any change between displays: newly hidden ones
-  park at their new display's corner, floating ones keep their place relative
-  to the display (`carry`, also applied to a parked one's way back).
+  windows stay on that display. Clicking (or `focus_follows_mouse` onto) an
+  empty display's desktop also shifts display focus there. Directional focus
+  (`Meta+Left/Right/Up/Down`) crosses cleanly into empty displays and back out
+  onto the edge-nearest window (including across mismatched monitor heights),
+  and directional swap (`Meta+Shift+Left/Right/Up/Down`) moves a tile onto an
+  empty adjacent display. `[settings] mouse_follows_focus` supports `false`,
+  `"monitors"` (default: warps cursor to window center on cross-display keyboard
+  focus), and `true`/`"always"`. New tiled windows (after the first 2 s) open
+  on the display in use, wherever their app put them (`placeCreated` moves
+  before sizing: verified across `XG32UCWMG` 100 Hz → `Built-in` 120 Hz that
+  sizing before moving across heterogeneous monitors adds ~25 ms to Ghostty
+  placement — `64–92 ms` vs `40–66 ms` — from double Metal/screen reconfiguration).
+- `settle` unhides any `appHidden` apps whose windows transition to showing,
+  activates a showing app before hiding outgoing ones, moves windows after any
+  change between displays (newly hidden ones park at their new display's corner,
+  floating ones keep their place relative to the display via `carry`), and only
+  passes corner-parked windows to `checkParkedExposure`.
 - A display that leaves puts its workspaces on the main one, numbers kept; when
   it returns they go back, except one the main display is showing by then, or a
   window moved meanwhile. `ctl simulate-display-off/on <id>` (needs `--test`)

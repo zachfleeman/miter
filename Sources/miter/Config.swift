@@ -35,7 +35,9 @@ struct KeyBinding: Sendable {
 struct Config {
     var innerGap = 10.0
     var outerGap = 10.0
+    enum MouseFollowsFocus: String, Equatable, Sendable { case off, monitors, always }
     var focusFollowsMouse = false
+    var mouseFollowsFocus: MouseFollowsFocus = .monitors
     var workspaceCount = 10
     var backAndForth = false      // re-selecting the showing workspace goes back
     var wrapWorkspaces = true
@@ -65,13 +67,17 @@ struct Config {
     /// Menu bar: workspaces 1…N always shown (0: only those with windows).
     var menuBarPersistent = 0
     /// Workspaces are numbered once across displays (`mode = "global"`), each on one display;
-    /// false: every display has its own set (`"per_display"`).
-    var globalWorkspaces = true
+    /// false (default): every display has its own independent 1–N set (`"per_display"`).
+    var globalWorkspaces = false
     /// workspace_rules' `display`: where a workspace opens, in order of preference (global mode).
     var workspaceDisplays: [Int: [String]] = [:]
-    /// Menu bar with shared workspaces and several displays: each display's workspaces as a
-    /// group, all in one row with other displays' underlined, or the display in use's only.
-    enum BarDisplays: String, CaseIterable { case group, underline, focused }
+    /// Menu bar with several displays: each display's workspaces as a group, all in one row with
+    /// other displays' underlined, each display showing only its own in its own menu bar, or the
+    /// display in use's only.
+    enum BarDisplays: String, CaseIterable {
+        case group, underline, focused
+        case perDisplay = "per_display"
+    }
     var menuBarDisplays = BarDisplays.group
     /// [keys] and rules as written, so editors keep fields Miter doesn't use.
     var rawKeys: [(combo: String, value: TOMLValue)] = []
@@ -166,6 +172,17 @@ struct Config {
             switch (section, key) {
             case ("settings", "focus_follows_mouse"):
                 c.focusFollowsMouse = value.bool ?? c.focusFollowsMouse
+            case ("settings", "mouse_follows_focus"):
+                if let b = value.bool {
+                    c.mouseFollowsFocus = b ? .always : .off
+                } else if let s = value.string?.lowercased() {
+                    switch s {
+                    case "off", "false", "none": c.mouseFollowsFocus = .off
+                    case "monitors", "displays", "monitor", "display": c.mouseFollowsFocus = .monitors
+                    case "always", "true", "windows", "window": c.mouseFollowsFocus = .always
+                    default: break
+                    }
+                }
             case ("settings", "hide_in_space"):
                 c.hideInSpace = value.bool ?? c.hideInSpace
             case ("settings", "hide_apps"):
@@ -338,8 +355,11 @@ struct Config {
             case "next_window": return .cycle(forward: true)
             case "prev_window": return .cycle(forward: false)
             case "reload_config": return .reload
-            case "next_workspace": return .stepWorkspace(forward: true, skipEmpty: false)
-            case "prev_workspace": return .stepWorkspace(forward: false, skipEmpty: false)
+            case "next_workspace": return .stepWorkspace(forward: true, skipEmpty: false, onDisplay: false)
+            case "prev_workspace": return .stepWorkspace(forward: false, skipEmpty: false, onDisplay: false)
+            case "next_workspace_on_display": return .stepWorkspace(forward: true, skipEmpty: false, onDisplay: true)
+            case "prev_workspace_on_display": return .stepWorkspace(forward: false, skipEmpty: false, onDisplay: true)
+            case "swap_workspaces_with_display": return .swapWorkspacesWithDisplay(nil, forward: true, wrap: true)
             case "switch_to_last_workspace": return .lastWorkspace
             case "swallow": return .swallow
             case "toggle_stack": return .toggleStack
@@ -367,21 +387,39 @@ struct Config {
         case "move_workspace_to_display":  // "right" or { selector = "right", wrap_around = true }
             return direction(arg.string ?? arg.table?["selector"]?.string)
                 .map { .moveWorkspaceToDisplay($0, wrap: arg.table?["wrap_around"]?.bool ?? false) }
+        case "swap_workspaces_with_display": // "right" | "next" | "prev" or { selector = "right", wrap_around = true }
+            let sel = arg.string ?? arg.table?["selector"]?.string
+            switch sel {
+            case "next": return .swapWorkspacesWithDisplay(nil, forward: true, wrap: true)
+            case "prev", "previous": return .swapWorkspacesWithDisplay(nil, forward: false, wrap: true)
+            default:
+                return direction(sel).map { .swapWorkspacesWithDisplay($0, forward: true, wrap: arg.table?["wrap_around"]?.bool ?? false) }
+            }
         case "move_node": return direction(arg.string).map(Command.swap)
         case "resize_window_by":
             return arg.table?["amount"]?.number.map { Command.resize(pixels: $0, axis: nil, window: nil) }
         case "resize_window_grow": return .resize(pixels: 50, axis: arg.string == "vertical" ? .vertical : .horizontal, window: nil)
         case "resize_window_shrink": return .resize(pixels: -50, axis: arg.string == "vertical" ? .vertical : .horizontal, window: nil)
         case "switch_to_workspace":
-            return clamp(arg.number, 0...99).map { .switchWorkspace($0) }
+            if let n = clamp(arg.number, 0...99) { return .switchWorkspace(n) }
+            guard let t = arg.table, let n = clamp(t["workspace"]?.number, 0...99) else { return nil }
+            return .switchWorkspace(n, display: t["display"]?.string)
         case "move_window_to_workspace":
             if let n = clamp(arg.number, 0...99) { return .moveToWorkspace(n, follow: true) }
             guard let t = arg.table, let n = t["workspace"]?.number else { return nil }
-            return .moveToWorkspace(clamp(n, 0...99) ?? 0, follow: t["follow"]?.bool ?? true)
+            return .moveToWorkspace(clamp(n, 0...99) ?? 0, follow: t["follow"]?.bool ?? true, display: t["display"]?.string)
         case "next_workspace":   // { next_workspace = true } skips empty workspaces
-            return .stepWorkspace(forward: true, skipEmpty: arg.bool ?? false)
+            return .stepWorkspace(forward: true,
+                                  skipEmpty: arg.bool ?? arg.table?["skip_empty"]?.bool ?? false,
+                                  onDisplay: arg.table?["on_display"]?.bool ?? false)
         case "prev_workspace":
-            return .stepWorkspace(forward: false, skipEmpty: arg.bool ?? false)
+            return .stepWorkspace(forward: false,
+                                  skipEmpty: arg.bool ?? arg.table?["skip_empty"]?.bool ?? false,
+                                  onDisplay: arg.table?["on_display"]?.bool ?? false)
+        case "next_workspace_on_display":
+            return .stepWorkspace(forward: true, skipEmpty: arg.bool ?? false, onDisplay: true)
+        case "prev_workspace_on_display":
+            return .stepWorkspace(forward: false, skipEmpty: arg.bool ?? false, onDisplay: true)
         case "new_window":
             // "default_browser" or { app = "…", menu = "File", item = "New Window" }
             if let app = arg.string { return .newWindow(app: app, menu: "File", item: "New Window") }

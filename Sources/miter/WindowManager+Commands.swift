@@ -15,9 +15,11 @@ enum Command: Sendable {
     case closeWindow(WindowID)
     case resize(pixels: Double, axis: Orientation?, window: WindowID?)
     case setFocusFollowsMouse(Bool)
-    case switchWorkspace(Int)                       // 0-based
-    case moveToWorkspace(Int, follow: Bool)
-    case stepWorkspace(forward: Bool, skipEmpty: Bool)
+    case setMouseFollowsFocus(Config.MouseFollowsFocus)
+    case switchWorkspace(Int, display: String? = nil)       // 0-based
+    case switchWorkspaceOnDisplay(CGDirectDisplayID, Int)   // menu bar click on a specific display
+    case moveToWorkspace(Int, follow: Bool, display: String? = nil)
+    case stepWorkspace(forward: Bool, skipEmpty: Bool, onDisplay: Bool = false)
     case lastWorkspace
     case setAnimate(Bool)
     case focusWindow(WindowID)
@@ -29,6 +31,7 @@ enum Command: Sendable {
     case focusDisplayIndex(Int)                     // 0: the main display, then left to right
     case moveToDisplay(Direction)                   // the focused window, to that display's workspace
     case moveWorkspaceToDisplay(Direction, wrap: Bool)
+    case swapWorkspacesWithDisplay(Direction?, forward: Bool, wrap: Bool)
     case simulateDisplay(UInt32, on: Bool)          // tests: a display drops out and returns
     case cycleLayout
     case setLayout(LayoutMode)
@@ -87,6 +90,10 @@ enum Command: Sendable {
         case "wsdisplay":   // wsdisplay <direction> [wrap]
             guard let d = dir(1) else { return nil }
             self = .moveWorkspaceToDisplay(d, wrap: p.count > 2 && p[2] == "wrap")
+        case "swapws":      // swapws [left|right|up|down|next|prev] [wrap]
+            if p.count <= 1 || p[1] == "next" { self = .swapWorkspacesWithDisplay(nil, forward: true, wrap: true) }
+            else if p[1] == "prev" || p[1] == "previous" { self = .swapWorkspacesWithDisplay(nil, forward: false, wrap: true) }
+            else { guard let d = dir(1) else { return nil }; self = .swapWorkspacesWithDisplay(d, forward: true, wrap: p.count > 2 && p[2] == "wrap") }
         case "simulate-display-off", "simulate-display-on":
             guard p.count > 1, let id = UInt32(p[1]) else { return nil }
             self = .simulateDisplay(id, on: head.hasSuffix("on"))
@@ -113,13 +120,27 @@ enum Command: Sendable {
             let wid = p.count > 3 ? WindowID(p[3]) : nil
             self = .resize(pixels: px, axis: axis, window: wid)
         case "ffm": self = .setFocusFollowsMouse(p.count > 1 && p[1] == "on")
-        case "workspace":   // workspace <1-10>
-            guard p.count > 1, let n = Int(p[1]) else { return nil }; self = .switchWorkspace(n - 1)
-        case "move":        // move <1-10> [nofollow]
+        case "mff":
+            switch p.count > 1 ? p[1].lowercased() : "" {
+            case "on", "always", "true": self = .setMouseFollowsFocus(.always)
+            case "monitors", "displays": self = .setMouseFollowsFocus(.monitors)
+            default: self = .setMouseFollowsFocus(.off)
+            }
+        case "workspace":   // workspace <1-10> [display]
             guard p.count > 1, let n = Int(p[1]) else { return nil }
-            self = .moveToWorkspace(n - 1, follow: !(p.count > 2 && p[2] == "nofollow"))
-        case "nextws": self = .stepWorkspace(forward: true, skipEmpty: p.count > 1 && p[1] == "skip")
-        case "prevws": self = .stepWorkspace(forward: false, skipEmpty: p.count > 1 && p[1] == "skip")
+            self = .switchWorkspace(n - 1, display: p.count > 2 ? p[2] : nil)
+        case "move":        // move <1-10> [nofollow] [display]
+            guard p.count > 1, let n = Int(p[1]) else { return nil }
+            let rest = Array(p.dropFirst(2))
+            let follow = !rest.contains("nofollow")
+            let disp = rest.first { $0 != "nofollow" }
+            self = .moveToWorkspace(n - 1, follow: follow, display: disp)
+        case "nextws":
+            let flags = Set(p.dropFirst())
+            self = .stepWorkspace(forward: true, skipEmpty: flags.contains("skip"), onDisplay: flags.contains("display"))
+        case "prevws":
+            let flags = Set(p.dropFirst())
+            self = .stepWorkspace(forward: false, skipEmpty: flags.contains("skip"), onDisplay: flags.contains("display"))
         case "lastws": self = .lastWorkspace
         case "animate": self = .setAnimate(p.count > 1 && p[1] == "on")
         case "next": self = .cycle(forward: true)
@@ -219,14 +240,27 @@ extension WindowManager {
         return others.filter { ahead($0) < 0 }.min { ahead($0) < ahead($1) }?.id
     }
 
-    /// Focus goes to display `d`: its remembered window, or the display itself if it shows nothing
-    /// (the pointer moves there; commands and new windows go there).
+    /// Focus goes to display `d`: when crossing directionally (`edgeFrom`), the window nearest the
+    /// entry edge; otherwise its remembered window, or the display itself if empty (pointer warps
+    /// there so commands and new windows go there).
     @discardableResult
-    func focusDisplayContent(_ d: CGDirectDisplayID, prefer: WindowID? = nil) -> String {
+    func focusDisplayContent(_ d: CGDirectDisplayID, prefer: WindowID? = nil, edgeFrom dir: Direction? = nil) -> String {
         guard let set = spaces[d], let disp = displays.first(where: { $0.id == d }) else { return "(gone)" }
         let here = { (w: WindowID) -> Bool in self.windows[w].map { $0.display == d && $0.workspace == set.active } ?? false }
         let floatingHere = windows.first { $0.value.display == d && $0.value.workspace == set.active && $0.value.floating }?.key
-        if let w = prefer.flatMap({ here($0) ? $0 : nil }) ?? set.lastFocused[set.active].flatMap({ here($0) ? $0 : nil })
+        var edgePick: WindowID? = nil
+        if let dir, prefer == nil {
+            let candidates = frontFrames().merging(readFloating()) { tile, _ in tile }.filter { here($0.key) }
+            switch dir {
+            case .right: edgePick = candidates.min { $0.value.midX < $1.value.midX }?.key
+            case .left:  edgePick = candidates.max { $0.value.midX < $1.value.midX }?.key
+            case .down:  edgePick = candidates.min { $0.value.midY < $1.value.midY }?.key
+            case .up:    edgePick = candidates.max { $0.value.midY < $1.value.midY }?.key
+            }
+        }
+        if let w = prefer.flatMap({ here($0) ? $0 : nil })
+            ?? edgePick
+            ?? set.lastFocused[set.active].flatMap({ here($0) ? $0 : nil })
             ?? set.activeTree.windowIDs.first ?? floatingHere {
             focus(w)
             return "→ \(w) \(name(w))"
@@ -238,6 +272,40 @@ extension WindowManager {
         focusDesktop()
         refreshBar()
         return "(empty)"
+    }
+
+    func handleFocus(_ dir: Direction) -> String {
+        if focused == nil {
+            guard let current = commandDisplay(),
+                  let targetDisplay = display(dir, from: current, wrap: false) else { return "focus \(dir): nothing" }
+            return "focus \(dir) → display \(targetDisplay) " + focusDisplayContent(targetDisplay, edgeFrom: dir)
+        }
+        if let target = neighbor(dir) {
+            focus(target)
+            return "focus \(dir) → \(target) \(name(target))"
+        }
+        guard let current = (focused.flatMap { windows[$0]?.display }) ?? commandDisplay(),
+              let targetDisplay = display(dir, from: current, wrap: false) else { return "focus \(dir): nothing" }
+        return "focus \(dir) → display \(targetDisplay) " + focusDisplayContent(targetDisplay, edgeFrom: dir)
+    }
+
+    /// Warps the pointer to the center of the newly focused window when `mouse_follows_focus`
+    /// requests it (skipped on menu-bar clicks so clicking workspace buttons doesn't yank the cursor).
+    func warpCursorIfNeeded(prevFocused: WindowID?, prevDisplay: CGDirectDisplayID?, source: String) {
+        guard config.mouseFollowsFocus != .off, source != "menu bar" else { return }
+        guard let f = focused else { return }     // empty displays already warped in `focusDisplayContent`
+        let newDisplay = commandDisplay()
+        let changedDisplay = newDisplay != nil && newDisplay != prevDisplay
+        let changedWindow = f != prevFocused
+        let shouldWarp = config.mouseFollowsFocus == .always
+            ? (changedWindow || changedDisplay)
+            : changedDisplay
+        guard shouldWarp else { return }
+        let rect = restingFrame(f) ?? shown[f] ?? SkyLight.bounds(f).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+        guard let r = rect else { return }
+        suppressFollowUntil = max(suppressFollowUntil, nowNS() + 250_000_000)
+        mouseRejected = nil
+        CGWarpMouseCursorPosition(CGPoint(x: r.midX, y: r.midY))
     }
 
 
@@ -470,12 +538,12 @@ extension WindowManager {
         }
         let t0 = nowNS()
         commandAt = t0
+        let prevFocused = focused
+        let prevDisplay = commandDisplay()
         var what = ""
         switch command {
         case .focus(let dir):
-            guard let target = neighbor(dir) else { what = "focus \(dir): nothing"; break }
-            focus(target)
-            what = "focus \(dir) → \(target) \(name(target))"
+            what = handleFocus(dir)
 
         case .swap(let dir):
             what = handleSwap(dir)
@@ -526,16 +594,40 @@ extension WindowManager {
             focus(wid)
             what = "focus → \(wid) \(name(wid))"
 
-        case .switchWorkspace(let i):
+        case .switchWorkspace(let i, let displaySpec):
+            if let displaySpec {
+                guard let from = commandDisplay(), let target = resolveDisplay(displaySpec, from: from) else {
+                    what = "workspace \(i + 1) on \(displaySpec): no display"; break
+                }
+                what = switchWorkspace(target, to: i)
+                break
+            }
             if global { what = switchGlobal(to: i); break }
             guard let d = commandDisplay() else { break }
             what = switchWorkspace(d, to: i)
 
-        case .moveToWorkspace(let j, let follow):
+        case .switchWorkspaceOnDisplay(let d, let i):
+            if global {
+                if workspaceMap().home(i) != nil { what = switchGlobal(to: i) }
+                else { what = switchWorkspace(d, to: i) }
+            } else {
+                what = switchWorkspace(d, to: i)
+            }
+
+        case .moveToWorkspace(let j, let follow, let displaySpec):
+            if let displaySpec {
+                guard let f = focused, let m = windows[f],
+                      let target = resolveDisplay(displaySpec, from: m.display) else {
+                    what = "move to workspace \(j + 1) on \(displaySpec): none"; break
+                }
+                what = moveWindow(f, to: target, workspace: j, follow: follow)
+                break
+            }
             what = global ? moveFocusedGlobal(to: j, follow: follow) : moveFocused(to: j, follow: follow)
 
-        case .stepWorkspace(let forward, let skipEmpty) where global:
-            what = stepGlobal(forward: forward, skipEmpty: skipEmpty)
+        case .stepWorkspace(let forward, let skipEmpty, let onDisplay) where global:
+            what = onDisplay ? stepOnDisplay(forward: forward, skipEmpty: skipEmpty)
+                             : stepGlobal(forward: forward, skipEmpty: skipEmpty)
 
         case .lastWorkspace where global:
             guard let p = globalPrevious else { what = "last workspace: none"; break }
@@ -556,12 +648,15 @@ extension WindowManager {
         case .moveWorkspaceToDisplay(let dir, let wrap):
             what = handleMoveWorkspaceToDisplay(dir, wrap: wrap)
 
+        case .swapWorkspacesWithDisplay(let dir, let forward, let wrap):
+            what = handleSwapWorkspacesWithDisplay(dir, forward: forward, wrap: wrap)
+
         case .simulateDisplay(let id, let on):
             if on { WindowManager.simulatedOff.remove(id) } else { WindowManager.simulatedOff.insert(id) }
             displaysChanged()
             what = "display \(id) \(on ? "back" : "taken away") (simulated)"
 
-        case .stepWorkspace(let forward, let skipEmpty):
+        case .stepWorkspace(let forward, let skipEmpty, _):
             guard let d = commandDisplay(), let set = spaces[d],
                   let i = set.step(forward: forward, skipEmpty: skipEmpty, wrap: config.wrapWorkspaces) else {
                 what = "\(forward ? "next" : "previous") workspace: none"; break
@@ -575,6 +670,10 @@ extension WindowManager {
         case .setFocusFollowsMouse(let on):
             config.focusFollowsMouse = on
             what = "focus follows mouse \(on ? "on" : "off")"
+
+        case .setMouseFollowsFocus(let mode):
+            config.mouseFollowsFocus = mode
+            what = "mouse follows focus \(mode.rawValue)"
 
         case .cycle(let forward):
             guard let f = focused, let m = windows[f], let ids = trees[m.display]?.windowIDs,
@@ -682,18 +781,25 @@ extension WindowManager {
         case .quit:
             restoreAndExit()
         }
+        warpCursorIfNeeded(prevFocused: prevFocused, prevDisplay: prevDisplay, source: source)
         applyBorder()          // with the key press, not behind the events the command causes
         log(String(format: "%@  [%@%.0f µs hot path]", what, source.isEmpty ? "" : source + ", ", Double(nowNS() - t0) / 1e3))
         return what
     }
 
     func handleSwap(_ dir: Direction) -> String {
-        guard let f = focused, let fm = windows[f], !fm.floating,
-              let target = neighbor(dir), let tm = windows[target], !tm.floating else { return "swap: nothing" }
-        swapTiles(f, target)
-        focusedDisplay = tm.display
-        layout([fm.display, tm.display])
-        return "swap \(dir) \(f)↔\(target)"
+        guard let f = focused, let fm = windows[f], !fm.floating else { return "swap: nothing" }
+        if let target = neighbor(dir), let tm = windows[target], !tm.floating {
+            swapTiles(f, target)
+            focusedDisplay = tm.display
+            layout([fm.display, tm.display])
+            return "swap \(dir) \(f)↔\(target)"
+        }
+        // Omarchy/Hyprland: moving a window past the display edge into an empty adjacent display.
+        if let t = display(dir, from: fm.display, wrap: false), trees[t]?.isEmpty == true {
+            return handleMoveToDisplay(dir)
+        }
+        return "swap: nothing"
     }
 
     func handleToggleFloat() -> String {
@@ -992,7 +1098,7 @@ extension WindowManager {
         if screenAsleep || locked { p("screen: \(locked ? "locked" : "asleep")\(trustedAt == nil ? " since start: the saved layout is held" : "")") }
         else if trustedAt == nil { p("screen: a fullscreen app's Space has been showing since start: the saved layout is held") }
         let c = config
-        p("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), "
+        p("config: \(c.file)  focus follows mouse \(c.focusFollowsMouse), mouse follows focus \(c.mouseFollowsFocus.rawValue), "
             + "animate \(c.animate) \(c.animationDuration) s, border \(c.border ? "\(c.borderWidth)/\(c.borderRadius.map { "\($0)" } ?? "auto")" : "off"), "
             + "gaps \(c.innerGap)/\(c.outerGap), stack offset \(c.stackOffset), workspaces \(c.workspaceCount), hot reload \(c.hotReload), "
             + "colors \(c.borderColors.map(\.hex).joined(separator: ",")) at \(c.borderAngle)°, curve \(c.animationCurveName), master \(c.masterRatio), "

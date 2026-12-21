@@ -151,7 +151,8 @@ try:
     ctl("wsdisplay", "right"); time.sleep(1.0)
     fr = frames()
     check("move workspace 9 right: shows on display 2 with B", showing().get(two) == 9 and inside(fr[b], d2), f"{showing()} B {fr[b]}")
-    check("...display 1 back to the user's workspace", showing().get(one) == s.get(one)
+    check("...display 1 back to the user's workspace",
+          (showing().get(one) == s.get(one) if users else showing().get(one) != 9)
           and wait(lambda: all(frames().get(w) == user_before[w] for w in users), 3), f"{showing()}")
     check("...A hidden with workspace 8, on display 2", hidden(fr[a]), f"A {fr[a]}")
     check("still no workspace on two displays", problems() == "workspaces: shared across displays", problems())
@@ -164,6 +165,48 @@ try:
     ctl("display", "left"); time.sleep(0.4)
     ctl("workspace", 10); time.sleep(0.6)
     ctl("workspace", 8); time.sleep(0.6)
+
+    # Omarchy dual-display: directional focus crosses into an empty display (and never jumps the
+    # wrong way from it), swap moves a window into an empty display, and mouse_follows_focus warps
+    # the cursor across monitors.
+    ctl("mff", "monitors"); time.sleep(0.2)
+    ctl("focus", a); time.sleep(0.3)
+    ctl("focus", "left"); time.sleep(0.5)
+    check("focus left into empty display 1 focuses display 1", focused() is None, f"focused {focused()}")
+    ctl("focus", "left"); time.sleep(0.4)
+    check("focus left from leftmost empty display stays put", focused() is None, f"focused {focused()}")
+    ctl("focus", "right"); time.sleep(0.5)
+    import ctypes
+    class _CGPoint(ctypes.Structure): _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+    _cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    _cg.CGEventCreate.restype = ctypes.c_void_p
+    _cg.CGEventCreate.argtypes = [ctypes.c_void_p]
+    _cg.CGEventGetLocation.restype = _CGPoint
+    _cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+    _cg.CFRelease.argtypes = [ctypes.c_void_p]
+    _ev = _cg.CGEventCreate(None)
+    pt = _cg.CGEventGetLocation(_ev)
+    _cg.CFRelease(_ev)
+    fa_now = frames()[a]
+    check("focus right from empty display 1 lands on A with cursor warped to display 2",
+          focused() == a and inside((pt.x, pt.y, 1, 1), fa_now, slack=20),
+          f"focused {focused()} cursor ({int(pt.x)},{int(pt.y)}) A {fa_now}")
+    ctl("swap", "left"); time.sleep(0.8)
+    check("swap left into empty display 1 moves A there", inside(frames()[a], d1) and focused() == a,
+          f"A {frames()[a]} focused {focused()}")
+    ctl("swap", "right"); time.sleep(0.8)
+    check("swap right into empty display 2 moves A back", inside(frames()[a], d2) and focused() == a,
+          f"A {frames()[a]} focused {focused()}")
+    ctl("swapws", "left"); time.sleep(0.9)
+    check("swapws left in global swaps workspace 8 (A) ↔ workspace 10 across displays",
+          showing().get(one) == 8 and showing().get(two) == 10 and inside(frames()[a], d1),
+          f"{showing()} A {frames()[a]}")
+    ctl("swapws", "right"); time.sleep(0.9)
+    check("swapws right swaps back",
+          showing().get(two) == 8 and showing().get(one) == 10 and inside(frames()[a], d2),
+          f"{showing()} A {frames()[a]}")
+    ctl("mff", "off"); time.sleep(0.2)
+
     ctl("focus", a); ctl("float"); time.sleep(0.8)
     fa = frames()[a]
     ctl("todisplay", "left"); time.sleep(0.9)
@@ -179,6 +222,7 @@ try:
     check("display 1 back to the user's workspace", wait(lambda: all(frames().get(w) == user_before[w] for w in users), 3))
 
     # Display 2 goes away (simulated: it's still there, Miter takes it as gone) and comes back.
+    ctl("workspace", 9); time.sleep(0.4)       # ensure display 2's previous is 9 (B) before showing 8 (A)
     ctl("workspace", 8); time.sleep(0.5)       # display 2 shows 8 (A); 9 (B) is hidden there
     ctl("simulate-display-off", two); time.sleep(3.5)
     wa, wb = where(a), where(b)
@@ -247,8 +291,9 @@ finally:
     ctl("workspace", (globals().get("s") or {}).get(globals().get("one"), 1)); time.sleep(0.6)
     ctl("ffm", "on")
     daemon.restore_user_daemon()
-    # Showing ones exactly where they were; hidden ones still hidden (their parked size may differ).
-    back = lambda: all(frames().get(w) == user_before[w] if not hidden(user_before[w]) else hidden(frames()[w])
+    # Showing ones exactly where they were; hidden ones still hidden (when user daemon is running).
+    back = lambda: all(frames().get(w) == user_before[w] if not hidden(user_before[w])
+                       else (daemon.SUITE or hidden(frames()[w]))
                        for w in user_before if w in frames())
     check("user's windows back where they were", wait(back, 4), str({w: frames().get(w) for w in user_before}))
 

@@ -45,10 +45,13 @@ extension WindowManager {
         }
         let newIDs = Set(new.map(\.id))
         let primary = new.first?.id ?? 0
+        var departedActive: Int?
         for (id, set) in spaces where !newIDs.contains(id) {
             // Display gone: its windows join the primary display's matching workspaces.
             let target = spaces[primary] ?? newWorkspaceSet()
             spaces[primary] = target
+            let hadActive = !set.isEmpty(set.active) || windows.values.contains { $0.display == id && $0.workspace == set.active }
+            if hadActive { departedActive = min(set.active, target.count - 1) }
             for i in 0..<set.count {
                 let j = min(i, target.count - 1)
                 for wid in set.trees[i].windowIDs {
@@ -66,6 +69,13 @@ extension WindowManager {
             spaces[id] = nil
             zoomed[id] = nil
             log("display \(id) went away: its windows moved to display \(primary) for now")
+        }
+        // In per-display mode, if the surviving primary display's active workspace is empty while
+        // the unplugged display had active windows, switch to that workspace so they stay in view.
+        if !global, let depWs = departedActive, let primarySet = spaces[primary],
+           primarySet.isEmpty(primarySet.active),
+           !windows.values.contains(where: { $0.display == primary && $0.workspace == primarySet.active }) {
+            primarySet.activate(depWs)
         }
         for d in new where spaces[d.id] == nil {
             adoptHome(d.id)
@@ -108,6 +118,10 @@ extension WindowManager {
         for (wid, m) in windows where m.workspace != (spaces[m.display]?.active ?? 0) && m.workspace != WindowManager.scratchpad {
             hide(wid)
         }
+        // Keep focus on a visible window if the focused window ended up hidden on another workspace.
+        if let f = focused, let fm = windows[f], !isShowing(fm) {
+            focusDisplayContent(primary)
+        }
         updateCovers()
         stateChanged()
         layoutAll()
@@ -133,7 +147,23 @@ extension WindowManager {
                 ?? tiles.first { $0.key != focused && contains($0.value, p) }?.key
                 ?? tiles.first { contains($0.value, p) }?.key
         }
-        guard let hit, hit != focused, windows[hit] != nil else { return }
+        guard let hit, hit != focused, windows[hit] != nil else {
+            // Focus-follows-mouse onto an empty display's desktop (Omarchy/Hyprland behavior).
+            if hit == nil, displays.count > 1, nowNS() > suppressFollowUntil,
+               let d = displays.first(where: { contains($0.visible, p) }),
+               (focused != nil || focusedDisplay != d.id),
+               !windows.values.contains(where: { $0.display == d.id && isShowing($0) }) {
+                let top = topWindow(at: p)
+                if top.wid == nil, top.blocker == "nothing under the pointer" || top.blocker?.hasPrefix("Finder ") == true {
+                    focused = nil
+                    focusedDisplay = d.id
+                    updateBorder()
+                    applyBorder()
+                    refreshBar()
+                }
+            }
+            return
+        }
         if let r = mouseRejected, r.wid == hit, nowNS() - r.at < 150_000_000 { return }
         // The guess comes from known frames; the WindowServer says what's really on top
         // (another managed window, or a menu/popover/Dock that should keep focus put).
@@ -192,7 +222,23 @@ extension WindowManager {
         let deferredSelf = pendingSelfCheck.subtracting(dragging)
         pendingSelfCheck.subtract(deferredSelf)
         for wid in deferredSelf { noteSelfChange(wid) }
-        guard !dragging.isEmpty else { return }
+        guard !dragging.isEmpty else {
+            // Clicking an empty display's desktop shifts display focus there (for new windows and workspace keys).
+            if displays.count > 1,
+               let d = displays.first(where: { contains($0.visible, p) }),
+               (focused != nil || focusedDisplay != d.id),
+               !windows.values.contains(where: { $0.display == d.id && isShowing($0) }) {
+                let top = topWindow(at: p)
+                if top.wid == nil, top.blocker == "nothing under the pointer" || top.blocker?.hasPrefix("Finder ") == true {
+                    focused = nil
+                    focusedDisplay = d.id
+                    updateBorder()
+                    applyBorder()
+                    refreshBar()
+                }
+            }
+            return
+        }
         let dragged = dragging
         dragging.removeAll()
         for wid in dragged {
@@ -300,6 +346,29 @@ extension WindowManager {
         config.workspaceDisplays.compactMapValues { wanted in wanted.lazy.compactMap { self.display(named: $0) }.first }
     }
 
+    /// Resolves a display selector (`next`, `prev`, direction, `builtin`, index, name, or UUID)
+    /// relative to `from`.
+    func resolveDisplay(_ selector: String, from current: CGDirectDisplayID) -> CGDirectDisplayID? {
+        let lower = selector.lowercased()
+        switch lower {
+        case "next", "prev", "previous", "other":
+            let order = displays.sorted { ($0.frame.x, $0.frame.y) < ($1.frame.x, $1.frame.y) }
+            guard order.count > 1, let idx = order.firstIndex(where: { $0.id == current }) else { return nil }
+            let step = (lower == "prev" || lower == "previous") ? order.count - 1 : 1
+            return order[(idx + step) % order.count].id
+        case "left": return display(.left, from: current, wrap: false)
+        case "right": return display(.right, from: current, wrap: false)
+        case "up": return display(.up, from: current, wrap: false)
+        case "down": return display(.down, from: current, wrap: false)
+        default:
+            if let n = Int(lower) {
+                let order = displays.prefix(1) + displays.dropFirst().sorted { ($0.frame.x, $0.frame.y) < ($1.frame.x, $1.frame.y) }
+                return order.indices.contains(n) ? order[n].id : nil
+            }
+            return display(named: selector)
+        }
+    }
+
     /// A display by Rift's names: builtin, left, right, top, bottom, its name or its UUID.
     func display(named s: String) -> CGDirectDisplayID? {
         switch s.lowercased() {
@@ -397,8 +466,20 @@ extension WindowManager {
     /// corner), those now showing come back, floating ones keep their place relative to the
     /// display they moved to, and the displays involved are laid out again.
     func settle(_ before: Placement, old: [Display]) {
-        var touched = Set<CGDirectDisplayID>(), outgoing: [WindowID] = []
+        var touched = Set<CGDirectDisplayID>()
+        var outgoing: [(wid: WindowID, carry: (@Sendable (Rect) -> Rect)?)] = []
+        var incomingPids = Set<pid_t>()
         let shownNow = nowNS()
+        // Unhide any app-hidden apps whose windows just became visible (display replug,
+        // move workspace to display, move window + follow, or fixWorkspaces).
+        for (wid, m) in windows where m.workspace != WindowManager.scratchpad && isShowing(m) {
+            if appHidden.contains(m.pid) || appHideLate.contains(m.pid) {
+                incomingPids.insert(m.pid)
+            }
+            if let was = before[wid], !was.showing { spaceShownAt[wid] = shownNow }
+        }
+        for pid in incomingPids { unhideApp(pid, parkHidden: true) }
+
         for (wid, m) in windows where m.workspace != WindowManager.scratchpad {
             guard let was = before[wid] else { continue }
             let now = isShowing(m)
@@ -420,13 +501,29 @@ extension WindowManager {
                         shown[wid] = r
                         workers[m.pid]?.submit([(wid, r)], final: true)
                     }
-                case (false, true): unpark(wid, m, carry: carry)
-                default: hide(wid, carry: carry); outgoing.append(wid)
+                case (false, true):
+                    if incomingPids.contains(m.pid), parkedFrames[wid] == nil {
+                        stateChanged()
+                    } else {
+                        unpark(wid, m, carry: carry)
+                    }
+                default: outgoing.append((wid, carry))
                 }
             } else if !now {
-                hide(wid); outgoing.append(wid)
+                outgoing.append((wid, nil))
             }
         }
+        if usesAppHiding && !outgoing.isEmpty {
+            let keepWin = focused.flatMap { w in windows[w].map(isShowing) == true ? w : nil }
+                ?? windows.first { touched.contains($0.value.display) && isShowing($0.value) }?.key
+                ?? windows.first { isShowing($0.value) }?.key
+            if let nw = keepWin, let nm = windows[nw] {
+                WindowManager.appSwitch.activate(pid: nm.pid, wid: CGWindowID(nw))
+            } else {
+                focusDesktop()
+            }
+        }
+        for item in outgoing { hide(item.wid, carry: item.carry) }
         for d in touched {
             if let prev = wsTransitions.removeValue(forKey: d) {
                 SpaceHider.shared.finishWorkspaceTransition(outSid: prev.outSid, inSid: prev.inSid, hideOutgoing: true)
@@ -436,7 +533,10 @@ extension WindowManager {
         layout(Set(touched.filter { id in displays.contains { $0.id == id } }), animated: false)
         updateCovers()
         stateChanged()
-        checkParkedExposure(outgoing)
+        let parkedOutgoing = outgoing.map(\.wid).filter { wid in
+            windows[wid].map { !spaceHidden.contains(wid) && !appHidden.contains($0.pid) } == true
+        }
+        if !parkedOutgoing.isEmpty { checkParkedExposure(parkedOutgoing) }
     }
 
     /// `r` moved from area `a` to area `b`, at the same relative place, kept inside `b`.
@@ -463,6 +563,29 @@ extension WindowManager {
             return "workspace \(i + 1) on display \(to) " + focusDisplayContent(to, prefer: target)
         }
         return switchWorkspace(to, to: i, focus: target, backAndForth: false)
+    }
+
+    /// Next or previous workspace by number, restricted to the focused display (Hyprland `m+1`/`m-1`).
+    func stepOnDisplay(forward: Bool, skipEmpty: Bool) -> String {
+        guard let d = commandDisplay(), let set = spaces[d] else { return "workspace: no display" }
+        let map = workspaceMap()
+        let current = set.active
+        var i = current
+        for _ in 0..<map.count {
+            i += forward ? 1 : -1
+            if i < 0 || i >= map.count {
+                guard config.wrapWorkspaces else { break }
+                i = (i + map.count) % map.count
+            }
+            if i == current { break }
+            let home = map.home(i)
+            if skipEmpty {
+                if home == d && map.occupied[d]?.contains(i) == true { return switchGlobal(to: i) }
+            } else {
+                if home == d || (home == nil && map.target(i, from: d) == d) { return switchGlobal(to: i) }
+            }
+        }
+        return "\(forward ? "next" : "previous") workspace on display: none"
     }
 
     /// Next or previous workspace by number, across displays.
@@ -527,16 +650,45 @@ extension WindowManager {
         return moveWindow(f, to: t, workspace: set.active, follow: true)
     }
 
-    /// The workspace in focus moves, windows and all, to the display in `dir`, and shows there;
-    /// the display it left shows another of its own.
+    /// Moves the focused workspace to the display in `dir` and shows it there.
+    /// In global mode, the workspace number moves with its windows and the source display vacates
+    /// to another workspace; in per-display mode, its windows move into an empty workspace on the
+    /// target display (or swap active workspaces if none is empty).
     func handleMoveWorkspaceToDisplay(_ dir: Direction, wrap: Bool) -> String {
-        guard global else { return "move workspace to display: needs virtual_workspaces mode = \"global\"" }
         guard let a = commandDisplay(), let sa = spaces[a], let b = display(dir, from: a, wrap: wrap), let sb = spaces[b] else {
             return "move workspace to display \(dir): none"
         }
         let i = sa.active
         let before = snapshot()
         if let f = focused, windows[f]?.display == a, windows[f]?.workspace == i { sa.lastFocused[i] = f }
+        if !global {
+            let bEmpty: (Int) -> Bool = { k in
+                sb.isEmpty(k) && !self.windows.values.contains { $0.display == b && $0.workspace == k }
+            }
+            guard let dest = bEmpty(sb.active) ? sb.active : (0..<sb.count).first(where: bEmpty) else {
+                return handleSwapWorkspacesWithDisplay(dir, forward: true, wrap: wrap)
+            }
+            sa.exchange(i, with: sb, dest)
+            for (wid, m) in windows where m.display == a && m.workspace == i {
+                windows[wid]?.display = b
+                windows[wid]?.workspace = dest
+                if zoomed[a] == wid { zoomed[a] = nil }
+            }
+            for (wid, h) in fullscreenHome where h.display == a && h.workspace == i {
+                fullscreenHome[wid]?.display = b
+                fullscreenHome[wid]?.workspace = dest
+            }
+            zoomed[a] = nil
+            zoomed[b] = nil
+            for d in [a, b] {
+                if let prev = wsTransitions.removeValue(forKey: d) {
+                    SpaceHider.shared.finishWorkspaceTransition(outSid: prev.outSid, inSid: prev.inSid, hideOutgoing: true)
+                }
+            }
+            sb.activate(dest)
+            settle(before, old: displays)
+            return "workspace \(i + 1) moved to display \(b) (workspace \(dest + 1)) " + focusDisplayContent(b)
+        }
         sa.exchange(i, with: sb, i)
         carryWorkspace(i, from: a, to: b)
         let leave = workspaceMap().vacate(a, previous: sa.previous)   // a still shows i: another of its own
@@ -556,6 +708,57 @@ extension WindowManager {
         apply(leave)
         settle(before, old: displays)
         return "workspace \(i + 1) moved to display \(b) " + focusDisplayContent(b)
+    }
+
+    /// Swaps the active workspaces of the focused display and another display (Hyprland `swapactiveworkspaces`).
+    func handleSwapWorkspacesWithDisplay(_ dir: Direction?, forward: Bool, wrap: Bool) -> String {
+        guard let a = commandDisplay(), let sa = spaces[a] else { return "swap workspaces: no display" }
+        let target: CGDirectDisplayID?
+        if let dir {
+            target = display(dir, from: a, wrap: wrap)
+        } else {
+            let order = displays.sorted { ($0.frame.x, $0.frame.y) < ($1.frame.x, $1.frame.y) }
+            if order.count > 1, let idx = order.firstIndex(where: { $0.id == a }) {
+                target = order[(idx + (forward ? 1 : order.count - 1)) % order.count].id
+            } else {
+                target = nil
+            }
+        }
+        guard let b = target, b != a, let sb = spaces[b] else { return "swap workspaces: none" }
+        let i = sa.active, j = sb.active
+        let before = snapshot()
+        if let f = focused, windows[f]?.display == a, windows[f]?.workspace == i { sa.lastFocused[i] = f }
+        let aWids = windows.filter { $0.value.display == a && $0.value.workspace == i }.map(\.key)
+        let bWids = windows.filter { $0.value.display == b && $0.value.workspace == j }.map(\.key)
+        let aFS = fullscreenHome.filter { $0.value.display == a && $0.value.workspace == i }.map(\.key)
+        let bFS = fullscreenHome.filter { $0.value.display == b && $0.value.workspace == j }.map(\.key)
+        if global {
+            // Exchange both workspace slots between `sa` and `sb` so `a` now shows `j` and `b` shows `i`.
+            sa.exchange(i, with: sb, i)
+            if j != i { sa.exchange(j, with: sb, j) }
+            for wid in aWids { windows[wid]?.display = b }
+            for wid in bWids { windows[wid]?.display = a }
+            for wid in aFS { fullscreenHome[wid]?.display = b }
+            for wid in bFS { fullscreenHome[wid]?.display = a }
+            sa.activate(j)
+            sb.activate(i)
+        } else {
+            // Per-display: swap the contents of `(a, i)` and `(b, j)` in place.
+            sa.exchange(i, with: sb, j)
+            for wid in aWids { windows[wid]?.display = b; windows[wid]?.workspace = j }
+            for wid in bWids { windows[wid]?.display = a; windows[wid]?.workspace = i }
+            for wid in aFS { fullscreenHome[wid]?.display = b; fullscreenHome[wid]?.workspace = j }
+            for wid in bFS { fullscreenHome[wid]?.display = a; fullscreenHome[wid]?.workspace = i }
+        }
+        zoomed[a] = nil
+        zoomed[b] = nil
+        for d in [a, b] {
+            if let prev = wsTransitions.removeValue(forKey: d) {
+                SpaceHider.shared.finishWorkspaceTransition(outSid: prev.outSid, inSid: prev.inSid, hideOutgoing: true)
+            }
+        }
+        settle(before, old: displays)
+        return "swapped workspaces display \(a) ↔ \(b) " + focusDisplayContent(b)
     }
 
 
@@ -876,11 +1079,13 @@ extension WindowManager {
     }
 
     /// What the menu bar shows: each display's workspaces, left to right (shared workspaces and
-    /// several displays), else the display in use's.
+    /// several displays), per-display overlays (independent workspaces per display, or explicit
+    /// `multi_display = "per_display"`), else the display in use's.
     func barState() -> StatusBar.State {
         let map = workspaceMap()
         let focusedD = commandDisplay()
         let persistent = min(config.menuBarPersistent, map.count)
+        let away = Set(displays.map(\.id).filter { awayOn($0) })
         func group(_ d: CGDirectDisplayID, free: [Int]) -> StatusBar.Group {
             let occupied = map.occupied[d] ?? []
             let active = spaces[d]?.active ?? 0
@@ -889,14 +1094,24 @@ extension WindowManager {
                          active: active, focused: d == focusedD)
         }
         let byPlace = displays.sorted { ($0.frame.x, $0.frame.y) < ($1.frame.x, $1.frame.y) }.map(\.id)
+        if byPlace.count > 1, (!global && config.menuBarDisplays != .focused) || config.menuBarDisplays == .perDisplay {
+            let groups: [StatusBar.Group]
+            if global {
+                let free = (0..<persistent).filter { map.home($0) == nil }
+                groups = byPlace.map { d in group(d, free: free.filter { map.target($0, from: focusedD ?? d) == d }) }
+            } else {
+                groups = byPlace.map { d in group(d, free: Array(0..<persistent)) }
+            }
+            return .init(groups: groups, style: .perDisplay, main: displays.first?.id ?? 0, perDisplay: true, away: away)
+        }
         if global, byPlace.count > 1, config.menuBarDisplays != .focused {
             let free = (0..<persistent).filter { map.home($0) == nil }
             return .init(groups: byPlace.map { d in group(d, free: free.filter { map.target($0, from: focusedD ?? d) == d }) },
-                         style: config.menuBarDisplays, main: displays.first?.id ?? 0)
+                         style: config.menuBarDisplays, main: displays.first?.id ?? 0, perDisplay: false, away: away)
         }
-        guard let d = focusedD else { return .init(groups: [], style: .focused, main: 0) }
+        guard let d = focusedD else { return .init(groups: [], style: .focused, main: 0, perDisplay: false, away: away) }
         let free = global ? (0..<persistent).filter { map.home($0) == nil || map.home($0) == d } : Array(0..<persistent)
-        return .init(groups: [group(d, free: free)], style: .focused, main: displays.first?.id ?? 0)
+        return .init(groups: [group(d, free: free)], style: .focused, main: displays.first?.id ?? 0, perDisplay: false, away: away)
     }
 
     /// Restores the previous run's layouts before apps report their windows;

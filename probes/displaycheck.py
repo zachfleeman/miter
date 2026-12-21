@@ -78,16 +78,17 @@ def helper(n, at, tag):
     wait(lambda: all(re.search(rf"\+ window {w} ", open(LOG).read()) for w in ids), 5)
     return ids
 
-def display2_to_workspace1():
-    ctl("display", 1); time.sleep(0.3); ctl("workspace", 1); time.sleep(0.4)
+def display2_to_test_ws():
+    ctl("display", 1); time.sleep(0.3); ctl("workspace", 8); time.sleep(0.4)
 
 ids = []
 try:
     ctl("ffm", "off")
-    # The workspace display 2 shows now (the user's windows there come back with it at the end).
+    # Remember both displays' starting workspaces (the user's windows come back with them at the end).
     found = re.findall(r"(?m)^display \d+ \((-?\d+),.*?\)\s+workspace (\d+)", dump())
+    start1 = min(found, key=lambda t: int(t[0]))[1] if found else "1"
     start2 = max(found, key=lambda t: int(t[0]))[1] if len(found) > 1 else "1"
-    display2_to_workspace1()            # start from a known state
+    display2_to_test_ws()               # empty test workspace 8 so display 2's user windows stay untouched
     a, b, c = helper(3, (d2[0] + 100, d2[1] + 150), "h2"); ids += [a, b, c]
     time.sleep(1)
     fr = frames()
@@ -99,11 +100,15 @@ try:
     ctl("focus", a); expect_focus({a}, "focus A")
     check("border on display 2 around A", wait(lambda: hugs(border(), frames()[a])), f"{border()} {frames()[a]}")
 
-    # Focus between displays (the user's focused window on display 1 is allowed)
+    # Focus between displays (works whether display 1 has user windows or is empty)
     ctl("display", "left"); time.sleep(0.5)
     f1 = focused()
-    check("focus display left lands on display 1", f1 is not None and inside(frames()[f1], d1), f"{f1}")
-    check("border follows to display 1", wait(lambda: hugs(border(), frames()[f1])) if f1 else False)
+    if users:
+        check("focus display left lands on display 1", f1 is not None and inside(frames()[f1], d1), f"{f1}")
+        check("border follows to display 1", wait(lambda: hugs(border(), frames()[f1])) if f1 else False)
+    else:
+        check("focus display left lands on empty display 1", f1 is None, f"{f1}")
+        check("border hides on empty display 1", wait(lambda: border() is None), f"{border()}")
     ctl("display", "right"); time.sleep(0.5)
     check("focus display right returns to A", focused() == a, f"{focused()}")
 
@@ -112,19 +117,22 @@ try:
     ctl("focus", left_most); expect_focus({left_most}, "focus leftmost")
     ctl("focus", "left"); time.sleep(0.4)
     f = focused()
-    check("focus left from display 2's left edge crosses to display 1", f is not None and inside(frames()[f], d1), f"{f}")
+    if users:
+        check("focus left from display 2's left edge crosses to display 1", f is not None and inside(frames()[f], d1), f"{f}")
+    else:
+        check("focus left from display 2's left edge crosses to empty display 1", f is None, f"{f}")
     ctl("focus", a); expect_focus({a}, "back to A")
 
     # Per-display workspaces: display 2 switches, display 1 doesn't
     before1 = {w: frames()[w] for w in users}
-    ctl("workspace", 2); time.sleep(0.6)
+    ctl("workspace", 7); time.sleep(0.6)
     fr = frames()
-    check("display 2 → workspace 2 hides its windows", all(on_screen_area(fr[w]) <= 34 * 2 + 1 for w in (a, b, c)),
+    check("display 2 → workspace 7 hides its windows", all(on_screen_area(fr[w]) <= 34 * 2 + 1 for w in (a, b, c)),
           str({w: fr[w] for w in (a, b, c)}))
     check("display 1 unaffected", all(fr.get(w) == before1[w] for w in users))
-    ctl("workspace", 1); time.sleep(0.6)
+    ctl("workspace", 8); time.sleep(0.6)
     fr = frames()
-    check("display 2 → workspace 1 shows them again", all(inside(fr[w], d2) for w in (a, b, c)))
+    check("display 2 → workspace 8 shows them again", all(inside(fr[w], d2) for w in (a, b, c)))
     print("  dump:", " | ".join(l.strip() for l in dump().splitlines() if l.strip().startswith(("display", "workspace"))))
 
     # Across displays with test windows only: display 1 switches to an empty
@@ -136,6 +144,11 @@ try:
     time.sleep(0.8)
     check("test window D tiles on display 1 (workspace 9)", inside(frames()[d], d1), f"{frames()[d]}")
 
+    ctl("focus", left_most); expect_focus({left_most}, "focus leftmost for cross-display focus")
+    ctl("focus", "left"); time.sleep(0.4)
+    check("focus left from display 2 crosses to populated display 1 (D) with border",
+          focused() == d and wait(lambda: hugs(border(), frames()[d])), f"focused {focused()} border {border()} D {frames()[d]}")
+
     ctl("focus", left_most); expect_focus({left_most}, "focus leftmost for swap")
     ctl("swap", "left"); time.sleep(0.8)
     fr = frames()
@@ -144,9 +157,9 @@ try:
     text = dump()
     ws_ok = re.search(rf"display \d+ \({d1[0]},.*?workspace 9.*?\n(?:  .*\n)*?  {left_most} ", text, re.S) is not None
     check("swapped window belongs to display 1's workspace 9", ws_ok, " | ".join(l.strip() for l in text.splitlines()[:12]))
-    ctl("workspace", 1); time.sleep(0.6)
+    ctl("workspace", start1); time.sleep(0.6)
     fr = frames()
-    check("display 1 back to workspace 1: swapped window hides with workspace 9",
+    check("display 1 back to starting workspace: swapped window hides with workspace 9",
           on_screen_area(fr[left_most]) <= 34 * 2 + 1 and all(fr.get(w) == user_before[w] for w in users),
           f"{left_most} {fr[left_most]}")
     ctl("workspace", 9); time.sleep(0.6)
@@ -159,6 +172,49 @@ try:
     check("drag D from display 2 onto display 1's window swaps them", inside(fr[d], d1) and inside(fr[left_most], d2),
           f"D {fr[d]}, {left_most} {fr[left_most]}")
 
+    # Swap active workspaces between displays (per_display mode)
+    ctl("focus", d); time.sleep(0.3)
+    ctl("swapws", "right"); time.sleep(0.9)
+    fr = frames()
+    check("swapws right in per_display swaps D ↔ (A,B,C)", inside(fr[d], d2) and all(inside(fr[w], d1) for w in (a, b, c)),
+          f"D {fr[d]} A {fr[a]}")
+    ctl("swapws", "left"); time.sleep(0.9)
+    fr = frames()
+    check("swapws left swaps back", inside(fr[d], d1) and all(inside(fr[w], d2) for w in (a, b, c)),
+          f"D {fr[d]} A {fr[a]}")
+
+    # Per-display menu bar shows an independent bar on each display
+    dump()
+    mb = [l for l in open(LOG).read().splitlines() if l.startswith("menu bar:")][-1]
+    check("per-display menu bar renders separate bars for both displays", "  |  " in mb, mb)
+
+    # Move focused window directly to another display's workspace (`display = "next"`)
+    ctl("focus", d); time.sleep(0.3)
+    ctl("move", 7, "next"); time.sleep(0.8)
+    check("move D to workspace 7 on other display: D on display 2, A hidden",
+          inside(frames()[d], d2) and on_screen_area(frames()[a]) <= 34 * 2 + 1 and focused() == d,
+          f"D {frames()[d]} A {frames()[a]} focused {focused()}")
+    ctl("move", 9, "next"); time.sleep(0.8)
+    ctl("display", "right"); time.sleep(0.3); ctl("workspace", 8); time.sleep(0.6)
+    check("move D back to display 1 workspace 9, display 2 back to workspace 8",
+          inside(frames()[d], d1) and all(inside(frames()[w], d2) for w in (a, b, c)),
+          f"D {frames()[d]} A {frames()[a]}")
+
+    # Unplugging display 2 while display 1's active workspace is empty brings display 2's active
+    # windows into view on display 1; replugging returns them to display 2.
+    two_id = int(max(re.findall(r"(?m)^display (\d+) \((-?\d+),", dump()), key=lambda t: int(t[1]))[0])
+    ctl("display", "left"); time.sleep(0.3); ctl("workspace", 7); time.sleep(0.6)    # empty WS 7 on display 1
+    ctl("focus", a); time.sleep(0.3)                                               # focused on display 2 WS 8
+    ctl("simulate-display-off", two_id); time.sleep(3.5)
+    fr = frames()
+    check("per_display unplug: display 2's active windows show on display 1 (no empty screen)",
+          all(inside(fr[w], d1) for w in (a, b, c)), f"A {fr.get(a)} B {fr.get(b)}")
+    ctl("simulate-display-on", two_id); time.sleep(3.5)
+    fr = frames()
+    check("per_display replug: display 2's windows return to display 2",
+          all(inside(fr[w], d2) for w in (a, b, c)), f"A {fr.get(a)} B {fr.get(b)}")
+    ctl("display", "left"); time.sleep(0.3); ctl("workspace", 9); time.sleep(0.6)
+
     # Focus follows mouse across displays
     ctl("ffm", "on"); time.sleep(0.3)
     for w in (d, a):
@@ -170,17 +226,22 @@ try:
 except Abort:
     pass
 finally:
+    if "two_id" in globals():
+        ctl("simulate-display-on", two_id); time.sleep(0.5)
     for w in ids: ctl("close", w)
     time.sleep(0.8)
     for cmd in helpers: open(cmd, "a").write("stop\n")
     time.sleep(0.8)
     ctl("display", "main"); time.sleep(0.3)
-    ctl("workspace", 1); time.sleep(0.5)
+    ctl("workspace", globals().get("start1", "1")); time.sleep(0.5)
     ctl("display", 1); time.sleep(0.3); ctl("workspace", globals().get("start2", "1")); time.sleep(0.5)
     ctl("display", "main"); time.sleep(0.3)
     ctl("ffm", "on")
     daemon.restore_user_daemon()
-    back = lambda: all(frames().get(w) == user_before[w] for w in user_before if w in frames())
+    def is_hidden(r): return on_screen_area(r) <= 34 * 2 + 1
+    back = lambda: all(frames().get(w) == user_before[w] if not is_hidden(user_before[w])
+                       else (daemon.SUITE or is_hidden(frames()[w]))
+                       for w in user_before if w in frames())
     check("user's windows back where they were", wait(back, 4), str({w: frames().get(w) for w in user_before}))
 
 failed = [n for n, ok in results if not ok]

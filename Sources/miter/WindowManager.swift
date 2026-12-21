@@ -1421,8 +1421,8 @@ final class WindowManager {
             // Seen before a restart: back to its saved workspace.
             var home = display
             var workspace = spaces[display.id]?.active ?? 0
-            // Shared workspaces: a new window opens on the display in use, wherever its app put it.
-            if global, !floating, nowNS() - startedAt > 2_000_000_000, let fd = focusedDisplay, fd != display.id,
+            // After start-up, a new tiled window opens on the display in use, wherever its app put it.
+            if !floating, nowNS() - startedAt > 2_000_000_000, let fd = focusedDisplay, fd != display.id,
                let d = displays.first(where: { $0.id == fd }) {
                 home = d
                 workspace = spaces[fd]?.active ?? 0

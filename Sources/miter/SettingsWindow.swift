@@ -513,14 +513,14 @@ private struct WorkspacesPane: View {
                 }
                 Picker(selection: Binding(get: { c.menuBarDisplays },
                                           set: { model.set("settings.ui.menu_bar", "multi_display", .string($0.rawValue)) })) {
+                    Text("Each display its own").tag(Config.BarDisplays.perDisplay)
                     Text("Grouped by display").tag(Config.BarDisplays.group)
                     Text("One row, other displays underlined").tag(Config.BarDisplays.underline)
                     Text("Display in use only").tag(Config.BarDisplays.focused)
                 } label: {
                     Text("Menu bar with several displays")
-                    Text("Which workspaces are on which display.")
+                    Text("Which workspaces are shown on each display's menu bar.")
                 }
-                .disabled(!c.globalWorkspaces)
             } header: {
                 Text("Displays")
             }
@@ -1282,8 +1282,9 @@ private enum KeyGroup: CaseIterable {
         case "move_focus", "next_window", "prev_window", "focus_display", "toggle_focus_floating": self = .focus
         case "move_node", "resize_window_by", "resize_window_grow", "resize_window_shrink", "join_window", "unjoin_windows",
              "move_window_to_workspace", "move_to_scratchpad", "move_window_to_display": self = .move
-        case "switch_to_workspace", "next_workspace", "prev_workspace", "switch_to_last_workspace", "toggle_scratchpad",
-             "move_workspace_to_display": self = .workspaces
+        case "switch_to_workspace", "next_workspace", "prev_workspace", "next_workspace_on_display",
+             "prev_workspace_on_display", "switch_to_last_workspace", "toggle_scratchpad",
+             "move_workspace_to_display", "swap_workspaces_with_display": self = .workspaces
         case "toggle_orientation", "toggle_window_floating", "toggle_fullscreen_within_gaps", "toggle_fullscreen",
              "toggle_stack", "cycle_layout", "close_window", "swallow": self = .layout
         case "exec", "new_window", "reload_config": self = .apps

@@ -16,6 +16,7 @@ animate = true
 animate_resizes = true             # set false to snap resizes in 1 AX write while keeping smooth move glides
 animation_duration = 0.303
 focus_follows_mouse = false
+mouse_follows_focus = "monitors"   # "monitors" (warp cursor across displays on keyboard focus), true/"always", or false/"off"
 hot_reload = true
 hide_apps = true                   # on macOS 27.3+ (or hide_in_space = false), hide off-workspace apps cleanly via AppKit
 floating_on_top = true
@@ -53,18 +54,18 @@ vertical = 8
 [settings.ui.menu_bar]
 # Workspaces 1-5 always shown in the menu bar (click one to switch there).
 persistent_workspaces = 5
-# Several displays: "group" (each display's workspaces, left to right), "underline"
-# (one row, other displays' workspaces underlined) or "focused" (the display in use only).
+# Several displays: "per_display" (each display shows only its own workspaces in its own menu
+# bar — automatic in per_display mode), "group" (each display's workspaces separated by ⏐),
+# "underline" (one row, other displays underlined) or "focused" (the display in use only).
 multi_display = "group"
 
 [virtual_workspaces]
 # hide_in_space (in [settings], default true): hidden workspaces' windows go into a Space of
 # Miter's own (macOS 26+); false parks them at a display corner, as on earlier macOS. Read
 # when Miter starts.
-# "global": workspaces are numbered once across displays, each on one display, and a
-# workspace's key goes to it wherever it is (like Hyprland). "per_display": every
-# display has its own 1-10.
-mode = "global"
+# "per_display" (default): every display has its own independent 1-10 workspaces, with its own
+# native menu bar workspace list. "global": workspaces are numbered once across displays.
+mode = "per_display"
 default_workspace_count = 10
 workspace_auto_back_and_forth = false
 prevent_wrapping = false
@@ -195,6 +196,17 @@ app_rules = [
 "Meta + Shift + Alt + Down" = { move_workspace_to_display = "down" }
 "Meta + Ctrl + Shift + Left" = { move_window_to_display = "left" }
 "Meta + Ctrl + Shift + Right" = { move_window_to_display = "right" }
+"Meta + Ctrl + Shift + Tab" = { swap_workspaces_with_display = "next" }
+"Meta + Ctrl + Shift + 1" = { move_window_to_workspace = { workspace = 0, display = "next", follow = true } }
+"Meta + Ctrl + Shift + 2" = { move_window_to_workspace = { workspace = 1, display = "next", follow = true } }
+"Meta + Ctrl + Shift + 3" = { move_window_to_workspace = { workspace = 2, display = "next", follow = true } }
+"Meta + Ctrl + Shift + 4" = { move_window_to_workspace = { workspace = 3, display = "next", follow = true } }
+"Meta + Ctrl + Shift + 5" = { move_window_to_workspace = { workspace = 4, display = "next", follow = true } }
+"Meta + Ctrl + Shift + 6" = { move_window_to_workspace = { workspace = 5, display = "next", follow = true } }
+"Meta + Ctrl + Shift + 7" = { move_window_to_workspace = { workspace = 6, display = "next", follow = true } }
+"Meta + Ctrl + Shift + 8" = { move_window_to_workspace = { workspace = 7, display = "next", follow = true } }
+"Meta + Ctrl + Shift + 9" = { move_window_to_workspace = { workspace = 8, display = "next", follow = true } }
+"Meta + Ctrl + Shift + 0" = { move_window_to_workspace = { workspace = 9, display = "next", follow = true } }
 
 # New windows: Miter presses the app's File › New Window (launching it if needed).
 # Ghostty (ghostty.org). For Terminal: "Meta + Enter" = { new_window = { app = "com.apple.Terminal" } }
