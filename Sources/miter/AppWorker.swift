@@ -58,9 +58,9 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     // MARK: Discovery
 
     /// Enumerate the app's windows and deliver them on main: the manageable ones (nil if the
-    /// app didn't answer), its focused window, skipped windows with reasons, and `stuck` ones
-    /// whose attributes timed out.
-    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, [WindowID: String], Set<WindowID>) -> Void) {
+    /// app didn't answer), its focused window, skipped windows with reasons, `stuck` ones whose
+    /// attributes timed out, and the off-main on-screen window map (avoids main-thread CGWindowList calls).
+    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, [WindowID: String], Set<WindowID>, [WindowID: pid_t]) -> Void) {
         urgent { [self] in
             var found: [DiscoveredWindow] = []
             var skipped: [WindowID: String] = [:]
@@ -79,7 +79,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 let hErr = copyHierarchy(axApp, AppWorker.hierarchyAttrs as CFArray, opts, &hRaw)
                 if hErr == .apiDisabled || hErr == .cannotComplete {
                     apiDenied.set(hErr == .apiDisabled ? 1 : 0)
-                    DispatchQueue.main.async { done(nil, nil, [:], []) }
+                    let onScreenMap = WindowManager.onScreenWindows()
+                    DispatchQueue.main.async { done(nil, nil, [:], [], onScreenMap) }
                     return
                 }
                 if hErr == .success, let dict = hRaw as? NSDictionary,
@@ -88,7 +89,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     if let wErr = AppWorker.hierarchyError(winEntry),
                        wErr != .noValue && wErr != .attributeUnsupported {
                         apiDenied.set(wErr == .apiDisabled ? 1 : 0)
-                        DispatchQueue.main.async { done(nil, nil, [:], []) }
+                        let onScreenMap = WindowManager.onScreenWindows()
+                        DispatchQueue.main.async { done(nil, nil, [:], [], onScreenMap) }
                         return
                     }
                     apiDenied.set(0)
@@ -110,7 +112,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
                 if err != .success && err != .noValue && err != .attributeUnsupported {
                     apiDenied.set(err == .apiDisabled ? 1 : 0)
-                    DispatchQueue.main.async { done(nil, nil, [:], []) }
+                    let onScreenMap = WindowManager.onScreenWindows()
+                    DispatchQueue.main.async { done(nil, nil, [:], [], onScreenMap) }
                     return
                 }
                 apiDenied.set(0)
@@ -215,7 +218,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 if closed { parkedFrom[gone] = nil }
             }
             let focused = haveFocused ? hierFocused : focusedWindowID()
-            DispatchQueue.main.async { done(found, focused, skipped, stuck) }
+            let onScreenMap = WindowManager.onScreenWindows()
+            DispatchQueue.main.async { done(found, focused, skipped, stuck, onScreenMap) }
         }
     }
 
@@ -241,7 +245,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     // Mailbox: callers overwrite each window's desired frame; the queue applies the newest,
     // so a slow app gets fewer, larger steps and the final frame always lands.
     private let lock = NSLock()
-    private var pending: [WindowID: (rect: Rect, final: Bool)] = [:]
+    private var pending: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool)] = [:]
     private var pendingDone: [@Sendable (UInt64, Int) -> Void] = []
     private var drainScheduled = false
     private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
@@ -291,10 +295,10 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
     /// Request frames. Only `final` (resting) frames are verified and retried.
     /// `onDone(ns, steps)` runs on this queue after the drain that applies them.
-    func submit(_ batch: [(WindowID, Rect)], final: Bool, onDone: (@Sendable (UInt64, Int) -> Void)? = nil) {
+    func submit(_ batch: [(WindowID, Rect)], final: Bool, moveOnly: Bool = false, onDone: (@Sendable (UInt64, Int) -> Void)? = nil) {
         guard !batch.isEmpty else { return }
         lock.lock()
-        for (wid, rect) in batch { pending[wid] = (rect, final) }
+        for (wid, rect) in batch { pending[wid] = (rect, final, moveOnly) }
         if let onDone { pendingDone.append(onDone) }
         let schedule = !drainScheduled
         drainScheduled = true
@@ -326,16 +330,16 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
     }
 
-    private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool)], _ dones: [@Sendable (UInt64, Int) -> Void]) {
+    private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool)], _ dones: [@Sendable (UInt64, Int) -> Void]) {
         let t0 = nowNS()
         var finals: [(WindowID, Rect, AXUIElement, Int, Rect?)] = []   // …, its frame before
         // Moves first: they're cheap, and shouldn't wait behind another window's resize.
-        let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool, Int)? in
+        let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool, Bool, Int)? in
             guard let el = elements[wid] else {
                 if req.final { onSettled?(wid) }
                 return nil
             }
-            if lastApplied[wid] == req.rect {
+            if !req.moveOnly, lastApplied[wid] == req.rect {
                 // An animation's last steps round to its target: nothing to write, but the
                 // frame is a resting one now, and is checked as one.
                 if req.final {
@@ -347,26 +351,45 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 }
                 return nil
             }
-            return (wid, req.rect, el, req.final, generation[wid] ?? 0)
+            return (wid, req.rect, el, req.final, req.moveOnly, generation[wid] ?? 0)
         }.sorted { a, b in
-            func moveOnly(_ w: (WindowID, Rect, AXUIElement, Bool, Int)) -> Bool {
-                lastApplied[w.0].map { $0.width == w.1.width && $0.height == w.1.height } ?? false
+            func moveOnly(_ w: (WindowID, Rect, AXUIElement, Bool, Bool, Int)) -> Bool {
+                w.4 || (lastApplied[w.0].map { $0.width == w.1.width && $0.height == w.1.height } ?? false)
             }
             return moveOnly(a) && !moveOnly(b)
         }
         if !work.isEmpty {
             // Move only when the size is unchanged. AXEnhancedUserInterface is read once per app
             // and toggled once per drain.
-            quietly { for (wid, rect, el, final, startGen) in work {
+            quietly { for (wid, rect, el, final, moveOnly, startGen) in work {
                 runPriority()
                 // Skip if urgent work (`park`/`unpark`/`close`/`forget`/`discover`) mutated or removed `wid`.
                 guard elements[wid] != nil, (generation[wid] ?? 0) == startGen else { continue }
                 let previous = lastApplied[wid]
-                let sizeChanged = previous == nil || previous!.width != rect.width || previous!.height != rect.height
-                if !sizeChanged {
+                if moveOnly {
                     setPosition(el, rect)
+                    lastApplied[wid] = Rect(x: rect.x, y: rect.y,
+                                            width: previous?.width ?? rect.width,
+                                            height: previous?.height ?? rect.height)
+                    generation[wid] = (generation[wid] ?? 0) + 1
+                    unverified.remove(wid)
+                    continue
+                }
+                let cur = previous ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+                if previous == nil, let cur, !AppWorker.differ(cur, rect, by: 0.5) {
+                    // Already resting at the exact target frame (e.g. first switch after restart or app unhide).
+                    lastApplied[wid] = rect
+                    let g = (generation[wid] ?? 0) + 1
+                    generation[wid] = g
+                    lastSeen[wid] = cur
+                    if final { landedGen[wid] = g; noteLanding(wid, rect, cur); onSettled?(wid); unverified.remove(wid) }
+                    continue
+                }
+                let sizeChanged = cur.map { abs($0.width - rect.width) > 0.5 || abs($0.height - rect.height) > 0.5 } ?? true
+                let posChanged = cur.map { abs($0.x - rect.x) > 0.5 || abs($0.y - rect.y) > 0.5 } ?? true
+                if !sizeChanged {
+                    if posChanged { setPosition(el, rect) }
                 } else {
-                    let cur = previous ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
                     let shrinking = cur.map { rect.width <= $0.width && rect.height <= $0.height } ?? false
                     let growingFits = cur.map { (rect.width > $0.width || rect.height > $0.height)
                         && AppWorker.fitsOnScreen(x: $0.x, y: $0.y, width: rect.width, height: rect.height) } ?? false
@@ -374,10 +397,10 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                         // Shrink before move so moving right/down never clamps against the display
                         // edge (e.g. Zoom 0,47 2056 → 8,47 2040); or grow first when it fits here.
                         timedSetSize(el, rect)
-                        if cur.map({ $0.x != rect.x || $0.y != rect.y }) ?? true || previous == nil { setPosition(el, rect) }
+                        if posChanged { setPosition(el, rect) }
                     } else {
                         // Otherwise position first (if it changes), then size.
-                        if previous.map({ $0.x != rect.x || $0.y != rect.y }) ?? true { setPosition(el, rect) }
+                        if posChanged { setPosition(el, rect) }
                         timedSetSize(el, rect)
                     }
                 }
@@ -400,6 +423,17 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         queue.asyncAfter(deadline: .now() + 0.025) { [self] in
             var off: [(WindowID, Rect, AXUIElement, Int, Rect?, Rect)] = []
             for (wid, rect, el, g, before) in settled where generation[wid] == g {
+                // Fast path: WindowServer bounds (~12 µs, zero app IPC) confirm exact landing.
+                if let b = SkyLight.bounds(wid) {
+                    let sl = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
+                    if !AppWorker.differ(sl, rect, by: 1) {
+                        lastSeen[wid] = sl
+                        landedGen[wid] = g
+                        noteLanding(wid, rect, sl)
+                        onSettled?(wid)
+                        continue
+                    }
+                }
                 guard let actual = frame(of: el) else { continue }
                 lastSeen[wid] = actual
                 if AppWorker.differ(actual, rect, by: 1) {

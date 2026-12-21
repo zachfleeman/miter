@@ -1,38 +1,97 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import os
 
-/// Event taps on the main run loop: an active key tap that swallows only bound keys,
-/// and a listen-only mouse tap for focus-follows-mouse.
+/// Event taps: an active key tap on a dedicated `.userInteractive` thread (so main-thread
+/// AppKit/WindowServer work never stalls key delivery or typing), and a listen-only mouse
+/// tap on the main run loop for focus-follows-mouse.
 @MainActor
 final class Hotkeys {
-    private var bindings: [KeyBinding]
+    private struct KeyState: Sendable {
+        var bindings: [KeyBinding]
+        var paused = false
+        var appActive = false
+        var lastUnboundKeyAt: UInt64 = 0
+        var deliveryHardware: [Double] = []
+        var deliveryPosted: [Double] = []
+    }
+
+    /// Holds the active key tap port for re-enabling on timeout from the tap thread.
+    fileprivate final class KeyTapContext: @unchecked Sendable {
+        var tap: CFMachPort?
+    }
+
+    private nonisolated static let state = OSAllocatedUnfairLock(initialState: KeyState(bindings: []))
     private var keyTap: CFMachPort?
+    private var keyContext: KeyTapContext?
+    private var keyThread: Thread?
     private var mouseTap: CFMachPort?
-    private static let relevant: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+    private var activeObservers: [NSObjectProtocol] = []
+    private nonisolated static let relevant: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
 
     /// Always available, whatever the config says.
-    static let emergencyQuit = KeyBinding(
+    nonisolated static let emergencyQuit = KeyBinding(
         key: Int64(kVK_Escape), mods: [.maskCommand, .maskAlternate, .maskControl, .maskShift],
         command: .quit, repeats: false, label: "Cmd+Alt+Ctrl+Shift+Escape")
 
-    init(bindings: [KeyBinding]) { self.bindings = bindings }
+    init(bindings: [KeyBinding]) {
+        Hotkeys.state.withLock { $0.bindings = bindings }
+    }
 
-    func update(_ bindings: [KeyBinding]) { self.bindings = bindings }
+    func update(_ bindings: [KeyBinding]) {
+        Hotkeys.state.withLock { $0.bindings = bindings }
+    }
 
     /// While Settings records a shortcut, keys go to it (emergency quit still works).
-    nonisolated(unsafe) static var paused = false
+    nonisolated static var paused: Bool {
+        get { state.withLock { $0.paused } }
+        set { state.withLock { $0.paused = newValue } }
+    }
+
+    /// Timestamp of the last unbound keypress (updated off-main without waking the main thread).
+    nonisolated static var lastUnboundKeyAt: UInt64 {
+        state.withLock { $0.lastUnboundKeyAt }
+    }
 
     func start() -> Bool {
-        let me = Unmanaged.passUnretained(self).toOpaque()
+        let active = NSApp.isActive
+        Hotkeys.state.withLock { $0.appActive = active }
+        let nc = NotificationCenter.default
+        activeObservers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Hotkeys.state.withLock { $0.appActive = true }
+        })
+        activeObservers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
+            Hotkeys.state.withLock { $0.appActive = false }
+        })
+
+        let ctx = KeyTapContext()
         guard let keyTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue),
-            callback: keyCallback, userInfo: me) else { return false }
+            callback: keyCallback, userInfo: Unmanaged.passUnretained(ctx).toOpaque()) else { return false }
+        ctx.tap = keyTap
+        self.keyContext = ctx
         self.keyTap = keyTap
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, keyTap, 0), .commonModes)
-        CGEvent.tapEnable(tap: keyTap, enable: true)
 
+        // Attach the key tap to a dedicated `.userInteractive` run loop so main-thread AppKit
+        // stalls never delay key swallowing or normal typing.
+        let ready = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) let tapPort = keyTap
+        let thread = Thread {
+            let source = CFMachPortCreateRunLoopSource(nil, tapPort, 0)
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+            CGEvent.tapEnable(tap: tapPort, enable: true)
+            ready.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "miter.hotkeys"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        ready.wait()
+        self.keyThread = thread
+
+        let me = Unmanaged.passUnretained(self).toOpaque()
         if let mouseTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
             eventsOfInterest: CGEventMask(1 << CGEventType.mouseMoved.rawValue)
@@ -48,30 +107,28 @@ final class Hotkeys {
         return true
     }
 
-    /// Bound-key latency (event timestamp to tap), hardware and posted apart; shown by `ctl dump`.
-    nonisolated(unsafe) static var delivery: (hardware: [Double], posted: [Double]) = ([], [])
-
-    static func recordDelivery(_ stamp: CGEventTimestamp, posted: Bool) {
+    private nonisolated static func recordDeliveryLocked(_ s: inout KeyState, _ stamp: CGEventTimestamp, posted: Bool) {
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         guard now >= stamp else { return }
         let ms = Double(now - stamp) / 1e6
         guard ms < 1000 else { return }
-        if posted { delivery.posted = Array((delivery.posted + [ms]).suffix(200)) }
-        else { delivery.hardware = Array((delivery.hardware + [ms]).suffix(200)) }
+        if posted { s.deliveryPosted = Array((s.deliveryPosted + [ms]).suffix(200)) }
+        else { s.deliveryHardware = Array((s.deliveryHardware + [ms]).suffix(200)) }
     }
 
     static var deliverySummary: String {
+        let (hw, posted) = state.withLock { ($0.deliveryHardware, $0.deliveryPosted) }
         func stats(_ xs: [Double]) -> String {
             guard !xs.isEmpty else { return "none yet" }
             let s = xs.sorted()
             return String(format: "median %.1f ms, p90 %.1f ms (n=%d)", s[s.count / 2], s[min(s.count - 1, s.count * 9 / 10)], s.count)
         }
-        return "key delivery to the tap: hardware \(stats(delivery.hardware)); posted \(stats(delivery.posted))"
+        return "key delivery to the tap: hardware \(stats(hw)); posted \(stats(posted))"
     }
 
-    fileprivate func handleKey(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    fileprivate nonisolated static func handleKeyOffMain(_ type: CGEventType, _ event: CGEvent, ctx: KeyTapContext) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let keyTap { CGEvent.tapEnable(tap: keyTap, enable: true) }
+            if let tap = ctx.tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         }
         guard type == .keyDown else { return false }
@@ -80,16 +137,31 @@ final class Hotkeys {
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         // Emergency quit always wins — never shadowed by user `[keys]` or `Hotkeys.paused`.
         if key == Hotkeys.emergencyQuit.key && mods == Hotkeys.emergencyQuit.mods {
-            if !isRepeat { manager.run(Hotkeys.emergencyQuit.command, from: "key") }
+            if !isRepeat {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { _ = manager.run(Hotkeys.emergencyQuit.command, from: "key") }
+                }
+            }
             return true
         }
-        if Hotkeys.paused && NSApp.isActive { return false }
-        guard let b = bindings.last(where: { $0.key == key && $0.mods == mods }) else {
-            manager.lastUserInputAt = nowNS()
-            return false
+        let stamp = event.timestamp
+        let posted = event.getIntegerValueField(.eventSourceUnixProcessID) != 0
+        let match: KeyBinding? = state.withLock { s in
+            if s.paused && s.appActive { return nil }
+            guard let b = s.bindings.last(where: { $0.key == key && $0.mods == mods }) else {
+                s.lastUnboundKeyAt = nowNS()
+                return nil
+            }
+            if !isRepeat { recordDeliveryLocked(&s, stamp, posted: posted) }
+            return b
         }
-        if !isRepeat { Hotkeys.recordDelivery(event.timestamp, posted: event.getIntegerValueField(.eventSourceUnixProcessID) != 0) }
-        if !isRepeat || b.repeats { manager.run(b.command, from: "key") }
+        guard let b = match else { return false }
+        if !isRepeat || b.repeats {
+            let cmd = b.command
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { _ = manager.run(cmd, from: "key") }
+            }
+        }
         return true
     }
 
@@ -106,16 +178,14 @@ final class Hotkeys {
     }
 }
 
-// Both taps are on the main run loop, so the callbacks run on main.
+// Key tap runs on its dedicated `.userInteractive` thread (never touches @MainActor directly).
 private let keyCallback: CGEventTapCallBack = { _, type, event, userInfo in
     guard let userInfo else { return Unmanaged.passUnretained(event) }
-    nonisolated(unsafe) let ev = event, info = userInfo
-    let swallow = MainActor.assumeIsolated {
-        Unmanaged<Hotkeys>.fromOpaque(info).takeUnretainedValue().handleKey(type, ev)
-    }
-    return swallow ? nil : Unmanaged.passUnretained(event)
+    let ctx = Unmanaged<Hotkeys.KeyTapContext>.fromOpaque(userInfo).takeUnretainedValue()
+    return Hotkeys.handleKeyOffMain(type, event, ctx: ctx) ? nil : Unmanaged.passUnretained(event)
 }
 
+// Mouse tap is listen-only on the main run loop.
 private let mouseCallback: CGEventTapCallBack = { _, type, event, userInfo in
     if let userInfo {
         nonisolated(unsafe) let ev = event, info = userInfo

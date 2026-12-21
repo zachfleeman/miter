@@ -140,6 +140,15 @@ enum SkyLight {
     }
 
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
+
+    /// Fast (~0.4 ms) user-generated process activation without `NSRunningApplication.activate()`'s 3-18 ms main-thread block.
+    @discardableResult
+    static func activateProcess(pid: pid_t, wid: CGWindowID = 0) -> Bool {
+        guard let setFrontProcess else { return false }
+        var psn = ProcessSerialNumber()
+        guard GetProcessForPID(pid, &psn) == 0 else { return false }
+        return setFrontProcess(&psn, wid, 0x200) == 0
+    }
     typealias GetFrontFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>) -> Int32
     private static let getFrontProcess = sym("_SLPSGetFrontProcess", GetFrontFn.self)
 

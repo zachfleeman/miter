@@ -24,7 +24,7 @@ struct AppRule {
     }
 }
 
-struct KeyBinding {
+struct KeyBinding: Sendable {
     let key: Int64
     let mods: CGEventFlags
     let command: Command
@@ -78,6 +78,8 @@ struct Config {
     var rawAppRules: [TOMLValue] = []
     var rawWorkspaceRules: [TOMLValue] = []
     var animate = true
+    /// When false, resizes snap in 1 AX write while equal-size moves/swaps still glide smoothly.
+    var animateResizes = true
     var animationDuration = 0.303
     var bindings: [KeyBinding] = []
     var appRules: [AppRule] = []
@@ -242,6 +244,8 @@ struct Config {
                 c.stackOffset = max(0, value.number ?? c.stackOffset)
             case ("settings", "animate"):
                 c.animate = value.bool ?? c.animate
+            case ("settings", "animate_resizes"):
+                c.animateResizes = value.bool ?? c.animateResizes
             case ("settings", "animation_duration"):
                 c.animationDuration = max(0, value.number ?? c.animationDuration)
             case ("settings.layout.gaps.outer", "top"):

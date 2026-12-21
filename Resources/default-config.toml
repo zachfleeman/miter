@@ -13,6 +13,7 @@
 
 [settings]
 animate = true
+animate_resizes = true             # set false to snap resizes in 1 AX write while keeping smooth move glides
 animation_duration = 0.303
 focus_follows_mouse = false
 hot_reload = true

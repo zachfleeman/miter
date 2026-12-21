@@ -61,8 +61,8 @@ extension WindowManager {
                             anims[wid] = Anim(from: from, to: rect, start: nowNS() &- 8_333_333, pid: pid, spring: makeSpring(from, rect))
                         }
                     } else {
-                        if resizing, (workers[pid]?.resizeCostMs ?? 0) > WindowManager.slowResizeMs {
-                            // Slow resizer: resize once; animate only the position.
+                        if resizing, !config.animateResizes || (workers[pid]?.resizeCostMs ?? 0) > WindowManager.slowResizeMs {
+                            // Slow resizer (or animate_resizes = false): resize once; animate only the position.
                             let rightFixed = abs((from.x + from.width) - (rect.x + rect.width)) < 1
                             let bottomFixed = abs((from.y + from.height) - (rect.y + rect.height)) < 1
                             from = Rect(x: rightFixed ? rect.x : from.x, y: bottomFixed ? rect.y : from.y,

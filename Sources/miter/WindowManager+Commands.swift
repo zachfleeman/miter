@@ -3,7 +3,7 @@ import ApplicationServices
 import LayoutCore
 import ConfigText
 
-enum Command {
+enum Command: Sendable {
     case focus(Direction)
     case swap(Direction)
     case toggleSplit
@@ -258,7 +258,9 @@ extension WindowManager {
                     $0.value.display == d.id && $0.value.workspace == active && $0.value.floating
                 }?.key
                 if let back = remembered ?? set.activeTree.windowIDs.first ?? floatingHere {
-                    if self.usesAppHiding, let bm = self.windows[back] { _ = NSRunningApplication(processIdentifier: bm.pid)?.activate() }
+                    if self.usesAppHiding, let bm = self.windows[back] {
+                        WindowManager.appSwitch.activate(pid: bm.pid, wid: CGWindowID(back))
+                    }
                     self.focus(back)
                     return
                 }
@@ -803,7 +805,9 @@ extension WindowManager {
                     $0.key != f && $0.value.display == m.display && $0.value.workspace == active && $0.value.floating
                 }?.key
                 if let back = remembered ?? set.activeTree.windowIDs.first ?? floatingHere {
-                    if self.usesAppHiding, let bm = self.windows[back] { _ = NSRunningApplication(processIdentifier: bm.pid)?.activate() }
+                    if self.usesAppHiding, let bm = self.windows[back] {
+                        WindowManager.appSwitch.activate(pid: bm.pid, wid: CGWindowID(back))
+                    }
                     self.focus(back)
                     return
                 }

@@ -79,7 +79,7 @@ extension WindowManager {
         updateInactiveBorders()
     }
 
-    func focus(_ target: WindowID, afterFrames: Bool = false) {
+    func focus(_ target: WindowID, afterFrames: Bool = false, afterSwitch: Bool = false) {
         focused = target
         updateBorder()
         if let m = windows[target] {
@@ -89,8 +89,20 @@ extension WindowManager {
             } ?? true)
             let stacked = isDwindle && (trees[m.display]?.stack(of: target) != nil)
             if stacked { trees[m.display]?.activate(target) }
-            workers[m.pid]?.focus(target, raise: m.floating || stacked || zoomed[m.display] != nil || tilesOverlap(m.display),
-                                  afterFrames: afterFrames)
+            let raise = m.floating || stacked || zoomed[m.display] != nil || tilesOverlap(m.display)
+            if let worker = workers[m.pid] {
+                if afterSwitch {
+                    let expected = target
+                    WindowManager.appSwitch.afterSwitch { [weak self] in
+                        DispatchQueue.main.async {
+                            guard let self, self.focused == expected else { return }
+                            worker.focus(expected, raise: raise, afterFrames: afterFrames)
+                        }
+                    }
+                } else {
+                    worker.focus(target, raise: raise, afterFrames: afterFrames)
+                }
+            }
         }
     }
 
@@ -291,8 +303,9 @@ extension WindowManager {
         // A fight is an unprompted revert loop: the app snaps back to the same off-tile size
         // within 1.2 s of each put-back, 3 times running, with no user click/key in between.
         // User-triggered switches (e.g. clicking between Zoom chats every 0.7–1.0 s) reset the counter.
+        let lastInput = max(lastUserInputAt, Hotkeys.lastUnboundKeyAt)
         let unprompted = lastPutBack[wid].map { prev in
-            now &- prev < 1_200_000_000 && lastUserInputAt <= prev
+            now &- prev < 1_200_000_000 && lastInput <= prev
         } ?? false
         let sameSize = lastSelfSize[wid].map { prev in
             abs(frame.width - prev.width) <= 4 && abs(frame.height - prev.height) <= 4

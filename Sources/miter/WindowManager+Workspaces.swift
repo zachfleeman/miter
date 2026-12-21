@@ -661,12 +661,12 @@ extension WindowManager {
             }
             let outgoing = windows.filter { $0.value.display == d && $0.value.workspace == old }.map(\.key)
             // Activate incoming app (or Finder on an empty workspace) BEFORE hiding outgoing apps
-            // so macOS never bounces focus to an unrelated app when the frontmost app hides.
+            // on the same serial `appSwitchQueue` so macOS never bounces focus when outgoing apps hide.
             if usesAppHiding {
                 let rem = set.lastFocused[new].flatMap { windows[$0].map { $0.display == d && $0.workspace == new } == true ? $0 : nil }
                 let flt = windows.first { $0.value.display == d && $0.value.workspace == new && $0.value.floating }?.key
                 if let next = target ?? rem ?? set.activeTree.windowIDs.first ?? flt, let nm = windows[next] {
-                    _ = NSRunningApplication(processIdentifier: nm.pid)?.activate()
+                    WindowManager.appSwitch.activate(pid: nm.pid, wid: CGWindowID(next))
                 } else {
                     focusDesktop()
                 }
@@ -674,7 +674,10 @@ extension WindowManager {
             for wid in outgoing { hide(wid) }
             if hidesInSpace { flushSpaces() }          // hide and show now, not after what main has queued
             syncCompositorSpaces()
-            checkParkedExposure(outgoing)
+            let parkedOutgoing = outgoing.filter { wid in
+                windows[wid].map { !spaceHidden.contains(wid) && !appHidden.contains($0.pid) } == true
+            }
+            if !parkedOutgoing.isEmpty { checkParkedExposure(parkedOutgoing) }
             updateCovers()
         }
         stateChanged()
@@ -684,11 +687,12 @@ extension WindowManager {
         if let next = target ?? remembered ?? set.activeTree.windowIDs.first ?? floatingHere {
             // When hiding in a private Space or unhiding an app-hidden app, incoming windows already
             // kept their exact tiles: focus immediately without waiting behind slow AX queues.
-            let keptFrames = hidesInSpace || unhidIncoming.contains(windows[next]?.pid ?? 0)
-            focus(next, afterFrames: !keptFrames)
+            let wasUnhid = unhidIncoming.contains(windows[next]?.pid ?? 0)
+            let keptFrames = hidesInSpace || wasUnhid
+            focus(next, afterFrames: !keptFrames, afterSwitch: wasUnhid)
         } else {
             focused = nil
-            focusDesktop()
+            if !usesAppHiding { focusDesktop() }
         }
         return "workspace \(old + 1) → \(new + 1) on \(d)"
     }
@@ -716,15 +720,18 @@ extension WindowManager {
             let next = set.lastFocused[active].flatMap { windows[$0].map { $0.display == m.display && $0.workspace == active } == true ? $0 : nil }
                 ?? set.activeTree.windowIDs.first ?? floatingHere
             if usesAppHiding {
-                if let next, let nm = windows[next] { _ = NSRunningApplication(processIdentifier: nm.pid)?.activate() }
-                else { focusDesktop() }
+                if let next, let nm = windows[next] {
+                    WindowManager.appSwitch.activate(pid: nm.pid, wid: CGWindowID(next))
+                } else {
+                    focusDesktop()
+                }
             }
             hide(f)
             updateCovers()
             stateChanged()
             checkParkedExposure([f])
             layout([m.display])
-            if let next { focus(next) } else { focused = nil; focusDesktop() }
+            if let next { focus(next) } else { focused = nil; if !usesAppHiding { focusDesktop() } }
         }
         return "moved \(f) \(name(f)) to workspace \(j + 1)\(follow ? " and followed" : "")"
     }
@@ -782,9 +789,9 @@ extension WindowManager {
         let rect = WindowManager.parkRect(display: d.frame, width: size.width, height: size.height,
                                           others: displays.filter { $0.id != d.id }.map(\.frame))
         shown[wid] = rect
-        // Not `final`: macOS keeps the title bar on screen, so a parked window never lands
-        // exactly where asked, and the landing re-check would re-send it after every switch.
-        workers[m.pid]?.submit([(wid, rect)], final: false)
+        // Move-only AX write (~0.36 ms) in the same frame mailbox: rapid switches coalesce cleanly
+        // and never trigger `setSize` when parking or unparking cell-snapping terminals.
+        workers[m.pid]?.submit([(wid, rect)], final: false, moveOnly: true)
     }
 
     /// Bottom-right corner of `display`, or bottom-left if that overlaps other
@@ -1000,10 +1007,13 @@ extension WindowManager {
     }
 
     func focusDesktop() {
-        // Nothing to focus: activate Finder so typing can't reach a parked window.
-        // Async, since activation blocks briefly.
-        DispatchQueue.main.async {
-            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
+        // Nothing to focus: activate Finder off-main so typing can't reach a parked/hidden window.
+        if let finderPid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.processIdentifier {
+            WindowManager.appSwitch.activate(pid: finderPid, wid: 0)
+        } else {
+            DispatchQueue.main.async {
+                NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
+            }
         }
     }
 
@@ -1061,6 +1071,7 @@ extension WindowManager {
             WindowManager.dimQueue.sync { for d in dimsToClose { d.close() } }
         }
         covers.hideAll()
+        WindowManager.appSwitch.flushSync()
         if !appHidden.isEmpty || !appHideLate.isEmpty {
             let pids = Array(appHidden.union(appHideLate))
             appHidden.removeAll()
