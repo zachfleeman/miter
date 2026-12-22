@@ -200,11 +200,13 @@ manager.onConfigReload = { keys.update($0.bindings); SettingsWindow.shared.refre
 manager.onOpenSettings = { SettingsWindow.shared.show(config: manager.config) }
 manager.onCloseSettings = { SettingsWindow.shared.close() }
 manager.onKey = { args in
-    // ctl key set <Meta+Shift+K> <action> [arg] | ctl key delete <combo> | ctl key preset <option|ctrl_option|command>
+    // ctl key set <Meta+Shift+K> <action> [arg] | ctl key delete <combo> | ctl key preset <option|ctrl_option|command> [remap|restore|keep]
     let m = SettingsWindow.shared.model
     m.refresh(manager.config)
     if args.first == "preset", args.count > 1, let preset = KeyPreset(rawValue: args[1]) {
-        m.applyKeyPreset(preset)
+        let mode = args.count > 2 ? args[2].lowercased() : "keep"
+        let adjust = (preset == .command && mode == "remap") || (preset != .command && mode == "restore")
+        m.applyKeyPreset(preset, adjustSystemShortcuts: adjust)
         return
     }
     guard args.count > 1, let combo = KeyCombo.normalize(args[1]) else { return }
@@ -256,6 +258,11 @@ guard keys.start() else {
     exit(1)
 }
 print("Miter running — emergency quit: Cmd+Alt+Ctrl+Shift+Escape, or `miter ctl quit`")
+if config.createdOnFirstRun && !testMode && configPath == nil {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        SettingsWindow.shared.show(config: manager.config, pane: .general)
+    }
+}
 }
 
 // --exec-host: manage nothing; only run allowed `ctl exec` programs.

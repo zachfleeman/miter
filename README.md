@@ -64,7 +64,10 @@ Active borders are rendered in a GPU `CAContext` layer synchronized with WindowS
 ### macOS-friendly defaults and presets
 Default shortcuts use `Option` (`Alt`) and `Ctrl + Option`, leaving standard macOS `Cmd` shortcuts (`Cmd+Tab`, `Cmd+W`, `Cmd+1..9`, `Cmd+Arrows`, `Cmd+H`, `Cmd+-/+`) and `Option+Arrow` word navigation untouched.
 
-If you prefer a two-modifier layout for international keyboards (`Control + Option`) or dedicated `Cmd` bindings, open **Menu Bar › Settings… › Keyboard Shortcuts › Presets** to switch in one click.
+On first launch, Miter opens **Settings › General** so you can verify Accessibility, enable Start at Login, turn off conflicting macOS edge tiling, and pick a shortcut scheme in one place:
+- **Option (`⌥`) — Default:** Leaves `Cmd` shortcuts and `Option+Arrow` word navigation untouched.
+- **Control + Option (`⌃⌥`) — Strict macOS:** Two-modifier layout for international keyboards.
+- **Command (`⌘`) — Super Style:** Dedicated `Cmd` bindings, with optional one-click remapping of macOS screenshot shortcuts (`⌘⇧3–5` → `⌘⌥3–5` and `⌘⌃⇧3–4` → `⌘⌃⌥3–4`, backed up and restorable anytime).
 
 ### Native Settings window and hot-reloaded TOML
 Edit `~/.config/miter/config.toml` in your editor (changes apply on save) or use **Menu Bar › Settings…** (`miter ctl settings`). Settings updates individual lines in place while preserving your comments. A watchdog restores hidden windows if Miter ever crashes or hangs, and layouts persist across restarts.
@@ -201,7 +204,7 @@ miter ctl stack | join left | unjoin | layout [dwindle|master] | scratchpad | to
 miter ctl workspace 3 [next] | move 2 [nofollow] [next] | nextws [skip] [display] | prevws | lastws
 miter ctl display right | todisplay left | wsdisplay right | swapws [left|right|next]
 miter ctl ffm on|off | mff off|monitors|always | newwindow <app> | retile | reload | settings
-miter ctl key preset option|ctrl_option|command
+miter ctl key preset option|ctrl_option|command [remap|restore|keep]
 miter ctl set <section> <key> <value>
 miter ctl dump | miter doctor | miter ctl quit
 ```

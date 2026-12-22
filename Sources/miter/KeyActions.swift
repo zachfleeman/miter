@@ -253,8 +253,19 @@ enum KeyPreset: String, CaseIterable, Identifiable {
         switch self {
         case .option: "Leaves Cmd shortcuts and Option+Arrow word jump untouched"
         case .ctrlOption: "Two-modifier layout for international keyboards (zero Option conflicts)"
-        case .command: "Dedicated Cmd bindings (replaces Cmd+Tab, Cmd+W, Cmd+1..0, Cmd+Arrows)"
+        case .command: "Dedicated Cmd bindings (optionally remaps macOS screenshots to ⌘⌥3–5)"
         }
+    }
+
+    /// Best-effort detection of which preset matches the active `[keys]` bindings.
+    static func detect(from rawKeys: [(combo: String, value: TOMLValue)]) -> KeyPreset? {
+        func has(_ combo: String) -> Bool {
+            rawKeys.contains { KeyCombo.same($0.combo, combo) }
+        }
+        if has("Meta + 1") && has("Meta + W") && has("Meta + Tab") { return .command }
+        if has("Ctrl + Alt + 1") && has("Ctrl + Alt + H") && !has("Alt + 1") { return .ctrlOption }
+        if has("Alt + 1") && has("Alt + H") && !has("Meta + 1") { return .option }
+        return nil
     }
 
     var confirmMessage: String {
@@ -494,7 +505,7 @@ enum KeyPreset: String, CaseIterable, Identifiable {
         case .command:
             return """
             # Command (Super) preset: dedicated Cmd bindings for window management.
-            # Overrides macOS Cmd+Tab, Cmd+W, Cmd+1..0, Cmd+Arrows, Cmd+G, Cmd+H, Cmd+-/=.
+            # Pairs with macOS screenshots remapped to Cmd+Opt+3/4/5 & Cmd+Ctrl+Opt+3/4.
 
             # Focus windows.
             "Meta + Left" = { move_focus = "left" }
@@ -507,6 +518,10 @@ enum KeyPreset: String, CaseIterable, Identifiable {
             "Alt + L" = { move_focus = "right" }
             "Alt + Tab" = "next_window"
             "Alt + Shift + Tab" = "prev_window"
+            "Meta + Alt + Tab" = "next_window"
+            "Meta + Alt + Shift + Tab" = "prev_window"
+            "Meta + Ctrl + Left" = "prev_window"
+            "Meta + Ctrl + Right" = "next_window"
             "Meta + Shift + Space" = "toggle_focus_floating"
 
             # Move / swap windows.
@@ -518,25 +533,42 @@ enum KeyPreset: String, CaseIterable, Identifiable {
             "Alt + Shift + J" = { move_node = "down" }
             "Alt + Shift + K" = { move_node = "up" }
             "Alt + Shift + L" = { move_node = "right" }
+            "Alt + Shift + Left" = { move_node = "left" }
+            "Alt + Shift + Down" = { move_node = "down" }
+            "Alt + Shift + Up" = { move_node = "up" }
+            "Alt + Shift + Right" = { move_node = "right" }
 
             # Layout, stacks, floating, and closing.
             "Meta + W" = "close_window"
             "Meta + J" = "toggle_orientation"
             "Meta + Ctrl + F" = "toggle_fullscreen_within_gaps"
+            "Meta + Alt + Shift + F" = "toggle_fullscreen"
             "Alt + Ctrl + F" = "toggle_fullscreen"
             "Alt + Ctrl + T" = "toggle_window_floating"
             "Meta + G" = "toggle_stack"
+            "Meta + Alt + L" = "toggle_stack"
             "Meta + Alt + Left" = { join_window = "left" }
             "Meta + Alt + Down" = { join_window = "down" }
             "Meta + Alt + Up" = { join_window = "up" }
             "Meta + Alt + Right" = { join_window = "right" }
+            "Alt + Ctrl + Shift + H" = { join_window = "left" }
+            "Alt + Ctrl + Shift + J" = { join_window = "down" }
+            "Alt + Ctrl + Shift + K" = { join_window = "up" }
+            "Alt + Ctrl + Shift + L" = { join_window = "right" }
             "Meta + Alt + G" = "unjoin_windows"
+            "Alt + Ctrl + R" = "unjoin_windows"
 
             # Resize.
-            "Meta + Minus" = { resize_window_shrink = "horizontal" }
-            "Meta + Equal" = { resize_window_grow = "horizontal" }
+            "Alt + Minus" = { resize_window_by = { amount = -50.0 } }
+            "Alt + Equal" = { resize_window_by = { amount = 50.0 } }
+            "Meta + Minus" = { resize_window_grow = "horizontal" }
+            "Meta + Equal" = { resize_window_shrink = "horizontal" }
             "Meta + Shift + Minus" = { resize_window_shrink = "vertical" }
             "Meta + Shift + Equal" = { resize_window_grow = "vertical" }
+            "Meta + Alt + Minus" = { resize_window_by = { amount = 25.0 } }
+            "Meta + Alt + Equal" = { resize_window_by = { amount = -25.0 } }
+            "Meta + Ctrl + Minus" = { resize_window_by = { amount = 100.0 } }
+            "Meta + Ctrl + Equal" = { resize_window_by = { amount = -100.0 } }
 
             # Switch workspaces.
             "Meta + 1" = { switch_to_workspace = 0 }
@@ -583,6 +615,7 @@ enum KeyPreset: String, CaseIterable, Identifiable {
 
             # Multi-display (Cmd + Ctrl + Shift).
             "Ctrl + Alt + Tab" = { focus_display = "next" }
+            "Ctrl + Alt + Shift + Tab" = { focus_display = "prev" }
             "Meta + Ctrl + Shift + Tab" = { swap_workspaces_with_display = "next" }
             "Meta + Ctrl + Shift + Left" = { move_window_to_display = "left" }
             "Meta + Ctrl + Shift + Right" = { move_window_to_display = "right" }
@@ -601,10 +634,11 @@ enum KeyPreset: String, CaseIterable, Identifiable {
             "Meta + Ctrl + Shift + 9" = { move_window_to_workspace = { workspace = 8, display = "next", follow = true } }
             "Meta + Ctrl + Shift + 0" = { move_window_to_workspace = { workspace = 9, display = "next", follow = true } }
 
-            # Launchers and config reload.
-            "Meta + Return" = { new_window = { app = "com.apple.Terminal" } }
+            # Launchers (Ghostty falls back to Terminal automatically if not installed).
+            "Meta + Enter" = { new_window = { app = "com.mitchellh.ghostty" } }
             "Meta + Shift + B" = { new_window = "default_browser" }
             "Meta + Shift + F" = { new_window = { app = "com.apple.finder", item = "New Finder Window" } }
+            "Meta + Shift + M" = { new_window = { app = "com.apple.Music" } }
             "Alt + Ctrl + Escape" = "reload_config"
 
             # Swallow Cmd+H so apps don't disappear from tiling while using Cmd bindings.

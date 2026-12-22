@@ -129,6 +129,11 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 final class SettingsModel: ObservableObject {
     @Published private(set) var config = Config()
     @Published private(set) var startAtLogin = Service.installed
+    @Published private(set) var accessibilityGranted = AXTrust.isTrustedForAllApps()
+    @Published private(set) var macOSEdgeTiling = SystemShortcuts.macOSEdgeTilingEnabled
+    @Published private(set) var screenshotsRemapped = SystemShortcuts.screenshotsRemapped
+    @Published private(set) var hasScreenshotBackup = SystemShortcuts.hasScreenshotBackup
+    @Published var pendingPreset: KeyPreset?
     @Published var error: String?
     @Published var pane: SettingsPane = .general { didSet { SettingsWindow.shared.paneChanged(pane) } }
     /// The app rule open in the editor sheet.
@@ -137,9 +142,46 @@ final class SettingsModel: ObservableObject {
     @Published var draftColors: [HexColor]?
     private var pending: DispatchWorkItem?
 
+    var activePreset: KeyPreset? { KeyPreset.detect(from: config.rawKeys) }
+
     func refresh(_ c: Config) {
         config = c
         startAtLogin = Service.installed
+        refreshSystemStatus()
+    }
+
+    func refreshSystemStatus() {
+        accessibilityGranted = AXTrust.isTrustedForAllApps()
+        macOSEdgeTiling = SystemShortcuts.macOSEdgeTilingEnabled
+        screenshotsRemapped = SystemShortcuts.screenshotsRemapped
+        hasScreenshotBackup = SystemShortcuts.hasScreenshotBackup
+    }
+
+    func disableMacOSEdgeTiling() {
+        if !SystemShortcuts.disableMacOSEdgeTiling() {
+            error = "Couldn't update macOS window tiling preferences"
+        } else {
+            error = nil
+        }
+        refreshSystemStatus()
+    }
+
+    func remapScreenshots() {
+        if !SystemShortcuts.remapScreenshotsForCommandPreset() {
+            error = "Couldn't update macOS screenshot shortcuts"
+        } else {
+            error = nil
+        }
+        refreshSystemStatus()
+    }
+
+    func restoreScreenshots() {
+        if !SystemShortcuts.restoreScreenshots() {
+            error = "Couldn't restore macOS screenshot shortcuts"
+        } else {
+            error = nil
+        }
+        refreshSystemStatus()
     }
 
     /// Writes to the file and reloads now (sooner than the watcher).
@@ -214,10 +256,18 @@ final class SettingsModel: ObservableObject {
         if ConfigFile.edit(config.file, { $0 = TOMLEdit.remove($0, section: "keys", key: combo) }) { manager.run(.reload) }
     }
 
-    func applyKeyPreset(_ preset: KeyPreset) {
+    func applyKeyPreset(_ preset: KeyPreset, adjustSystemShortcuts: Bool = false) {
         if ConfigFile.edit(config.file, { $0 = TOMLEdit.replaceSection($0, section: "keys", body: preset.tomlBody) }) {
             error = nil
+            if adjustSystemShortcuts {
+                if preset == .command {
+                    _ = SystemShortcuts.remapScreenshotsForCommandPreset()
+                } else {
+                    _ = SystemShortcuts.restoreScreenshots()
+                }
+            }
             manager.run(.reload)
+            refreshSystemStatus()
         } else {
             error = "Couldn't write \(config.file)"
         }
@@ -308,6 +358,9 @@ private struct SettingsView: View {
                 }
             }
         }
+        .sheet(item: $model.pendingPreset) { preset in
+            PresetConfirmSheet(preset: preset, model: model)
+        }
     }
 
     @ViewBuilder private var pane: some View {
@@ -327,25 +380,104 @@ private struct SettingsView: View {
 
 private struct GeneralPane: View {
     @ObservedObject var model: SettingsModel
+    private var c: Config { model.config }
+
     var body: some View {
         Form {
-            Section {
+            Section("Setup") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Accessibility permission")
+                        Text(model.accessibilityGranted
+                             ? "Allowed for all applications."
+                             : "Required for Miter to move, resize, and watch windows.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if model.accessibilityGranted {
+                        Label("Granted", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green).font(.callout)
+                    } else {
+                        Button("Open System Settings…") { SystemShortcuts.openAccessibilitySettings() }
+                    }
+                }
                 Toggle(isOn: Binding(get: { model.startAtLogin }, set: { model.setStartAtLogin($0) })) {
                     Text("Start Miter at login")
-                    Text("Runs as a login item, and restarts it if it ever crashes.")
+                    Text("Runs as a login item and restarts automatically if it ever exits unexpectedly.")
+                }
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("macOS built-in edge tiling")
+                        Text(model.macOSEdgeTiling
+                             ? "Turn off so dragging tiles near screen edges doesn't fight Miter."
+                             : "Off (won't interfere with Miter).")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if model.macOSEdgeTiling {
+                        Button("Turn Off") { model.disableMacOSEdgeTiling() }
+                    } else {
+                        Label("Off", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green).font(.callout)
+                    }
                 }
             }
-            Section("Focus") {
+            Section("Shortcut Scheme") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.activePreset?.title ?? "Custom Shortcuts")
+                        Text(model.activePreset?.subtitle ?? "\(c.rawKeys.count) custom bindings in config.toml.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Menu("Change Scheme") {
+                        ForEach(KeyPreset.allCases) { preset in
+                            Button {
+                                model.pendingPreset = preset
+                            } label: {
+                                Text(preset.title)
+                                Text(preset.subtitle)
+                            }
+                        }
+                    }
+                    .fixedSize()
+                }
+                if model.activePreset == .command || model.screenshotsRemapped || model.hasScreenshotBackup {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("macOS screenshot shortcuts")
+                            Text(model.screenshotsRemapped
+                                 ? "Remapped to ⌘⌥3–5 (file) and ⌘⌃⌥3–4 (clipboard) so ⌘⇧3–5 stay free for Miter."
+                                 : "Using standard ⌘⇧3–5 / ⌘⌃⇧3–4 (conflicts with Command-scheme workspace moves).")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if model.screenshotsRemapped {
+                            Button("Restore Defaults") { model.restoreScreenshots() }
+                        } else {
+                            Button("Remap to ⌘⌥3–5") { model.remapScreenshots() }
+                        }
+                    }
+                }
+            }
+            Section("Focus & Pointer") {
                 Toggle(isOn: model.bool("settings", "focus_follows_mouse", \.focusFollowsMouse)) {
                     Text("Focus follows mouse")
-                    Text("The window under the pointer gets the keyboard.")
+                    Text("The window under the pointer receives keyboard focus.")
                 }
-                LabeledContent("Floating windows") {
-                    Text("Super+Shift+Space brings them forward").foregroundStyle(.secondary)
+                Picker(selection: Binding(get: { c.mouseFollowsFocus },
+                                          set: { model.set("settings", "mouse_follows_focus", .string($0.rawValue)) })) {
+                    Text("Off").tag(Config.MouseFollowsFocus.off)
+                    Text("Between displays").tag(Config.MouseFollowsFocus.monitors)
+                    Text("Every window").tag(Config.MouseFollowsFocus.always)
+                } label: {
+                    Text("Move pointer when focus changes")
+                    Text("Keeps scrolling and context menus on the display you switch to.")
                 }
             }
         }
         .formStyle(.grouped)
+        .onAppear { model.refreshSystemStatus() }
     }
 }
 
@@ -441,6 +573,10 @@ private struct LayoutPane: View {
             Section("Animation") {
                 Toggle("Animate windows", isOn: model.bool("settings", "animate", \.animate))
                 Group {
+                    Toggle(isOn: model.bool("settings", "animate_resizes", \.animateResizes)) {
+                        Text("Animate window resizes")
+                        Text("Off snaps resizes in one step while keeping smooth window moves.")
+                    }
                     NumberRow(label: "Duration", value: c.animationDuration, range: 0.05...1.0, step: 0.01, unit: "s", decimals: 2) {
                         model.set("settings", "animation_duration", .number($0))
                     }
@@ -591,13 +727,37 @@ private struct DisplayPicker: View {
 private struct KeysPane: View {
     @ObservedObject var model: SettingsModel
     @State private var search = ""
-    @State private var pendingPreset: KeyPreset?
 
     var body: some View {
         let rows = model.config.rawKeys.filter {
             search.isEmpty || $0.combo.localizedCaseInsensitiveContains(search) || summary($0.value).localizedCaseInsensitiveContains(search)
         }
         Form {
+            if search.isEmpty {
+                Section("Shortcut Scheme") {
+                    ForEach(KeyPreset.allCases) { preset in
+                        let current = model.activePreset == preset
+                        Button {
+                            model.pendingPreset = preset
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: current ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(current ? Color.accentColor : Color.secondary.opacity(0.45))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.title).foregroundStyle(.primary)
+                                    Text(preset.subtitle).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if current {
+                                    Text("Active").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
             ForEach(KeyGroup.allCases, id: \.self) { group in
                 let inGroup = rows.filter { KeyGroup(action: $0.value) == group }
                 if !inGroup.isEmpty {
@@ -623,7 +783,7 @@ private struct KeysPane: View {
             }
             Section {
             } footer: {
-                Text("\(model.config.rawKeys.count) shortcuts in [keys]. Click one to edit, or pick a preset from the toolbar.")
+                Text("\(model.config.rawKeys.count) shortcuts in [keys]. Click any shortcut to edit, or pick a scheme above.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -633,7 +793,7 @@ private struct KeysPane: View {
             Menu {
                 ForEach(KeyPreset.allCases) { preset in
                     Button {
-                        pendingPreset = preset
+                        model.pendingPreset = preset
                     } label: {
                         Text(preset.title)
                         Text(preset.subtitle)
@@ -642,20 +802,9 @@ private struct KeysPane: View {
             } label: {
                 Label("Presets", systemImage: "keyboard")
             }
-            .help("Apply a shortcut preset")
+            .help("Apply a shortcut scheme")
             Button { model.editingKey = KeyDraft(original: nil, value: nil) } label: { Label("Add Shortcut", systemImage: "plus") }
                 .help("Add a shortcut")
-        }
-        .alert("Replace Keyboard Shortcuts?",
-               isPresented: Binding(get: { pendingPreset != nil }, set: { if !$0 { pendingPreset = nil } }),
-               presenting: pendingPreset) { preset in
-            Button("Replace", role: .destructive) {
-                model.applyKeyPreset(preset)
-                pendingPreset = nil
-            }
-            Button("Cancel", role: .cancel) { pendingPreset = nil }
-        } message: { preset in
-            Text(preset.confirmMessage)
         }
         .sheet(item: $model.editingKey) { draft in
             KeyEditor(draft: draft, model: model)
@@ -663,6 +812,50 @@ private struct KeysPane: View {
     }
 
     private func summary(_ v: TOMLValue) -> String { KeyActionValue(v)?.summary ?? describeAction(v) }
+}
+
+/// Confirmation sheet for applying a shortcut preset, with optional macOS screenshot remapping/restoration.
+private struct PresetConfirmSheet: View {
+    let preset: KeyPreset
+    @ObservedObject var model: SettingsModel
+    @State private var adjustSystem = true
+
+    private var offersRemap: Bool { preset == .command && !model.screenshotsRemapped }
+    private var offersRestore: Bool { preset != .command && (model.screenshotsRemapped || model.hasScreenshotBackup) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Apply \(preset.title)?").font(.headline)
+            Text(preset.confirmMessage).font(.callout).foregroundStyle(.secondary)
+            if offersRemap {
+                Toggle(isOn: $adjustSystem) {
+                    Text("Remap macOS screenshot shortcuts to ⌘⌥3–5 & ⌘⌃⌥3–4")
+                    Text("Frees ⌘⇧3–5 and ⌘⌃⇧3–4 for Miter workspaces. Applies immediately and saves a backup so you can restore later.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.top, 4)
+            } else if offersRestore {
+                Toggle(isOn: $adjustSystem) {
+                    Text("Restore macOS screenshot shortcuts (⌘⇧3–5 & ⌘⌃⇧3–4)")
+                    Text("Reverts the remapped screenshot hotkeys back to your saved macOS settings immediately.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.top, 4)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { model.pendingPreset = nil }.keyboardShortcut(.cancelAction)
+                Button("Apply Scheme") {
+                    model.applyKeyPreset(preset, adjustSystemShortcuts: (offersRemap || offersRestore) && adjustSystem)
+                    model.pendingPreset = nil
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 8)
+        }
+        .padding(20)
+        .frame(width: 470)
+    }
 }
 
 /// A shortcut being edited; unknown actions keep their value.
@@ -761,7 +954,7 @@ private struct ArgEditor: View {
                 Image(systemName: "arrow.down").tag("down")
                 Image(systemName: "arrow.up").tag("up")
                 Image(systemName: "arrow.right").tag("right")
-                if value.name == "focus_display" {
+                if value.name == "focus_display" || value.name == "swap_workspaces_with_display" {
                     Text("Next").tag("next")
                     Text("Previous").tag("prev")
                 }
@@ -769,8 +962,10 @@ private struct ArgEditor: View {
             .pickerStyle(.segmented)
         case .workspace:
             workspacePicker
+            displayTargetPicker
         case .moveToWorkspace:
             workspacePicker
+            displayTargetPicker
             Toggle("Go there with it", isOn: $value.follow)
         case .skipEmpty:
             Toggle("Skip empty workspaces", isOn: $value.skipEmpty)
@@ -799,6 +994,22 @@ private struct ArgEditor: View {
     private var workspacePicker: some View {
         Picker("Workspace", selection: $value.workspace) {
             ForEach(0..<max(workspaceCount, value.workspace + 1), id: \.self) { Text("\($0 + 1)").tag($0) }
+        }
+    }
+
+    private var displayTargetPicker: some View {
+        let cur = value.display ?? ""
+        let standard = ["", "next", "prev", "left", "right", "up", "down", "builtin"]
+        return Picker("Display", selection: Binding(get: { cur }, set: { value.display = $0.isEmpty ? nil : $0 })) {
+            Text("Current display").tag("")
+            Text("Other / Next display").tag("next")
+            Text("Previous display").tag("prev")
+            Text("Left").tag("left")
+            Text("Right").tag("right")
+            Text("Up").tag("up")
+            Text("Down").tag("down")
+            Text("Built-in").tag("builtin")
+            if !standard.contains(cur) { Text(cur).tag(cur) }
         }
     }
 }

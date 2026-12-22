@@ -97,6 +97,8 @@ struct Config {
     var path: String?
     /// The file this config is read from and written to.
     var file = Config.defaultPath
+    /// True only when `Config.load` freshly created the default config file on first launch.
+    var createdOnFirstRun = false
     var hotReload = true          // reload when the file changes
     /// Hidden workspaces' windows go to a Space of Miter's own instead of a display corner
     /// (SpaceHider; macOS 26–27.2). Read at start.
@@ -143,9 +145,13 @@ struct Config {
 
     static func load(path: String = defaultPath, fallbackMod: CGEventFlags) -> Config {
         // First run: start from the shipped defaults, as a file, so Settings and edits see them.
+        var created = false
         if !FileManager.default.fileExists(atPath: path), let text = bundledDefault {
             try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            if (try? text.write(toFile: path, atomically: true, encoding: .utf8)) != nil { print("wrote the default config to \(path)") }
+            if (try? text.write(toFile: path, atomically: true, encoding: .utf8)) != nil {
+                created = true
+                print("wrote the default config to \(path)")
+            }
         }
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
             var c = Config()
@@ -167,6 +173,7 @@ struct Config {
         var c = Config()
         c.path = path
         c.file = path
+        c.createdOnFirstRun = created
         var rawAppRules: [TOMLValue] = [], rawWorkspaceRules: [TOMLValue] = []
         for (section, key, value) in entries {
             switch (section, key) {
