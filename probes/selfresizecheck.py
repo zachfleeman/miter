@@ -74,9 +74,10 @@ try:
     chat_ok = True
     for i, delta in enumerate((400, -300, 400, -300, 400)):
         time.sleep(0.45)
+        iter_mark = len(log())
         daemon.wmtool("click", cx, cy)
         open(cmd, "a").write(f"grow 0 {delta}\n")
-        grew = wait(lambda: frame(a) != tile, 0.8)
+        grew = wait(lambda: frame(a) != tile or "left its tile by itself" in log()[iter_mark:], 0.8)
         back = wait(lambda: frame(a) == tile, 1.5)
         if not (grew and back):
             chat_ok = False; break

@@ -79,14 +79,16 @@ public struct Spring: Sendable, Equatable {
         self.dampingRatio = dampingRatio.isFinite ? max(0.2, dampingRatio) : 0.98
     }
 
-    /// Crisp Apple interactive spring (barely perceptible settle, zero bounce).
-    public static let snappy = Spring(response: 0.24, dampingRatio: 0.98)
+    /// Crisp interactive spring (critically damped, zero overshoot, fast settle).
+    public static let snappy = Spring(response: 0.18, dampingRatio: 1.0)
     /// Critically damped smooth spring (zero overshoot).
-    public static let smooth = Spring(response: 0.30, dampingRatio: 1.0)
+    public static let smooth = Spring(response: 0.28, dampingRatio: 1.0)
     /// Energetic subtle-overshoot spring.
-    public static let bouncy = Spring(response: 0.28, dampingRatio: 0.82)
+    public static let bouncy = Spring(response: 0.26, dampingRatio: 0.82)
     /// Fast pop-in / scratchpad / close spring.
-    public static let quick = Spring(response: 0.18, dampingRatio: 0.98)
+    public static let quick = Spring(response: 0.16, dampingRatio: 1.0)
+    /// Ultra-crisp pure-GPU focus border glide (~145 ms settle with velocityEpsilon = 12).
+    public static let focusGlide = Spring(response: 0.085, dampingRatio: 1.0)
 
     /// Advances `(value, velocity)` toward `target` by `dt` seconds.
     public func step(value: inout Double, velocity: inout Double, target: Double, dt: Double) {
@@ -196,11 +198,11 @@ public struct SpringRect: Sendable, Equatable {
 
     /// Advances all 4 channels by `dt`; returns `true` once every channel has settled.
     @discardableResult
-    public mutating func step(dt: Double, spring: Spring) -> Bool {
-        let sx = x.step(dt: dt, spring: spring)
-        let sy = y.step(dt: dt, spring: spring)
-        let sw = width.step(dt: dt, spring: spring)
-        let sh = height.step(dt: dt, spring: spring)
+    public mutating func step(dt: Double, spring: Spring, epsilon: Double = 0.5, velocityEpsilon: Double = 2.0) -> Bool {
+        let sx = x.step(dt: dt, spring: spring, epsilon: epsilon, velocityEpsilon: velocityEpsilon)
+        let sy = y.step(dt: dt, spring: spring, epsilon: epsilon, velocityEpsilon: velocityEpsilon)
+        let sw = width.step(dt: dt, spring: spring, epsilon: epsilon, velocityEpsilon: velocityEpsilon)
+        let sh = height.step(dt: dt, spring: spring, epsilon: epsilon, velocityEpsilon: velocityEpsilon)
         return sx && sy && sw && sh
     }
 }

@@ -13,7 +13,7 @@ enum Command: Sendable {
     case fullscreen               // native macOS fullscreen
     case close
     case closeWindow(WindowID)
-    case resize(pixels: Double, axis: Orientation?, window: WindowID?)
+    case resize(pixels: Double, axis: Orientation?, window: WindowID?, isRepeat: Bool = false)
     case setFocusFollowsMouse(Bool)
     case setMouseFollowsFocus(Config.MouseFollowsFocus)
     case switchWorkspace(Int, display: String? = nil)       // 0-based
@@ -118,7 +118,7 @@ enum Command: Sendable {
             guard px.isFinite else { return nil }
             let axis: Orientation? = p.count > 2 ? (p[2] == "height" ? .vertical : p[2] == "width" ? .horizontal : nil) : nil
             let wid = p.count > 3 ? WindowID(p[3]) : nil
-            self = .resize(pixels: px, axis: axis, window: wid)
+            self = .resize(pixels: px, axis: axis, window: wid, isRepeat: false)
         case "ffm": self = .setFocusFollowsMouse(p.count > 1 && p[1] == "on")
         case "mff":
             switch p.count > 1 ? p[1].lowercased() : "" {
@@ -185,19 +185,27 @@ extension WindowManager {
         guard let target = resolveApp(spec) ?? fallbacks[spec].flatMap({ resolveApp($0) }) else {
             what = "new window: can't find app \(spec)"; return what
         }
-        let isRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).isEmpty
+        let runningWorker = workers.values.first { $0.bundleID == target.bundleID }
+        let runningApp = runningWorker != nil ? NSRunningApplication(processIdentifier: runningWorker!.pid)
+            : NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).first
+        let isRunning = runningApp != nil
         reserveSlot(for: target.bundleID, timeout: isRunning ? 1.5 : 6)
-        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).first,
-           let worker = workers[running.processIdentifier] {
-            if appHidden.contains(running.processIdentifier) {
+        if let running = runningApp, let worker = runningWorker ?? workers[running.processIdentifier] {
+            let wasHidden = appHidden.contains(running.processIdentifier)
+            if wasHidden {
                 unhideApp(running.processIdentifier, parkHidden: true)
             }
-            worker.pressMenuItem(menu: menu, item: item) { [weak self] ok, ns in
-                if ok {
-                    self?.log(String(format: "  pressed %@ › %@ in %@ (%.1f ms)", menu, item, worker.name, Double(ns) / 1e6))
-                } else {
-                    self?.log("  \(menu) › \(item) not found in \(worker.name); opening the app")
-                    NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
+            if worker.hasKnownMissingMenuItem(menu: menu, item: item) {
+                log("  \(menu) › \(item) not in \(worker.name) (cached); opening the app")
+                NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
+            } else {
+                worker.pressMenuItem(menu: menu, item: item, afterFrames: wasHidden) { [weak self] ok, ns in
+                    if ok {
+                        self?.log(String(format: "  pressed %@ › %@ in %@ (%.1f ms)", menu, item, worker.name, Double(ns) / 1e6))
+                    } else {
+                        self?.log("  \(menu) › \(item) not found in \(worker.name); opening the app")
+                        NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
+                    }
                 }
             }
             what = "new window: \(worker.name)"
@@ -250,7 +258,7 @@ extension WindowManager {
         let floatingHere = windows.first { $0.value.display == d && $0.value.workspace == set.active && $0.value.floating }?.key
         var edgePick: WindowID? = nil
         if let dir, prefer == nil {
-            let candidates = frontFrames().merging(readFloating()) { tile, _ in tile }.filter { here($0.key) }
+            let candidates = frontFrames().merging(visibleFloating()) { tile, _ in tile }.filter { here($0.key) }
             switch dir {
             case .right: edgePick = candidates.min { $0.value.midX < $1.value.midX }?.key
             case .left:  edgePick = candidates.max { $0.value.midX < $1.value.midX }?.key
@@ -269,6 +277,7 @@ extension WindowManager {
         focusedDisplay = d
         suppressFollowUntil = nowNS() + 400_000_000
         CGWarpMouseCursorPosition(CGPoint(x: disp.visible.midX, y: disp.visible.midY))
+        CGAssociateMouseAndMouseCursorPosition(1)
         focusDesktop()
         refreshBar()
         return "(empty)"
@@ -301,11 +310,12 @@ extension WindowManager {
             ? (changedWindow || changedDisplay)
             : changedDisplay
         guard shouldWarp else { return }
-        let rect = restingFrame(f) ?? shown[f] ?? SkyLight.bounds(f).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+        let rect = restingFrame(f) ?? shown[f] ?? BorderFollower.shared.cachedFloatingFrame(f).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
         guard let r = rect else { return }
         suppressFollowUntil = max(suppressFollowUntil, nowNS() + 250_000_000)
         mouseRejected = nil
         CGWarpMouseCursorPosition(CGPoint(x: r.midX, y: r.midY))
+        CGAssociateMouseAndMouseCursorPosition(1)
     }
 
 
@@ -429,6 +439,7 @@ extension WindowManager {
         config = Config.load(path: config.file, fallbackMod: fallbackMod)
         configStamp = Config.stamp(config.file)
         resolvedApps = [:]
+        warmResolvedApps()
         if (old.border, old.borderWidth, old.borderRadius, old.borderAngle, old.borderGlowRadius, old.borderGlowOpacity)
             != (config.border, config.borderWidth, config.borderRadius, config.borderAngle, config.borderGlowRadius, config.borderGlowOpacity)
             || old.borderColors != config.borderColors || old.inactiveColors != config.inactiveColors || old.inactiveBorder != config.inactiveBorder {
@@ -506,6 +517,12 @@ extension WindowManager {
             for pid in Array(appHidden.union(appHideLate)) { unhideApp(pid, parkHidden: true) }
             updateCovers()
         }
+        if config.screenCaptureTransitions && !hidesInSpace {
+            WorkspaceCurtain.shared.warmDisplays()
+        } else {
+            cancelAllCurtains()
+            WorkspaceCurtain.shared.clearCache()
+        }
         if old.masterRatio != config.masterRatio {
             // Workspaces still at the old default master width follow the new one.
             for set in spaces.values { for i in 0..<set.count where abs(set.masterRatio[i] - old.masterRatio) < 0.001 { set.masterRatio[i] = config.masterRatio } }
@@ -581,8 +598,8 @@ extension WindowManager {
             askToClose(wid, m)
             what = "close \(wid)"
 
-        case .resize(let px, let axis, let window):
-            what = handleResize(px, axis, window)
+        case .resize(let px, let axis, let window, let isRepeat):
+            what = handleResize(px, axis, window, isRepeat: isRepeat)
 
         case .setAnimate(let on):
             config.animate = on
@@ -669,6 +686,7 @@ extension WindowManager {
 
         case .setFocusFollowsMouse(let on):
             config.focusFollowsMouse = on
+            onFocusFollowsMouseChanged?(on)
             what = "focus follows mouse \(on ? "on" : "off")"
 
         case .setMouseFollowsFocus(let mode):
@@ -837,7 +855,7 @@ extension WindowManager {
 
     func handleFullscreen() -> String {
         var what = ""
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let front = activeAppPID
         if let f = focused, let m = windows[f], m.pid == front, !awayOn(m.display) {
             // Leaving native fullscreen makes a new window; this puts it back in place.
             // Move `f` out of any private Space back to desktop Space first so macOS enters fullscreen cleanly.
@@ -857,14 +875,15 @@ extension WindowManager {
         return what
     }
 
-    func handleResize(_ px: Double, _ axis: Orientation?, _ window: WindowID?) -> String {
+    func handleResize(_ px: Double, _ axis: Orientation?, _ window: WindowID?, isRepeat: Bool = false) -> String {
         guard px.isFinite, let f = window ?? focused, let m = windows[f], !m.floating,
               m.workspace == spaces[m.display]?.active,
               let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] else { return "" }
+        let animateResize = !isRepeat
         if let set = spaces[m.display], set.modes[set.active] == .master, axis != .vertical {
             let grow = tree.windowIDs.first == f ? px : -px
             set.masterRatio[set.active] = min(0.9, max(0.1, set.masterRatio[set.active] + grow / d.visible.width))
-            layout([m.display])
+            layout([m.display], animated: animateResize)
             return "master width \(Int(set.masterRatio[set.active] * 100))%"
         }
         // resize_window_by has no axis: try width, then height.
@@ -880,7 +899,7 @@ extension WindowManager {
             unchecked.formUnion(tree.windowIDs.filter { minSizes[$0] != nil })
             heldResize = (f, px, axis, nowNS())
         }
-        layout([m.display])
+        layout([m.display], animated: animateResize)
         return "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done != nil ? "" : held ? " (held: a minimum size is in the way)" : " (no divider)")"
     }
 
@@ -980,23 +999,21 @@ extension WindowManager {
         return what
     }
 
-    /// Reserves a tile for `bundleID`'s next window and lays out now, so
-    /// neighbours make room while the app opens it.
+    /// Records pure intent metadata (`display`, `workspace`, `splitTarget`) for `bundleID`'s next
+    /// window without prematurely shrinking existing tiles into an empty hole. When the window
+    /// actually arrives, `adoptCreated` inserts it and resizes neighbors in the exact same turn.
     func reserveSlot(for bundleID: String, timeout: Double) {
         let id = nextPlaceholder
         nextPlaceholder &+= 1
         let display = commandDisplay() ?? displays.first?.id ?? 0
-        guard let d = displays.first(where: { $0.id == display }) else { return }
-        trees[display]?.insert(id, splitting: focused, in: d.visible, gap: config.innerGap)
-        slots[bundleID, default: []].append(Slot(id: id, display: display))
+        guard let ws = spaces[display]?.active else { return }
+        let splitTarget = focused.flatMap { windows[$0]?.display == display && windows[$0]?.workspace == ws && windows[$0]?.floating == false ? $0 : nil }
+        slots[bundleID, default: []].append(Slot(id: id, display: display, workspace: ws, splitTarget: splitTarget, createdAt: nowNS()))
         log("  reserved a slot for \(bundleID)")
-        layout([display], instantFor: bundleID)
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             guard let self, let i = self.slots[bundleID]?.firstIndex(where: { $0.id == id }) else { return }
             self.slots[bundleID]?.remove(at: i)
-            self.spaces[display]?.remove(id)
             self.log("  reserved slot for \(bundleID) expired")
-            self.layout([display])
         }
     }
 
@@ -1004,10 +1021,7 @@ extension WindowManager {
         guard var list = slots[bundleID], !list.isEmpty else { return nil }
         let slot = list.removeFirst()
         slots[bundleID] = list
-        guard trees[slot.display]?.contains(slot.id) == true else {
-            spaces[slot.display]?.remove(slot.id)   // workspace changed meanwhile: drop it
-            return nil
-        }
+        guard spaces[slot.display]?.active == slot.workspace else { return nil }
         return slot
     }
 
@@ -1015,6 +1029,45 @@ extension WindowManager {
 
     /// `default_browser`, a bundle id or an app name. Cached until reload (the
     /// lookup is slow).
+    /// Pre-warms LaunchServices resolution for all configured `new_window` keybindings off-main
+    /// so the first press of any app-launch hotkey hits `resolvedApps` in 0 µs instead of stalling
+    /// `@MainActor` for 7–10 ms.
+    func warmResolvedApps() {
+        var specs = Set<String>()
+        for b in config.bindings {
+            if case .newWindow(let spec, _, _) = b.command,
+               !spec.contains("/"), !spec.contains(".."), resolvedApps[spec] == nil {
+                specs.insert(spec)
+            }
+        }
+        guard !specs.isEmpty else { return }
+        let list = Array(specs)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let ws = NSWorkspace.shared
+            var resolved: [String: (url: URL, bundleID: String)] = [:]
+            for spec in list {
+                var url: URL?
+                if spec == "default_browser" {
+                    url = ws.urlForApplication(toOpen: URL(string: "https://example.com")!)
+                } else if let u = ws.urlForApplication(withBundleIdentifier: spec) {
+                    url = u
+                } else {
+                    let candidate = URL(fileURLWithPath: "/Applications/\(spec).app")
+                    if FileManager.default.fileExists(atPath: candidate.path) { url = candidate }
+                }
+                if let url, let bid = Bundle(url: url)?.bundleIdentifier {
+                    resolved[spec] = (url, bid)
+                }
+            }
+            guard !resolved.isEmpty else { return }
+            let found = resolved
+            DispatchQueue.main.async {
+                guard let self else { return }
+                for (k, v) in found where self.resolvedApps[k] == nil { self.resolvedApps[k] = v }
+            }
+        }
+    }
+
     func resolveApp(_ spec: String) -> (url: URL, bundleID: String)? {
         guard !spec.contains("/"), !spec.contains("..") else { return nil }
         if let hit = resolvedApps[spec] { return hit }
@@ -1156,7 +1209,7 @@ extension WindowManager {
     func borderCheck(_ border: Border, around f: WindowID) -> String? {
         guard let real = SkyLight.bounds(f), let placed = border.placedFrame else { return nil }
         let off = max(abs(real.minX - placed.minX), abs(real.minY - placed.minY), abs(real.maxX - placed.maxX), abs(real.maxY - placed.maxY))
-        let (order, owners) = WindowManager.onScreenOrder()
+        let (order, owners, _) = WindowManager.onScreenOrder()
         guard let mine = order.firstIndex(of: f) else { return nil }
         let ring = order.firstIndex(of: border.windowID)          // nil: above them all (cut-outs)
         let others = windows.compactMap { wid, m -> (at: Int, frame: CGRect)? in

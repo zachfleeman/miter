@@ -11,6 +11,10 @@ struct DiscoveredWindow: Sendable {
     var dialog = false       // managed, always floating
     /// The minimum size the app gives the WindowServer (NSWindow minSize and the like), read once.
     var minSize: CGSize? = nil
+    /// WindowServer resolved corner radius, read off-main alongside `minSize`.
+    var cornerRadius: CGFloat? = nil
+    /// WindowServer window level (0 normal, 3 floating, 8 modal), read once off-main.
+    var level: Int? = nil
 }
 
 /// Dialog subroles: managed as floating windows, never tiled.
@@ -25,13 +29,16 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     let name: String
     let bundleID: String?
     private let queue: DispatchQueue
+    private let focusQueue: DispatchQueue
     private let axApp: AXUIElement
 
     // Queue-owned state.
     private var elements: [WindowID: AXUIElement] = [:]
+    private var elementToWid: [AXUIElement: WindowID] = [:]
     private var lastApplied: [WindowID: Rect] = [:]
     private var generation: [WindowID: Int] = [:]
     private var landedGen: [WindowID: Int] = [:]
+    private var manualAXEnabled = false
 
     // Main-thread-owned.
     var observer: AXObserver?
@@ -46,11 +53,41 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         name = app.localizedName ?? "pid \(app.processIdentifier)"
         bundleID = app.bundleIdentifier
         queue = DispatchQueue(label: "ax.\(name)", qos: .userInteractive)
+        focusQueue = DispatchQueue(label: "ax.\(name).focus", qos: .userInteractive)
         axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, AppWorker.messagingTimeout)
-        // Electron apps (VS Code, Slack…) build their AX tree only when asked to; others ignore this.
-        let app = axApp
-        queue.async { AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) }
+        // Do NOT set `AXManualAccessibility = true` eagerly: Electron/Chromium apps expose top-level
+        // NSWindow AX attributes via AppKit natively, whereas `AXManualAccessibility` forces full
+        // Blink DOM AX tree serialization across every renderer on every resize. Enabled lazily
+        // only if an on-screen window is missing from `AXWindows` or `AXCloseButton` is unavailable.
+    }
+
+    /// Lazily enables `AXManualAccessibility` once per app (for Electron/CEF/Java apps that hide
+    /// windows or close buttons until requested).
+    func enableManualAccessibility(then: (@MainActor @Sendable () -> Void)? = nil) {
+        urgent { [self] in
+            if !manualAXEnabled {
+                manualAXEnabled = true
+                AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            }
+            if let then { DispatchQueue.main.async { then() } }
+        }
+    }
+
+    /// Synchronously releases any held `AXEnhancedUserInterface = false` lease before Miter exits
+    /// or drops the app (bounded wait so hung apps can never stall exit).
+    func releaseQuietLeaseSync(timeout: Double = 0.05) {
+        let sem = DispatchSemaphore(value: 0)
+        queue.async { [self] in
+            euiRestoreWork?.cancel()
+            euiRestoreWork = nil
+            if euiHeldOff {
+                euiHeldOff = false
+                AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + timeout)
     }
 
     var appElement: AXUIElement { axApp }
@@ -58,10 +95,16 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     // MARK: Discovery
 
     /// Enumerate the app's windows and deliver them on main: the manageable ones (nil if the
-    /// app didn't answer), its focused window, skipped windows with reasons, `stuck` ones whose
-    /// attributes timed out, and the off-main on-screen window map (avoids main-thread CGWindowList calls).
-    func discover(_ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, [WindowID: String], Set<WindowID>, [WindowID: pid_t]) -> Void) {
+    /// app didn't answer), its focused window, whether it's the front process, skipped windows
+    /// with reasons, `stuck` ones whose attributes timed out, the off-main on-screen window map,
+    /// and (only when tracked windows went unlisted) the off-main existing-window set.
+    /// `launching`: uses a short 40 ms AX timeout so cold-launching apps never wedge `worker.queue`
+    /// for 250 ms right as their first window maps onto screen.
+    func discover(launching: Bool = false,
+                  _ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, Bool, [WindowID: String], Set<WindowID>, [WindowID: pid_t], Set<WindowID>?) -> Void) {
         urgent { [self] in
+            if launching { AXUIElementSetMessagingTimeout(axApp, 0.04) }
+            defer { if launching { AXUIElementSetMessagingTimeout(axApp, AppWorker.messagingTimeout) } }
             var found: [DiscoveredWindow] = []
             var skipped: [WindowID: String] = [:]
             var stuck = Set<WindowID>()
@@ -80,7 +123,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 if hErr == .apiDisabled || hErr == .cannotComplete {
                     apiDenied.set(hErr == .apiDisabled ? 1 : 0)
                     let onScreenMap = WindowManager.onScreenWindows()
-                    DispatchQueue.main.async { done(nil, nil, [:], [], onScreenMap) }
+                    let front = SkyLight.isFrontProcess(pid)
+                    DispatchQueue.main.async { done(nil, nil, front, [:], [], onScreenMap, nil) }
                     return
                 }
                 if hErr == .success, let dict = hRaw as? NSDictionary,
@@ -90,7 +134,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                        wErr != .noValue && wErr != .attributeUnsupported {
                         apiDenied.set(wErr == .apiDisabled ? 1 : 0)
                         let onScreenMap = WindowManager.onScreenWindows()
-                        DispatchQueue.main.async { done(nil, nil, [:], [], onScreenMap) }
+                        let front = SkyLight.isFrontProcess(pid)
+                        DispatchQueue.main.async { done(nil, nil, front, [:], [], onScreenMap, nil) }
                         return
                     }
                     apiDenied.set(0)
@@ -98,8 +143,13 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     if let fEntry = appEntry.object(forKey: kAXFocusedWindowAttribute) as? NSDictionary,
                        let fVal = fEntry.object(forKey: "value"),
                        CFGetTypeID(fVal as CFTypeRef) == AXUIElementGetTypeID() {
-                        var fw: CGWindowID = 0
-                        if _AXUIElementGetWindow(fVal as! AXUIElement, &fw) == .success { hierFocused = fw }
+                        let fel = fVal as! AXUIElement
+                        if let cached = elementToWid[fel] {
+                            hierFocused = cached
+                        } else {
+                            var fw: CGWindowID = 0
+                            if _AXUIElementGetWindow(fel, &fw) == .success { hierFocused = fw }
+                        }
                     }
                     haveFocused = true
                     hierRoot = dict
@@ -113,7 +163,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 if err != .success && err != .noValue && err != .attributeUnsupported {
                     apiDenied.set(err == .apiDisabled ? 1 : 0)
                     let onScreenMap = WindowManager.onScreenWindows()
-                    DispatchQueue.main.async { done(nil, nil, [:], [], onScreenMap) }
+                    let front = SkyLight.isFrontProcess(pid)
+                    DispatchQueue.main.async { done(nil, nil, front, [:], [], onScreenMap, nil) }
                     return
                 }
                 apiDenied.set(0)
@@ -122,8 +173,13 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
             for w in wins {
                 var wid: CGWindowID = 0
-                // May fail transiently; a later rescan picks it up.
-                guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { continue }
+                if let cached = elementToWid[w], !seen.contains(cached) {
+                    wid = cached
+                } else {
+                    // May fail transiently; a later rescan picks it up.
+                    guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { continue }
+                    elementToWid[w] = wid
+                }
                 var batch: [AnyObject?]?
                 if let winDict = hierRoot?.object(forKey: w) as? NSDictionary {
                     var timedOut = false
@@ -170,7 +226,9 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     continue
                 }
                 let resizable: Bool
-                if resizableCache[wid] == true {
+                if dialog {
+                    resizable = false
+                } else if resizableCache[wid] == true {
                     resizable = true
                 } else {
                     var settable: DarwinBoolean = false
@@ -179,19 +237,25 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     if resizable { resizableCache[wid] = true }
                 }
                 AXUIElementSetMessagingTimeout(w, AppWorker.messagingTimeout)
-                // Carried on every scan once read. An app that sets it as it shows the window gets it
-                // to the WindowServer ~250 ms later: read again on the window's first few scans.
-                if limits[wid] == nil, limitReads[wid, default: 0] < 6 {
+                // Carried on every scan once read. Single `SLSWindowQueryWindows` iterator fetches
+                // both `minSize` and `cornerRadius`; `limitReads` retries up to 6 scans for late limits.
+                if (limits[wid] == nil && limitReads[wid, default: 0] < 6) || cornersCache[wid] == nil {
                     limitReads[wid, default: 0] += 1
-                    limits[wid] = SkyLight.sizeLimits(wid)?.min
+                    if let meta = SkyLight.windowMetadata(wid) {
+                        if limits[wid] == nil { limits[wid] = meta.min }
+                        if cornersCache[wid] == nil { cornersCache[wid] = meta.corner }
+                    }
                 }
+                if levelsCache[wid] == nil { levelsCache[wid] = SkyLight.level(wid) }
                 elements[wid] = w
                 lastSeen[wid] = frame
                 seen.insert(wid)
                 found.append(DiscoveredWindow(wid: wid, frame: frame, resizable: resizable,
                                               title: a[7] as? String ?? "", dialog: dialog,
-                                              minSize: limits[wid]))
+                                              minSize: limits[wid], cornerRadius: cornersCache[wid],
+                                              level: levelsCache[wid]))
             }
+            var hadUnlisted = false
             for gone in Set(elements.keys).subtracting(seen) {
                 // An invalid handle means the window really closed, not an AX glitch.
                 var closed = false
@@ -204,9 +268,10 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 }
                 // Keep `elements[gone]` when the element is still valid and not explicitly skipped
                 // (e.g. hidden workspace / transient AX glitch) so `rescan`'s `keep` preserves AX handles.
-                guard closed || skipped[gone] != nil else { continue }
-                elements[gone] = nil
+                guard closed || skipped[gone] != nil else { hadUnlisted = true; continue }
+                if let el = elements.removeValue(forKey: gone) { elementToWid[el] = nil }
                 lastApplied[gone] = nil
+                snappedSize[gone] = nil
                 generation[gone] = nil
                 landedGen[gone] = nil
                 offTarget.remove(gone)
@@ -214,23 +279,57 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 unverified.remove(gone)
                 limits[gone] = nil
                 limitReads[gone] = nil
+                cornersCache[gone] = nil
+                levelsCache[gone] = nil
                 resizableCache[gone] = nil
                 if closed { parkedFrom[gone] = nil }
             }
             let focused = haveFocused ? hierFocused : focusedWindowID()
+            let front = SkyLight.isFrontProcess(pid)
             let onScreenMap = WindowManager.onScreenWindows()
-            DispatchQueue.main.async { done(found, focused, skipped, stuck, onScreenMap) }
+            // Only pay for `existingWindowIDs()` off-main when this app might have unlisted windows
+            // (including app-hidden windows whose AX list came back empty).
+            let needExisting = hadUnlisted || (found.isEmpty && !launching)
+            let existingIDs: Set<WindowID>? = needExisting ? WindowManager.existingWindowIDs() : nil
+            DispatchQueue.main.async { done(found, focused, front, skipped, stuck, onScreenMap, existingIDs) }
         }
     }
 
     /// The app's focused window and, with `andFront`, whether the app is the one in front.
+    /// Runs on a dedicated coalescing focus queue so bursts of `AXFocusedWindowChanged` +
+    /// `AXMainWindowChanged` + `didActivate` never stall `worker.queue` (`inspectCreated` / `applyFrames`).
     func readFocused(andFront: Bool = false, _ done: @escaping @MainActor (WindowID?, Bool) -> Void) {
-        urgent { [self] in
+        focusLock.lock()
+        focusPending.append((andFront, done))
+        let schedule = !focusDrainScheduled
+        focusDrainScheduled = true
+        focusLock.unlock()
+        if schedule { focusQueue.async { [self] in drainFocusReads() } }
+    }
+
+    private func drainFocusReads() {
+        while true {
+            focusLock.lock()
+            let batch = focusPending
+            focusPending = []
+            if batch.isEmpty {
+                focusDrainScheduled = false
+                focusLock.unlock()
+                return
+            }
+            focusLock.unlock()
             let f = focusedWindowID()
-            let front = andFront && SkyLight.isFrontProcess(pid)
-            DispatchQueue.main.async { done(f, front) }
+            let needFront = batch.contains(where: \.andFront)
+            let front = needFront && SkyLight.isFrontProcess(pid)
+            DispatchQueue.main.async {
+                for item in batch { item.done(f, item.andFront && front) }
+            }
         }
     }
+
+    private let focusLock = NSLock()
+    private var focusPending: [(andFront: Bool, done: @MainActor (WindowID?, Bool) -> Void)] = []
+    private var focusDrainScheduled = false
 
     private func focusedWindowID() -> WindowID? {
         var value: CFTypeRef?
@@ -245,21 +344,32 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     // Mailbox: callers overwrite each window's desired frame; the queue applies the newest,
     // so a slow app gets fewer, larger steps and the final frame always lands.
     private let lock = NSLock()
-    private var pending: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool)] = [:]
+    private var pending: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool, isPark: Bool)] = [:]
     private var pendingDone: [@Sendable (UInt64, Int) -> Void] = []
     private var drainScheduled = false
     private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
     private var deferred: [() -> Void] = []     // lock-guarded; runs after the next frames
     private var stepsSinceFinal = 0   // queue-owned
-    private var enhancedUI: Bool?     // queue-owned; AXEnhancedUserInterface
+    // Leased `AXEnhancedUserInterface` suppression (queue-owned): read fresh when starting a new
+    // lease, held `false` across nested/consecutive writes (eliminating 240 IPC/s + Chromium AX
+    // churn during animations), and restored once ~220 ms after the last write settles.
+    private var euiLeaseDepth = 0
+    private var euiHeldOff = false
+    private var euiLeaseGen = 0
+    private var euiRestoreWork: DispatchWorkItem?
     /// Called on this queue with the width and/or height a window won't shrink below.
     var onMinSize: (@Sendable (WindowID, Double?, Double?) -> Void)?
     /// Called on this queue when a window rests somewhere other than the frame asked for
     /// (wid, asked, actual), and once more when it is back where asked.
     var onLanded: (@Sendable (WindowID, Rect, Rect) -> Void)?
-    /// The landing check of the latest resting frame sent for a window is over (it landed, or the
-    /// last read-back, at 450 ms, is in): a change after this isn't ours.
-    var onSettled: (@Sendable (WindowID) -> Void)?
+    /// The landing check of the latest resting frame sent for a window is over. `verifiedAt` is
+    /// non-nil ONLY when an actual bounds/AX read confirmed landing (timestamp captured before the read).
+    var onSettled: (@Sendable (WindowID, UInt64?) -> Void)?
+    /// Optional diagnostic callback when `close(_:)` falls back or fails (verbose logging).
+    var onCloseInfo: (@Sendable (WindowID, String) -> Void)?
+    /// Fired when a window we asked to close ordered itself off screen (`SLSWindowIsOrderedIn == false`)
+    /// without destroying its window or firing `kAXUIElementDestroyed` (e.g. Mac Catalyst Clock).
+    var onCloseGone: (@Sendable (WindowID) -> Void)?
     /// Above a terminal's cell snapping (the 4 px slack below). A window this little over
     /// is asked for less before it counts as a minimum.
     static let minSizeSlack = 24.0
@@ -267,7 +377,56 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private var lastSeen: [WindowID: Rect] = [:]   // queue-owned: each window's frame as last read
     private var unverified: Set<WindowID> = []     // queue-owned: last written as an animation step
     private var snapsToSteps = false            // queue-owned: this app rounds sizes (terminal cells)
+    /// Per-window verified cell-snapped size (`asked` tile size → `actual` cell-rounded size).
+    private var snappedSize: [WindowID: (asked: CGSize, actual: CGSize)] = [:]
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
+
+    /// Cached display bounds (updated on startup and `displaysChanged()`, never queries WindowServer inside AX loops).
+    nonisolated(unsafe) private static var displayBoundsLock = os_unfair_lock()
+    nonisolated(unsafe) private static var cachedDisplayBounds: [CGRect] = []
+
+    static func setDisplayBounds(_ bounds: [CGRect]) {
+        os_unfair_lock_lock(&displayBoundsLock)
+        cachedDisplayBounds = bounds
+        os_unfair_lock_unlock(&displayBoundsLock)
+    }
+
+    private static func displayBounds() -> [CGRect] {
+        os_unfair_lock_lock(&displayBoundsLock)
+        let cached = cachedDisplayBounds
+        os_unfair_lock_unlock(&displayBoundsLock)
+        if !cached.isEmpty { return cached }
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+    }
+
+    /// Display index owning `r` by maximum intersection area (fallback: nearest center). Safe for
+    /// corner-parked windows whose midpoint lies past the display edge.
+    private static func displayInfo(for r: Rect) -> (index: Int, bounds: CGRect)? {
+        let displays = displayBounds()
+        guard !displays.isEmpty else { return nil }
+        let cr = CGRect(x: r.x, y: r.y, width: max(1, r.width), height: max(1, r.height))
+        var bestIdx = 0
+        var bestArea: CGFloat = -1
+        for (i, d) in displays.enumerated() {
+            let inter = d.intersection(cr)
+            let area = inter.isNull ? 0 : inter.width * inter.height
+            if area > bestArea { bestArea = area; bestIdx = i }
+        }
+        if bestArea > 0 { return (bestIdx, displays[bestIdx]) }
+        let cx = r.midX, cy = r.midY
+        var nearestIdx = 0
+        var bestDist = Double.greatestFiniteMagnitude
+        for (i, d) in displays.enumerated() {
+            let dx = min(max(cx, d.minX), d.maxX) - cx
+            let dy = min(max(cy, d.minY), d.maxY) - cy
+            let dist = dx * dx + dy * dy
+            if dist < bestDist { bestDist = dist; nearestIdx = i }
+        }
+        return (nearestIdx, displays[nearestIdx])
+    }
 
     /// Moving average of this app's resize time (ms).
     var resizeCostMs: Double {
@@ -286,19 +445,24 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
     /// Whether a frame at this origin and size lies within one display.
     static func fitsOnScreen(x: Double, y: Double, width: Double, height: Double) -> Bool {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return true }
+        let displays = displayBounds()
+        guard !displays.isEmpty else { return true }
         let r = CGRect(x: x, y: y, width: width, height: height).insetBy(dx: 1, dy: 1)
-        return ids.prefix(Int(count)).contains { CGDisplayBounds($0).contains(r) }
+        return displays.contains { $0.contains(r) }
     }
 
     /// Request frames. Only `final` (resting) frames are verified and retried.
     /// `onDone(ns, steps)` runs on this queue after the drain that applies them.
-    func submit(_ batch: [(WindowID, Rect)], final: Bool, moveOnly: Bool = false, onDone: (@Sendable (UInt64, Int) -> Void)? = nil) {
+    func submit(_ batch: [(WindowID, Rect)], final: Bool, moveOnly: Bool = false, isPark: Bool = false,
+                onDone: (@Sendable (UInt64, Int) -> Void)? = nil) {
         guard !batch.isEmpty else { return }
         lock.lock()
-        for (wid, rect) in batch { pending[wid] = (rect, final, moveOnly) }
+        for (wid, rect) in batch {
+            // Never let a subsequent non-park `moveOnly` step overwrite an un-drained single-shot size write.
+            let hadPendingSize = pending[wid].map { !$0.moveOnly && !$0.isPark } ?? false
+            let effMoveOnly = isPark ? true : (moveOnly && !hadPendingSize)
+            pending[wid] = (rect, final, effMoveOnly, isPark)
+        }
         if let onDone { pendingDone.append(onDone) }
         let schedule = !drainScheduled
         drainScheduled = true
@@ -310,58 +474,65 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private func drain() {
         while true {
             lock.lock()
-            let urgent = priority
+            if !priority.isEmpty {
+                let next = priority.removeFirst()
+                lock.unlock()
+                next()
+                continue
+            }
             let batch = pending
             let dones = pendingDone
             let after = deferred
-            priority = []
             pending = [:]
             pendingDone = []
             deferred = []
-            if urgent.isEmpty && batch.isEmpty && dones.isEmpty && after.isEmpty {
+            if batch.isEmpty && dones.isEmpty && after.isEmpty {
                 drainScheduled = false
                 lock.unlock()
                 return
             }
             lock.unlock()
-            for w in urgent { w() }
             applyFrames(batch, dones)
-            for w in after { w() }
+            for w in after {
+                runPriority()
+                w()
+            }
         }
     }
 
-    private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool)], _ dones: [@Sendable (UInt64, Int) -> Void]) {
+    private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool, isPark: Bool)],
+                             _ dones: [@Sendable (UInt64, Int) -> Void]) {
         let t0 = nowNS()
-        var finals: [(WindowID, Rect, AXUIElement, Int, Rect?)] = []   // …, its frame before
-        // Moves first: they're cheap, and shouldn't wait behind another window's resize.
-        let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool, Bool, Int)? in
+        var finals: [(WindowID, Rect, AXUIElement, Int, Rect?, Bool)] = []   // …, frame before, crossed displays
+        // Strict 3-tier order: 0 = non-park moveOnly, 1 = non-park resize, 2 = park (incoming unparks ALWAYS precede outgoing parks).
+        let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool, Bool, Bool, Int)? in
             guard let el = elements[wid] else {
-                if req.final { onSettled?(wid) }
+                if req.final { onSettled?(wid, nil) }
                 return nil
             }
-            if !req.moveOnly, lastApplied[wid] == req.rect {
+            if !req.moveOnly, !req.isPark, lastApplied[wid] == req.rect {
                 // An animation's last steps round to its target: nothing to write, but the
                 // frame is a resting one now, and is checked as one.
                 if req.final {
                     if unverified.remove(wid) != nil {
-                        finals.append((wid, req.rect, el, generation[wid] ?? 0, lastSeen[wid]))
+                        finals.append((wid, req.rect, el, generation[wid] ?? 0, lastSeen[wid], false))
                     } else {
-                        onSettled?(wid)
+                        onSettled?(wid, nil)
                     }
                 }
                 return nil
             }
-            return (wid, req.rect, el, req.final, req.moveOnly, generation[wid] ?? 0)
+            return (wid, req.rect, el, req.final, req.moveOnly, req.isPark, generation[wid] ?? 0)
         }.sorted { a, b in
-            func moveOnly(_ w: (WindowID, Rect, AXUIElement, Bool, Bool, Int)) -> Bool {
-                w.4 || (lastApplied[w.0].map { $0.width == w.1.width && $0.height == w.1.height } ?? false)
+            func rank(_ w: (WindowID, Rect, AXUIElement, Bool, Bool, Bool, Int)) -> Int {
+                if w.5 { return 2 }
+                let isMove = w.4 || (lastApplied[w.0].map { $0.width == w.1.width && $0.height == w.1.height } ?? false)
+                return isMove ? 0 : 1
             }
-            return moveOnly(a) && !moveOnly(b)
+            return rank(a) < rank(b)
         }
         if !work.isEmpty {
-            // Move only when the size is unchanged. AXEnhancedUserInterface is read once per app
-            // and toggled once per drain.
-            quietly { for (wid, rect, el, final, moveOnly, startGen) in work {
+            quietly { for (wid, rect, el, final, moveOnly, isPark, startGen) in work {
                 runPriority()
                 // Skip if urgent work (`park`/`unpark`/`close`/`forget`/`discover`) mutated or removed `wid`.
                 guard elements[wid] != nil, (generation[wid] ?? 0) == startGen else { continue }
@@ -371,31 +542,85 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     lastApplied[wid] = Rect(x: rect.x, y: rect.y,
                                             width: previous?.width ?? rect.width,
                                             height: previous?.height ?? rect.height)
-                    generation[wid] = (generation[wid] ?? 0) + 1
-                    unverified.remove(wid)
+                    let g = (generation[wid] ?? 0) + 1
+                    generation[wid] = g
+                    if isPark {
+                        unverified.remove(wid)
+                    } else if final {
+                        finals.append((wid, rect, el, g, lastSeen[wid], false))
+                        unverified.remove(wid)
+                    } else {
+                        // Keep unverified so the final resting frame still verifies landing & minSizes.
+                        unverified.insert(wid)
+                    }
                     continue
                 }
                 let cur = previous ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
-                if previous == nil, let cur, !AppWorker.differ(cur, rect, by: 0.5) {
-                    // Already resting at the exact target frame (e.g. first switch after restart or app unhide).
+                let matchesSnapped: Bool = {
+                    guard let cur, let snap = snappedSize[wid] else { return false }
+                    return abs(snap.asked.width - rect.width) <= 0.5 && abs(snap.asked.height - rect.height) <= 0.5
+                        && abs(cur.width - snap.actual.width) <= 1.0 && abs(cur.height - snap.actual.height) <= 1.0
+                }()
+                if previous == nil, let cur,
+                   (!AppWorker.differ(cur, rect, by: 0.5)
+                    || (matchesSnapped && abs(cur.x - rect.x) <= 1.0 && abs(cur.y - rect.y) <= 1.0)) {
+                    // Already resting at the exact (or verified cell-snapped) target frame.
+                    let verifiedAt = nowNS()
                     lastApplied[wid] = rect
                     let g = (generation[wid] ?? 0) + 1
                     generation[wid] = g
                     lastSeen[wid] = cur
-                    if final { landedGen[wid] = g; noteLanding(wid, rect, cur); onSettled?(wid); unverified.remove(wid) }
+                    if final { landedGen[wid] = g; noteLanding(wid, rect, cur); onSettled?(wid, verifiedAt); unverified.remove(wid) }
                     continue
                 }
-                let sizeChanged = cur.map { abs($0.width - rect.width) > 0.5 || abs($0.height - rect.height) > 0.5 } ?? true
+                let srcDisp = cur.flatMap { AppWorker.displayInfo(for: $0) }
+                let dstDisp = AppWorker.displayInfo(for: rect)
+                let crossingDisplays = srcDisp != nil && dstDisp != nil && srcDisp!.index != dstDisp!.index
+                if crossingDisplays { snappedSize[wid] = nil }
+                let sizeChanged = matchesSnapped ? false
+                    : (cur.map { abs($0.width - rect.width) > 0.5 || abs($0.height - rect.height) > 0.5 } ?? true)
                 let posChanged = cur.map { abs($0.x - rect.x) > 0.5 || abs($0.y - rect.y) > 0.5 } ?? true
                 if !sizeChanged {
                     if posChanged { setPosition(el, rect) }
+                } else if crossingDisplays {
+                    let shrinkingBoth = cur.map { rect.width <= $0.width + 0.5 && rect.height <= $0.height + 0.5 } ?? false
+                    if shrinkingBoth {
+                        // Moving from a larger display to a smaller tile: shrink BEFORE crossing so
+                        // AppKit's `constrainFrameRect:` never clamps the oversized window on arrival
+                        // (single-frame atomic teleport, zero double Chromium resize).
+                        timedSetSize(el, rect)
+                        if posChanged { setPosition(el, rect) }
+                    } else {
+                        // Growing onto a larger display: move onto the destination display first, then size.
+                        if posChanged { setPosition(el, rect) }
+                        timedSetSize(el, rect)
+                    }
+                    // Synchronous AX frame check (~0.15 ms, zero WindowServer async lag): AppKit/Chromium
+                    // frequently clamps the first cross-display `setPosition` (when old width overhangs
+                    // `dst.maxX`) and/or clamps the first `setSize` to the old display's height (e.g. 1079
+                    // instead of 1646). Heal position FIRST (so unclamped target origin is active), then
+                    // heal size immediately so there is zero 25–150 ms half-height stall.
+                    if let actual = frame(of: el) {
+                        let posClamped = abs(actual.x - rect.x) > 2 || abs(actual.y - rect.y) > 2
+                        let sizeClamped = abs(actual.width - rect.width) > 4 || abs(actual.height - rect.height) > 4
+                        if posClamped { setPosition(el, rect) }
+                        if sizeClamped {
+                            timedSetSize(el, rect)
+                            if let after = frame(of: el),
+                               abs(after.x - rect.x) > 2 || abs(after.y - rect.y) > 2 {
+                                setPosition(el, rect)
+                            }
+                        }
+                    } else if let cur, let dst = dstDisp?.bounds,
+                              rect.x + cur.width > dst.maxX + 1 || rect.y + cur.height > dst.maxY + 1 {
+                        setPosition(el, rect)
+                    }
                 } else {
                     let shrinking = cur.map { rect.width <= $0.width && rect.height <= $0.height } ?? false
-                    let growingFits = cur.map { (rect.width > $0.width || rect.height > $0.height)
-                        && AppWorker.fitsOnScreen(x: $0.x, y: $0.y, width: rect.width, height: rect.height) } ?? false
-                    if shrinking || growingFits {
-                        // Shrink before move so moving right/down never clamps against the display
-                        // edge (e.g. Zoom 0,47 2056 → 8,47 2040); or grow first when it fits here.
+                    let fitsHere = cur.map { AppWorker.fitsOnScreen(x: $0.x, y: $0.y, width: rect.width, height: rect.height) } ?? false
+                    if shrinking || fitsHere {
+                        // Size before move: keeps edge-overhanging shrinks from clamping and leaves
+                        // only a 0.36 ms gap between size and origin commits.
                         timedSetSize(el, rect)
                         if posChanged { setPosition(el, rect) }
                     } else {
@@ -407,7 +632,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 lastApplied[wid] = rect
                 let g = (generation[wid] ?? 0) + 1
                 generation[wid] = g
-                if final { finals.append((wid, rect, el, g, lastSeen[wid])); unverified.remove(wid) } else { unverified.insert(wid) }
+                if final { finals.append((wid, rect, el, g, lastSeen[wid], crossingDisplays)); unverified.remove(wid) } else { unverified.insert(wid) }
             } }
             stepsSinceFinal += 1
         }
@@ -417,31 +642,85 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         for done in dones { done(elapsed, steps) }
 
         guard !finals.isEmpty else { return }
+        // Fast 1-frame (+8 ms) heal for cross-display async screen-change clamps (e.g. Chromium
+        // finishing `NSWindowDidChangeScreenNotification` one runloop turn after `applyFrames`).
+        let crossedFinals = finals.filter(\.5)
+        if !crossedFinals.isEmpty {
+            queue.asyncAfter(deadline: .now() + 0.008) { [self] in
+                for (wid, rect, el, g, _, _) in crossedFinals where generation[wid] == g && landedGen[wid] != g {
+                    if let b = SkyLight.bounds(wid),
+                       !AppWorker.differ(Rect(x: b.minX, y: b.minY, width: b.width, height: b.height), rect, by: 2) {
+                        continue
+                    }
+                    guard let actual = frame(of: el), AppWorker.differ(actual, rect, by: 4) else { continue }
+                    quietly {
+                        if abs(actual.x - rect.x) > 2 || abs(actual.y - rect.y) > 2 { setPosition(el, rect) }
+                        if abs(actual.width - rect.width) > 4 || abs(actual.height - rect.height) > 4 { timedSetSize(el, rect) }
+                        if let after = frame(of: el), abs(after.x - rect.x) > 2 || abs(after.y - rect.y) > 2 {
+                            setPosition(el, rect)
+                        }
+                    }
+                }
+            }
+        }
         // Where they came to rest, read a few frames later, and again a moment after that
         // if it isn't where asked (`settle`).
         let settled = finals
         queue.asyncAfter(deadline: .now() + 0.025) { [self] in
             var off: [(WindowID, Rect, AXUIElement, Int, Rect?, Rect)] = []
-            for (wid, rect, el, g, before) in settled where generation[wid] == g {
-                // Fast path: WindowServer bounds (~12 µs, zero app IPC) confirm exact landing.
+            for (wid, rect, el, g, before, crossed) in settled where generation[wid] == g {
+                // Fast path: WindowServer bounds (~12 µs, zero app IPC) confirm exact or cell-snapped landing.
+                let readAt = nowNS()
                 if let b = SkyLight.bounds(wid) {
                     let sl = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
-                    if !AppWorker.differ(sl, rect, by: 1) {
+                    let exactMatch = !AppWorker.differ(sl, rect, by: 1)
+                    let snapMatch: Bool = {
+                        guard !exactMatch, let snap = snappedSize[wid] else { return false }
+                        return abs(snap.asked.width - rect.width) <= 0.5 && abs(snap.asked.height - rect.height) <= 0.5
+                            && abs(sl.x - rect.x) <= 2 && abs(sl.y - rect.y) <= 2
+                            && abs(sl.width - snap.actual.width) <= 1 && abs(sl.height - snap.actual.height) <= 1
+                    }()
+                    if exactMatch || snapMatch {
                         lastSeen[wid] = sl
                         landedGen[wid] = g
                         noteLanding(wid, rect, sl)
-                        onSettled?(wid)
+                        onSettled?(wid, readAt)
                         continue
                     }
                 }
-                guard let actual = frame(of: el) else { continue }
+                let axReadAt = nowNS()
+                guard var actual = frame(of: el) else { continue }
+                // Cross-display async screen-change clamp (e.g. Chromium clamping height to source
+                // display until `NSWindowDidChangeScreenNotification` finishes): heal immediately
+                // at +25 ms instead of waiting 125 ms more for the +150 ms retry.
+                if crossed, AppWorker.differ(actual, rect, by: 4) {
+                    quietly {
+                        if rect.width <= actual.width && rect.height <= actual.height {
+                            setSize(el, rect)
+                            setPosition(el, rect)
+                        } else {
+                            setPosition(el, rect)
+                            setSize(el, rect)
+                        }
+                    }
+                    if let healed = frame(of: el) {
+                        actual = healed
+                        if !AppWorker.differ(actual, rect, by: 1) {
+                            lastSeen[wid] = actual
+                            landedGen[wid] = g
+                            noteLanding(wid, rect, actual)
+                            onSettled?(wid, nowNS())
+                            continue
+                        }
+                    }
+                }
                 lastSeen[wid] = actual
                 if AppWorker.differ(actual, rect, by: 1) {
                     off.append((wid, rect, el, g, before, actual))
                 } else {
                     landedGen[wid] = g
                     noteLanding(wid, rect, actual)
-                    onSettled?(wid)
+                    onSettled?(wid, axReadAt)
                 }
             }
             guard !off.isEmpty else { return }
@@ -452,11 +731,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
         // Re-apply resting frames that didn't land at +25 ms.
         queue.asyncAfter(deadline: .now() + 0.15) { [self] in
-            for (wid, rect, el, g, _) in settled where generation[wid] == g && landedGen[wid] != g {
+            for (wid, rect, el, g, _, _) in settled where generation[wid] == g && landedGen[wid] != g {
+                let readAt = nowNS()
                 guard let actual = frame(of: el) else { continue }
                 lastSeen[wid] = actual
                 // 4 px slack: terminals snap to whole cells.
-                guard AppWorker.differ(actual, rect, by: 4) else { noteLanding(wid, rect, actual); onSettled?(wid); continue }
+                guard AppWorker.differ(actual, rect, by: 4) else { noteLanding(wid, rect, actual); onSettled?(wid, readAt); continue }
                 quietly {
                     if rect.width <= actual.width && rect.height <= actual.height {
                         setSize(el, rect)
@@ -476,7 +756,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     let w = wider && now.width > rect.width + AppWorker.minSizeSlack ? now.width : nil
                     let h = taller && now.height > rect.height + AppWorker.minSizeSlack ? now.height : nil
                     if w != nil || h != nil { onMinSize?(wid, w, h) }
-                    onSettled?(wid)
+                    onSettled?(wid, nil)
                 }
             }
         }
@@ -499,29 +779,48 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// app that hasn't started resizing), and one still changing is an app animating its
     /// own frame: both are left to the later check.
     private func settle(_ wid: WindowID, _ rect: Rect, _ el: AXUIElement, _ g: Int, _ before: Rect?, _ first: Rect) {
+        let readAt = nowNS()
         guard let now = frame(of: el) else { return }
         lastSeen[wid] = now
         guard AppWorker.differ(now, rect, by: 1) else {
             landedGen[wid] = g
             noteLanding(wid, rect, now)
-            onSettled?(wid)
+            onSettled?(wid, readAt)
             return
         }
         guard !AppWorker.differ(now, first, by: 0.5) else { return }
         // A cell-snapping app (e.g. Terminal / Ghostty) often settles at the exact requested origin
-        // a few pixels smaller than `rect` (up to one character cell). Accept it immediately so the
-        // +150 ms retry doesn't re-apply the same AX write and cause a visible second hitch.
+        // a few pixels smaller than `rect` (up to one character cell). Accept it immediately and
+        // cache its snapped size so subsequent same-size moves skip `setSize` and confirm in 12 µs.
         if abs(now.x - rect.x) <= 2 && abs(now.y - rect.y) <= 2
             && now.width <= rect.width + 1 && now.height <= rect.height + 1
             && rect.width - now.width <= AppWorker.minSizeSlack
             && rect.height - now.height <= AppWorker.minSizeSlack {
+            snapsToSteps = true
+            snappedSize[wid] = (CGSize(width: rect.width, height: rect.height), CGSize(width: now.width, height: now.height))
             landedGen[wid] = g
             noteLanding(wid, rect, now)
-            onSettled?(wid)
+            onSettled?(wid, readAt)
             return
         }
-        guard let before,
-              abs(now.width - before.width) > 0.5 || abs(now.height - before.height) > 0.5 else { return }
+        guard let before else { return }
+        if abs(now.width - before.width) <= 0.5 && abs(now.height - before.height) <= 0.5 {
+            // Window sat motionless (`now == first`) at its exact pre-tile size (e.g. Electron
+            // overwrote our pre-show `prePlace` when calling `show()`): re-apply immediately at
+            // +55 ms instead of waiting another 95 ms for the +150 ms retry.
+            if AppWorker.differ(now, rect, by: 4) {
+                quietly {
+                    if rect.width <= now.width && rect.height <= now.height {
+                        setSize(el, rect)
+                        setPosition(el, rect)
+                    } else {
+                        setPosition(el, rect)
+                        setSize(el, rect)
+                    }
+                }
+            }
+            return
+        }
         noteLanding(wid, rect, now)
         guard onMinSize != nil else { return }
         var w = now.width > rect.width + 4 ? now.width : nil
@@ -551,23 +850,46 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         if w != nil || h != nil {
             onMinSize?(wid, w, h)
         } else if snapsToSteps && abs(now.x - rect.x) <= 2 && abs(now.y - rect.y) <= 2 {
+            snappedSize[wid] = (CGSize(width: rect.width, height: rect.height), CGSize(width: now.width, height: now.height))
             landedGen[wid] = g
-            onSettled?(wid)
+            onSettled?(wid, readAt)
         }
     }
 
-    /// Run AX writes with AXEnhancedUserInterface off (it makes apps animate their own frames).
+    /// Run AX writes with `AXEnhancedUserInterface` held `false` via a re-entrant idle lease
+    /// (read fresh on idle→active transition; restored 220 ms after the last write settles).
     private func quietly(_ writes: () -> Void) {
-        if enhancedUI == nil {
-            var v: CFTypeRef?
-            let err = AXUIElementCopyAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, &v)
-            if err == .success { enhancedUI = (v as? NSNumber)?.boolValue == true }
-            else if err == .attributeUnsupported || err == .noValue { enhancedUI = false }
+        if euiLeaseDepth == 0 {
+            euiRestoreWork?.cancel()
+            euiRestoreWork = nil
+            if !euiHeldOff {
+                var v: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, &v) == .success,
+                   (v as? NSNumber)?.boolValue == true {
+                    AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+                    euiHeldOff = true
+                }
+            }
         }
-        let eui = enhancedUI == true
-        if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+        euiLeaseDepth += 1
         writes()
-        if eui { AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+        euiLeaseDepth -= 1
+        if euiLeaseDepth == 0 && euiHeldOff {
+            euiLeaseGen &+= 1
+            let g = euiLeaseGen
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.euiLeaseDepth == 0, self.euiHeldOff, self.euiLeaseGen == g else { return }
+                self.lock.lock()
+                let busy = !self.pending.isEmpty
+                self.lock.unlock()
+                guard !busy else { return }
+                self.euiHeldOff = false
+                self.euiRestoreWork = nil
+                AXUIElementSetAttributeValue(self.axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
+            euiRestoreWork = work
+            queue.asyncAfter(deadline: .now() + 0.22, execute: work)
+        }
     }
 
     /// Checks a minimum that's only supposed (another window's, or one a resize ran into): asks
@@ -613,36 +935,172 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         if schedule { queue.async { [self] in drain() } }
     }
 
-    /// Place a just-created window into its reserved slot, ahead of the full rescan.
-    func placeCreated(_ el: AXUIElement, at rect: Rect, done: @escaping @MainActor (WindowID?, UInt64) -> Void) {
-        let work = { [self] in
+    /// Dry-run predicted tile passed from `@MainActor` on `kAXWindowCreatedNotification` so
+    /// `inspectCreated` can size and position standard tiled windows on the very first AX turn
+    /// (zero extra `@MainActor` → `worker.queue` hop, zero premature neighbor hole).
+    struct PrePlaceSpec: Sendable {
+        let rect: Rect
+        let existingTileFrames: [Rect]
+        let titleSkipRules: [AppRule]
+    }
+
+    /// Phase 1 of synchronized new-window arrival: batched AX inspection of a just-created element
+    /// plus immediate zero-hop pre-placement to `prePlace.rect` when validated as a standard,
+    /// resizable, non-tab tiled window. Zero slow `SLSWindowQueryWindows` iterator on critical path.
+    func inspectCreated(_ el: AXUIElement, eventAt: UInt64, prePlace: PrePlaceSpec? = nil,
+                        done: @escaping @MainActor (DiscoveredWindow?, Bool, UInt64, UInt64, String) -> Void) {
+        urgentFront { [self] in
             let t0 = nowNS()
             var wid: CGWindowID = 0
-            guard _AXUIElementGetWindow(el, &wid) == .success, wid != 0,
-                  string(el, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String),
-                  !dialogIdentifiers.contains(string(el, "AXIdentifier") ?? "") else {
-                DispatchQueue.main.async { done(nil, nowNS() - t0) }
+            if let cached = elementToWid[el] {
+                wid = cached
+            } else {
+                guard _AXUIElementGetWindow(el, &wid) == .success, wid != 0 else {
+                    let doneAt = nowNS()
+                    DispatchQueue.main.async { done(nil, false, doneAt &- t0, doneAt, "") }
+                    return
+                }
+                elementToWid[el] = wid
+            }
+            let t1 = nowNS()
+            var batch: [AnyObject?]? = AppWorker.failBatch.load() > 0 ? nil : attributes(el, AppWorker.discoverAttrs)
+            if batch == nil {
+                batch = AppWorker.discoverAttrs.map { name -> AnyObject? in
+                    var v: CFTypeRef?
+                    return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
+                }
+            }
+            let t2 = nowNS()
+            guard let a = batch else {
+                let doneAt = nowNS()
+                DispatchQueue.main.async { done(nil, false, doneAt &- t0, doneAt, "") }
                 return
             }
-            AXUIElementSetMessagingTimeout(el, AppWorker.messagingTimeout)
-            elements[wid] = el
-            quietly {
-                setPosition(el, rect)
-                setSize(el, rect)
+            let role = a[0] as? String, subrole = a[1] as? String ?? ""
+            let minimized = (a[3] as? NSNumber)?.boolValue == true, fullscreen = (a[4] as? NSNumber)?.boolValue == true
+            let dialog = dialogSubroles.contains(subrole) || dialogIdentifiers.contains(a[2] as? String ?? "")
+            guard role == (kAXWindowRole as String),
+                  subrole == (kAXStandardWindowSubrole as String) || dialog,
+                  !minimized, !fullscreen,
+                  let frame = AppWorker.rect(a[5], a[6]) else {
+                let doneAt = nowNS()
+                DispatchQueue.main.async { done(nil, false, doneAt &- t0, doneAt, "") }
+                return
             }
-            lastApplied[wid] = rect
-            generation[wid] = (generation[wid] ?? 0) + 1
-            unverified.insert(wid)
-            let ns = nowNS() - t0
-            DispatchQueue.main.async { done(wid, ns) }
+            let title = a[7] as? String ?? ""
+            let resizable: Bool
+            if dialog {
+                resizable = false
+            } else if resizableCache[wid] == true {
+                resizable = true
+            } else {
+                var settable: DarwinBoolean = false
+                AXUIElementIsAttributeSettable(el, kAXSizeAttribute as CFString, &settable)
+                resizable = settable.boolValue
+                if resizable { resizableCache[wid] = true }
+            }
+            let t3 = nowNS()
+            AXUIElementSetMessagingTimeout(el, AppWorker.messagingTimeout)
+            let onScreen = dialog ? (SkyLight.isOrderedIn(wid) ?? (WindowManager.onScreenWindows()[wid] != nil)) : true
+            elements[wid] = el
+            lastSeen[wid] = frame
+
+            var prePlaceTarget: Rect? = nil
+            if let pre = prePlace, !dialog, resizable {
+                let isNativeTab = pre.existingTileFrames.contains {
+                    abs($0.x - frame.x) <= 6 && abs($0.y - frame.y) <= 6
+                        && abs($0.width - frame.width) <= 6 && abs($0.height - frame.height) <= 6
+                }
+                let matchesSkipRule = pre.titleSkipRules.contains {
+                    $0.matches(bundleID: bundleID, appName: name, title: title)
+                }
+                if !isNativeTab && !matchesSkipRule {
+                    prePlaceTarget = pre.rect
+                    lastApplied[wid] = pre.rect
+                    generation[wid] = (generation[wid] ?? 0) + 1
+                    unverified.insert(wid)
+                }
+            }
+            let t4 = nowNS()
+            let win = DiscoveredWindow(wid: wid, frame: frame, resizable: resizable,
+                                       title: title, dialog: dialog,
+                                       minSize: limits[wid], cornerRadius: cornersCache[wid],
+                                       level: levelsCache[wid])
+            let ns = t4 &- t0
+            let detail = String(format: "q=%.1f wid=%.1f attr=%.1f set=%.1f%@",
+                                Double(t0 &- eventAt) / 1e6, Double(t1 &- t0) / 1e6,
+                                Double(t2 &- t1) / 1e6, Double(t3 &- t2) / 1e6,
+                                prePlaceTarget != nil ? " pre=1" : "")
+            // Hand off to `@MainActor` BEFORE running the blocking AX resize so neighbor windows
+            // and the GPU border move in TRUE PARALLEL with the new window's resize. Because
+            // `worker.queue` is serial, this pre-place completes before `layout()`'s `drain()`
+            // checks `lastApplied[wid] == rect` + `unverified` (zero duplicate AX write).
+            DispatchQueue.main.async { done(win, onScreen, ns, t4, detail) }
+
+            if let target = prePlaceTarget, AppWorker.differ(frame, target, by: 0.5) {
+                let srcDisp = AppWorker.displayInfo(for: frame)
+                let dstDisp = AppWorker.displayInfo(for: target)
+                let crossing = srcDisp != nil && dstDisp != nil && srcDisp!.index != dstDisp!.index
+                let posChanged = abs(frame.x - target.x) > 0.5 || abs(frame.y - target.y) > 0.5
+                let sizeChanged = abs(frame.width - target.width) > 0.5 || abs(frame.height - target.height) > 0.5
+                quietly {
+                    if !sizeChanged {
+                        if posChanged { setPosition(el, target) }
+                    } else if crossing {
+                        let shrinkingBoth = target.width <= frame.width + 0.5 && target.height <= frame.height + 0.5
+                        if shrinkingBoth {
+                            timedSetSize(el, target)
+                            if posChanged { setPosition(el, target) }
+                        } else {
+                            if posChanged { setPosition(el, target) }
+                            timedSetSize(el, target)
+                        }
+                        if let actual = self.frame(of: el) {
+                            let posClamped = abs(actual.x - target.x) > 2 || abs(actual.y - target.y) > 2
+                            let sizeClamped = abs(actual.width - target.width) > 4 || abs(actual.height - target.height) > 4
+                            if posClamped { setPosition(el, target) }
+                            if sizeClamped {
+                                timedSetSize(el, target)
+                                if let after = self.frame(of: el),
+                                   abs(after.x - target.x) > 2 || abs(after.y - target.y) > 2 {
+                                    setPosition(el, target)
+                                }
+                            }
+                        } else if let dst = dstDisp?.bounds,
+                                  target.x + frame.width > dst.maxX + 1 || target.y + frame.height > dst.maxY + 1 {
+                            setPosition(el, target)
+                        }
+                    } else {
+                        let shrinking = target.width <= frame.width && target.height <= frame.height
+                        let fitsHere = AppWorker.fitsOnScreen(x: frame.x, y: frame.y, width: target.width, height: target.height)
+                        if shrinking || fitsHere {
+                            timedSetSize(el, target)
+                            if posChanged { setPosition(el, target) }
+                        } else {
+                            if posChanged { setPosition(el, target) }
+                            timedSetSize(el, target)
+                        }
+                    }
+                }
+            }
         }
-        urgent(work)
     }
 
     /// Run `work` on this app's queue ahead of animation frames.
     func urgent(_ work: @escaping () -> Void) {
         lock.lock()
         priority.append(work)
+        let schedule = !drainScheduled
+        drainScheduled = true
+        lock.unlock()
+        if schedule { queue.async { [self] in drain() } }
+    }
+
+    /// Run `work` at the very front of `priority` (used by `inspectCreated` so new-window placement
+    /// never waits behind queued rescans or focus reads).
+    private func urgentFront(_ work: @escaping () -> Void) {
+        lock.lock()
+        priority.insert(work, at: 0)
         let schedule = !drainScheduled
         drainScheduled = true
         lock.unlock()
@@ -666,8 +1124,9 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// Purge cached AX state once WindowManager removes `wid` (e.g. `orderOut`-hidden windows).
     func forget(_ wid: WindowID) {
         urgent { [self] in
-            elements[wid] = nil
+            if let el = elements.removeValue(forKey: wid) { elementToWid[el] = nil }
             lastApplied[wid] = nil
+            snappedSize[wid] = nil
             generation[wid] = (generation[wid] ?? 0) + 1
             landedGen[wid] = nil
             offTarget.remove(wid)
@@ -675,6 +1134,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             unverified.remove(wid)
             limits[wid] = nil
             limitReads[wid] = nil
+            cornersCache[wid] = nil
+            levelsCache[wid] = nil
             resizableCache[wid] = nil
             parkedFrom[wid] = nil
         }
@@ -711,23 +1172,39 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     }
 
     private var menuItems: [String: AXUIElement] = [:]   // queue-owned
+    private var missingMenuItems: Set<String> = []       // lock-guarded; negative cache for apps without File › New Window
 
-    /// Press `menu` › `item` in the menu bar (e.g. File › New Window). Elements are cached.
-    func pressMenuItem(menu: String, item: String, done: @escaping @MainActor (Bool, UInt64) -> Void) {
-        urgent { [self] in
+    /// Whether `menu` › `item` was already confirmed absent from this app's menu bar (0 µs on main).
+    func hasKnownMissingMenuItem(menu: String, item: String) -> Bool {
+        let key = menu + "\u{1f}" + item
+        lock.lock(); defer { lock.unlock() }
+        return missingMenuItems.contains(key)
+    }
+
+    /// Press `menu` › `item` in the menu bar (e.g. File › New Window). Elements and missing items are cached.
+    /// `afterFrames`: run after queued corner-parks so an app unhiding from another workspace
+    /// finishes parking hidden siblings while idle instead of colliding with new-window creation.
+    func pressMenuItem(menu: String, item: String, afterFrames: Bool = false, done: @escaping @MainActor (Bool, UInt64) -> Void) {
+        let work = { [self] in
             let t0 = nowNS()
             let key = menu + "\u{1f}" + item
             var ok = false
             if let cached = menuItems[key] {
                 ok = AXUIElementPerformAction(cached, kAXPressAction as CFString) == .success
             }
-            if !ok, let el = findMenuItem(menu: menu, item: item) {
-                menuItems[key] = el
-                ok = AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+            if !ok {
+                if let el = findMenuItem(menu: menu, item: item) {
+                    menuItems[key] = el
+                    lock.lock(); missingMenuItems.remove(key); lock.unlock()
+                    ok = AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+                } else {
+                    lock.lock(); missingMenuItems.insert(key); lock.unlock()
+                }
             }
             let ns = nowNS() - t0
             DispatchQueue.main.async { done(ok, ns) }
         }
+        if afterFrames { self.afterFrames(work) } else { urgent(work) }
     }
 
     private func findMenuItem(menu: String, item: String) -> AXUIElement? {
@@ -747,6 +1224,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private var parkedFrom: [WindowID: Rect] = [:]   // queue-owned: frames before parking
     private var limits: [WindowID: CGSize] = [:]     // queue-owned: each window's published minimum
     private var limitReads: [WindowID: Int] = [:]
+    private var cornersCache: [WindowID: CGFloat] = [:]
+    private var levelsCache: [WindowID: Int] = [:]
     private var resizableCache: [WindowID: Bool] = [:]
     /// Tests (`simulate-fault ax-batch`): the batched read of a window's attributes is refused.
     nonisolated static let failBatch = AtomicCount()
@@ -765,27 +1244,29 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// `remembered` gets the frame it will come back to (for the parking journal).
     /// `carry` maps the frame it comes back to (its workspace moved to another display).
     func park(_ wid: WindowID, display: Rect, others: [Rect], carry: (@Sendable (Rect) -> Rect)? = nil,
-              remembered: (@Sendable (Rect) -> Void)? = nil) {
+              remembered: (@Sendable (Rect) -> Void)? = nil, done: (@Sendable () -> Void)? = nil) {
         urgent { [self] in
+            defer { done?() }
             guard let el = elements[wid], let f = frame(of: el) else { return }
             if parkedFrom[wid] == nil { parkedFrom[wid] = f }
             if let carry, let r = parkedFrom[wid] { parkedFrom[wid] = carry(r) }
             if let r = parkedFrom[wid] { remembered?(r) }
             let r = WindowManager.parkRect(display: display, width: f.width, height: f.height, others: others)
-            setPosition(el, r)
+            quietly { setPosition(el, r) }
             lastApplied[wid] = nil
             generation[wid] = (generation[wid] ?? 0) + 1   // a pending recheck mustn't bring it back
         }
     }
 
-    /// Put a parked floating window back where it was; `done(false)` if that isn't known.
-    func unpark(_ wid: WindowID, carry: (@Sendable (Rect) -> Rect)? = nil, done: (@Sendable (Bool) -> Void)? = nil) {
+    /// Put a parked floating window back where it was; `done(nil)` if that isn't known.
+    func unpark(_ wid: WindowID, carry: (@Sendable (Rect) -> Rect)? = nil, done: (@Sendable (Rect?) -> Void)? = nil) {
         urgent { [self] in
-            var restored = false
+            var restored: Rect? = nil
             if let el = elements[wid], let f = parkedFrom.removeValue(forKey: wid) {
-                setPosition(el, carry?(f) ?? f)
+                let target = carry?(f) ?? f
+                quietly { setPosition(el, target) }
                 generation[wid] = (generation[wid] ?? 0) + 1
-                restored = true
+                restored = target
             }
             done?(restored)
         }
@@ -815,14 +1296,74 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
     func close(_ wid: WindowID) {
         urgent { [self] in
-            generation[wid] = (generation[wid] ?? 0) + 1
-            guard let el = elements[wid] else { return }
-            var button: CFTypeRef?
-            if AXUIElementCopyAttributeValue(el, kAXCloseButtonAttribute as CFString, &button) == .success,
-               let b = button, CFGetTypeID(b) == AXUIElementGetTypeID() {
-                AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString)
+            let closeGen = (generation[wid] ?? 0) + 1
+            generation[wid] = closeGen
+            guard let el = elements[wid] else {
+                onCloseInfo?(wid, "no AX element")
+                return
+            }
+            func pressClose() -> (ok: Bool, pressed: Bool, detail: String) {
+                var button: CFTypeRef?
+                let berr = AXUIElementCopyAttributeValue(el, kAXCloseButtonAttribute as CFString, &button)
+                guard berr == .success, let b = button, CFGetTypeID(b) == AXUIElementGetTypeID() else {
+                    return (false, false, "closeButton err=\(berr.rawValue)")
+                }
+                let bel = b as! AXUIElement
+                if bool(bel, kAXEnabledAttribute) == false {
+                    return (false, false, "closeButton disabled")
+                }
+                let perr = AXUIElementPerformAction(bel, kAXPressAction as CFString)
+                return (perr == .success, true, "closeButton press err=\(perr.rawValue)")
+            }
+            var res = pressClose()
+            if !res.pressed, !manualAXEnabled {
+                // Lazy fallback for Electron/custom-titlebar apps that expose AXCloseButton only after AXManualAccessibility.
+                manualAXEnabled = true
+                AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                res = pressClose()
+            }
+            if !res.pressed {
+                let menuDetail = pressCloseMenu(wid, el)
+                onCloseInfo?(wid, "\(res.detail); fallback: \(menuDetail)")
+                return
+            }
+            // Verify via `SLSWindowIsOrderedIn` (17 µs) 120 ms later:
+            // - If ordered out (`false`), notify WindowManager immediately so `orderOut:` / Mac Catalyst
+            //   apps (e.g. Clock) that neither destroy the window nor emit `kAXUIElementDestroyed`
+            //   don't linger as ghost tiles.
+            // - If still ordered in (`true`), fall back to File › Close (when focused with no sheet).
+            queue.asyncAfter(deadline: .now() + 0.12) { [self] in
+                guard generation[wid] == closeGen, let el = elements[wid] else { return }
+                let orderedIn = SkyLight.isOrderedIn(wid)
+                if orderedIn == false {
+                    onCloseGone?(wid)
+                    return
+                }
+                guard orderedIn == true else { return }
+                let menuDetail = pressCloseMenu(wid, el)
+                onCloseInfo?(wid, "closeButton still open at +120 ms; fallback: \(menuDetail)")
             }
         }
+    }
+
+    private func pressCloseMenu(_ wid: WindowID, _ el: AXUIElement) -> String {
+        guard focusedWindowID() == wid else { return "not focused" }
+        var sheets: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, "AXSheets" as CFString, &sheets) == .success,
+           let arr = sheets as? [AnyObject], !arr.isEmpty {
+            return "sheet open"
+        }
+        let candidates: [(String, String)] = [
+            ("File", "Close Window"), ("File", "Close"), ("Window", "Close Window"), ("Window", "Close"),
+        ]
+        for (menu, item) in candidates {
+            if let mel = findMenuItem(menu: menu, item: item),
+               bool(mel, kAXEnabledAttribute) != false,
+               AXUIElementPerformAction(mel, kAXPressAction as CFString) == .success {
+                return "closed via \(menu) › \(item)"
+            }
+        }
+        return "no enabled Close menu item"
     }
 
     // MARK: AX helpers (queue only)

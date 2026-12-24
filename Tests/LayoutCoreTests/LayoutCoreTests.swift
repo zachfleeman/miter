@@ -743,3 +743,20 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     over.step(value: &v, velocity: &vel, target: 1000, dt: 1e9)
     #expect(v > 500 && v.isFinite)
 }
+
+@Test func springFocusGlideSettlesCrisplyWithoutOvershoot() {
+    var sr = SpringRect(from: Rect(x: 0, y: 0, width: 1440, height: 900),
+                        to: Rect(x: 1440, y: 0, width: 1440, height: 900))
+    var peakX = 0.0
+    var steps = 0
+    var settled = false
+    for i in 1...60 {
+        settled = sr.step(dt: 1.0 / 120.0, spring: .focusGlide, epsilon: 0.5, velocityEpsilon: 12.0)
+        peakX = max(peakX, sr.x.value)
+        if settled { steps = i; break }
+    }
+    #expect(settled)
+    #expect(steps <= 24)        // <= 200 ms at 120 Hz (~145 ms nominal)
+    #expect(peakX <= 1440.01)   // critically damped: zero overshoot
+    #expect(sr.current == Rect(x: 1440, y: 0, width: 1440, height: 900))
+}

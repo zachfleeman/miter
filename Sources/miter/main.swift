@@ -196,7 +196,12 @@ manager.onTilingChanged = { bar.setTiling($0) }
 manager.onBarChanged = { bar.show($0) }
 let keys = Hotkeys(bindings: config.bindings)
 hotkeys = keys
-manager.onConfigReload = { keys.update($0.bindings); SettingsWindow.shared.refresh($0) }
+manager.onConfigReload = {
+    keys.update($0.bindings)
+    keys.setFocusFollowsMouse($0.focusFollowsMouse)
+    SettingsWindow.shared.refresh($0)
+}
+manager.onFocusFollowsMouseChanged = { keys.setFocusFollowsMouse($0) }
 manager.onOpenSettings = { SettingsWindow.shared.show(config: manager.config) }
 manager.onCloseSettings = { SettingsWindow.shared.close() }
 manager.onKey = { args in

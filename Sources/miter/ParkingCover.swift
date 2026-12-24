@@ -6,15 +6,15 @@ import LayoutCore
 /// Rendered from the wallpaper file, no screen capture.
 @MainActor
 final class ParkingCovers {
-    static let stripWidth: Double = 2
-    static let stripHeight: Double = 34
+    nonisolated static let stripWidth: Double = 2
+    nonisolated static let stripHeight: Double = 34
 
     private var covers: [CGDirectDisplayID: NSWindow] = [:]
     private var painted: [CGDirectDisplayID: String] = [:]   // url + corner per display
+    private var paintPending: Set<CGDirectDisplayID> = []
     /// What the last update saw; an unchanged one is skipped (workspace switches mostly).
     private var lastLayout: String?
     private var lastParked: Set<CGDirectDisplayID> = []
-    private var wallpaperCheckedAt: UInt64 = 0
 
     /// Build each display's cover ahead of time and render its strip in the background.
     func prepare(displays: [Display], leftCorner: @escaping (Display) -> Bool) {
@@ -31,15 +31,25 @@ final class ParkingCovers {
     }
 
     /// Fade covers in on displays in `parked`, out elsewhere (alpha only, no ordering).
+    /// Lazily skips wallpaper lookups completely when nothing is parked (zero startup/idle XPC).
     func update(displays: [Display], parked: Set<CGDirectDisplayID>, leftCorner: @escaping (Display) -> Bool) {
-        // The wallpaper lookups are slow (a system service): only when the displays change,
-        // or every 30 s for a changed wallpaper.
+        if parked.isEmpty {
+            if !lastParked.isEmpty {
+                for id in lastParked { covers[id]?.alphaValue = 0 }
+                lastParked = []
+            }
+            for (id, w) in covers where !displays.contains(where: { $0.id == id }) {
+                w.orderOut(nil)
+                covers[id] = nil
+                painted[id] = nil
+            }
+            return
+        }
         let layout = displays.map { "\($0.id) \($0.frame)" }.joined(separator: ";")
-        let now = nowNS()
-        if layout != lastLayout || now - wallpaperCheckedAt > 30_000_000_000 {
+        let missingCover = parked.contains { covers[$0] == nil }
+        if layout != lastLayout || missingCover {
             prepare(displays: displays, leftCorner: leftCorner)
             lastLayout = layout
-            wallpaperCheckedAt = now
             lastParked = []
             for d in displays { covers[d.id]?.alphaValue = parked.contains(d.id) ? 1 : 0 }
         } else {
@@ -65,9 +75,21 @@ final class ParkingCovers {
     private func place(_ w: NSWindow, _ d: Display, left: Bool) {
         let frame = appKitRect(stripRect(d, left: left))
         if w.frame != frame { w.setFrame(frame, display: false) }
-        guard let screen = NSScreen.screens.first(where: {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.id
-        }), let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return }
+        // Defer WallpaperAgent XPC (`desktopImageURL` / `desktopImageOptions`, 15-24 ms cold)
+        // off the hot path so unhiding or switching workspaces never stalls the main thread.
+        guard paintPending.insert(d.id).inserted else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            self.paintPending.remove(d.id)
+            self.paintWallpaper(d, left: left)
+        }
+    }
+
+    private func paintWallpaper(_ d: Display, left: Bool) {
+        guard covers[d.id] != nil,
+              let screen = NSScreen.screens.first(where: {
+                  ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.id
+              }), let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return }
         let opts = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
         let layout = WallpaperLayout(
             scaling: (opts[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) },

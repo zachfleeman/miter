@@ -63,8 +63,8 @@ final class StatusBar: NSObject {
     private struct RenderedGroup {
         let display: UInt32
         let uuid: String?
+        let group: Group
         let title: NSAttributedString
-        let segments: [(x0: CGFloat, x1: CGFloat, ws: Int)]
         let toolTip: String
     }
 
@@ -76,12 +76,12 @@ final class StatusBar: NSObject {
     private var menu = NSMenu()
     private var tiling = false
     private var tilingSet = false
-    /// Active single-bar segments (when not in per-display mode).
-    private var segments: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
-    /// Per-display rendered titles and click segments (keyed by display ID and display UUID).
+    /// Per-display rendered titles (keyed by display ID and display UUID); click segments computed lazily.
     private var renderedByDisplay: [UInt32: RenderedGroup] = [:]
     private var renderedByUUID: [String: RenderedGroup] = [:]
     private var fallbackRendered: RenderedGroup?
+    /// Last-applied group per replicant button identity so unchanged displays skip backing-store flushes.
+    private var lastAppliedButton: [ObjectIdentifier: NSAttributedString] = [:]
     private var windowObservers: [NSObjectProtocol] = []
     private var observedStatusWindow: NSWindow?
     private var screenObserver: NSObjectProtocol?
@@ -156,15 +156,16 @@ final class StatusBar: NSObject {
                 ?? (StatusBar.displayUUID(of: item).flatMap { renderedByUUID[$0]?.display })
             let group = clickDisplay.flatMap { renderedByDisplay[$0] } ?? fallbackRendered
             if let group, let ws = StatusBar.hitWorkspace(at: localX, width: button.bounds.width,
-                                                          title: group.title, segments: group.segments) {
+                                                          title: group.title, segments: segments(for: group.group)) {
                 manager.run(.switchWorkspaceOnDisplay(group.display, ws), from: "menu bar")
                 syncReplicantViews()
                 return
             }
             return popMenu()
         }
-        guard let ws = StatusBar.hitWorkspace(at: localX, width: button.bounds.width,
-                                              title: button.attributedTitle, segments: segments) else { return popMenu() }
+        guard let state = last,
+              let ws = StatusBar.hitWorkspace(at: localX, width: button.bounds.width,
+                                              title: button.attributedTitle, segments: sharedSegments(for: state)) else { return popMenu() }
         manager.run(.switchWorkspace(ws), from: "menu bar")
     }
 
@@ -211,34 +212,79 @@ final class StatusBar: NSObject {
             renderedByDisplay.removeAll()
             renderedByUUID.removeAll()
             fallbackRendered = nil
+            lastAppliedButton.removeAll()
             syncReplicantViews()
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Miter", action: #selector(quit), keyEquivalent: "").target = self
         self.menu = menu
         item.menu = nil
-        segments = []
         if on, manager != nil { show(manager.barState()) }
     }
 
-    private func renderGroup(_ g: Group, underline: Bool = false) -> (NSAttributedString, [(x0: CGFloat, x1: CGFloat, ws: Int)]) {
+    private static let regularFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+    private static let boldFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold)
+    private static let spaceAttr = NSAttributedString(string: " ", attributes: [.font: regularFont])
+    private static let sepAttr = NSAttributedString(string: "  ⏐  ", attributes: [
+        .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.tertiaryLabelColor, .baselineOffset: 1])
+
+    private func buildGroupTitle(_ g: Group, underline: Bool = false) -> NSAttributedString {
         let title = NSMutableAttributedString()
-        var segs: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
-        let space = NSAttributedString(string: " ", attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)])
         for (n, i) in g.workspaces.enumerated() {
-            if n > 0 { title.append(space) }
+            if n > 0 { title.append(StatusBar.spaceAttr) }
             let showing = i == g.active
             var attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: showing ? .bold : .regular),
+                .font: showing ? StatusBar.boldFont : StatusBar.regularFont,
                 .foregroundColor: showing && g.focused ? NSColor.labelColor
                     : showing || g.occupied.contains(i) ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
             ]
+            if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+            title.append(NSAttributedString(string: "\(i + 1)", attributes: attrs))
+        }
+        return title
+    }
+
+    /// Computes clickable segment x-ranges lazily (only on mouse click or `ctl dump`, never on hot switches).
+    private func segments(for g: Group, underline: Bool = false) -> [(x0: CGFloat, x1: CGFloat, ws: Int)] {
+        let title = NSMutableAttributedString()
+        var segs: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
+        for (n, i) in g.workspaces.enumerated() {
+            if n > 0 { title.append(StatusBar.spaceAttr) }
+            let showing = i == g.active
+            var attrs: [NSAttributedString.Key: Any] = [.font: showing ? StatusBar.boldFont : StatusBar.regularFont]
             if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
             let start = title.size().width
             title.append(NSAttributedString(string: "\(i + 1)", attributes: attrs))
             segs.append((start, title.size().width, i))
         }
-        return (title, segs)
+        return segs
+    }
+
+    private func sharedSegments(for state: State) -> [(x0: CGFloat, x1: CGFloat, ws: Int)] {
+        let title = NSMutableAttributedString()
+        var segs: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
+        func add(_ i: Int, of g: Group) {
+            let showing = i == g.active
+            let start = title.size().width
+            title.append(NSAttributedString(string: "\(i + 1)", attributes: [.font: showing ? StatusBar.boldFont : StatusBar.regularFont]))
+            segs.append((start, title.size().width, i))
+        }
+        if state.style == .underline, state.groups.count > 1 {
+            let all = state.groups.flatMap { g in g.workspaces.map { (i: $0, g: g) } }.sorted { $0.i < $1.i }
+            for (n, e) in all.enumerated() {
+                if n > 0 { title.append(StatusBar.spaceAttr) }
+                add(e.i, of: e.g)
+            }
+        } else {
+            for (k, g) in state.groups.enumerated() {
+                if k > 0 { title.append(StatusBar.sepAttr) }
+                for (n, i) in g.workspaces.enumerated() {
+                    if n > 0 { title.append(StatusBar.spaceAttr) }
+                    add(i, of: g)
+                }
+            }
+        }
+        return segs
     }
 
     func show(_ state: State) {
@@ -254,21 +300,26 @@ final class StatusBar: NSObject {
             var minW: CGFloat = .greatestFiniteMagnitude
             var focusedGroup: RenderedGroup?
             for g in state.groups {
-                let (title, segs) = renderGroup(g)
-                let w = title.size().width
+                // Reuse unchanged display's rendered title without re-allocating attributed strings.
+                let entry: RenderedGroup
+                if let prev = renderedByDisplay[g.display], prev.group == g {
+                    entry = prev
+                } else {
+                    let title = buildGroupTitle(g)
+                    let uuid = WindowManager.displayUUID(g.display)
+                    let tip = "\(g.name): " + g.workspaces.map { "\($0 + 1)" }.joined(separator: " ")
+                    entry = RenderedGroup(display: g.display, uuid: uuid, group: g, title: title, toolTip: tip)
+                }
+                let w = entry.title.size().width
                 maxW = max(maxW, w)
                 minW = min(minW, w)
-                let uuid = WindowManager.displayUUID(g.display)
-                let tip = "\(g.name): " + g.workspaces.map { "\($0 + 1)" }.joined(separator: " ")
-                let entry = RenderedGroup(display: g.display, uuid: uuid, title: title, segments: segs, toolTip: tip)
                 byDisplay[g.display] = entry
-                if let uuid { byUUID[uuid] = entry }
+                if let uuid = entry.uuid { byUUID[uuid] = entry }
                 if g.focused { focusedGroup = entry }
             }
             renderedByDisplay = byDisplay
             renderedByUUID = byUUID
             fallbackRendered = focusedGroup ?? byDisplay.values.first
-            segments = []
             // Use native `variableLength` when displays match width; only fix `item.length`
             // (matching `variableLength`'s text + 4 pt button width; WindowServer adds 16 pt outer
             // padding) when another display's string is wider so its replicant never truncates.
@@ -288,51 +339,53 @@ final class StatusBar: NSObject {
         if item.length != NSStatusItem.variableLength { item.length = NSStatusItem.variableLength }
 
         let title = NSMutableAttributedString()
-        var segs: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
         func add(_ i: Int, of g: Group, underline: Bool) {
             let showing = i == g.active
             var attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: showing ? .bold : .regular),
+                .font: showing ? StatusBar.boldFont : StatusBar.regularFont,
                 .foregroundColor: showing && g.focused ? NSColor.labelColor
                     : showing || g.occupied.contains(i) ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
             ]
             if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
-            let start = title.size().width
             title.append(NSAttributedString(string: "\(i + 1)", attributes: attrs))
-            segs.append((start, title.size().width, i))
         }
-        let space = NSAttributedString(string: " ", attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)])
         if state.style == .underline, state.groups.count > 1 {
             // One row by number; workspaces on displays other than the main one underlined.
             let all = state.groups.flatMap { g in g.workspaces.map { (i: $0, g: g) } }.sorted { $0.i < $1.i }
             for (n, e) in all.enumerated() {
-                if n > 0 { title.append(space) }
+                if n > 0 { title.append(StatusBar.spaceAttr) }
                 add(e.i, of: e.g, underline: e.g.display != state.main)
             }
         } else {
             for (k, g) in state.groups.enumerated() {
-                if k > 0 {
-                    title.append(NSAttributedString(string: "  ⏐  ", attributes: [
-                        .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.tertiaryLabelColor, .baselineOffset: 1]))
-                }
+                if k > 0 { title.append(StatusBar.sepAttr) }
                 for (n, i) in g.workspaces.enumerated() {
-                    if n > 0 { title.append(space) }
+                    if n > 0 { title.append(StatusBar.spaceAttr) }
                     add(i, of: g, underline: false)
                 }
             }
         }
-        segments = segs
-        item.button?.attributedTitle = title
+        if let btn = item.button { applyTitle(title, to: btn) }
         item.button?.toolTip = state.groups.count > 1
             ? state.groups.map { "\($0.name): " + $0.workspaces.map { "\($0 + 1)" }.joined(separator: " ") }.joined(separator: "\n") : nil
         syncReplicantViews()
     }
 
+    private func applyTitle(_ title: NSAttributedString, to button: NSStatusBarButton) {
+        let key = ObjectIdentifier(button)
+        if let prev = lastAppliedButton[key], prev.isEqual(to: title), button.image == nil { return }
+        lastAppliedButton[key] = title
+        button.image = nil
+        button.imagePosition = .noImage
+        button.attributedTitle = title
+    }
+
     /// Updates `item.button` (for whichever display currently hosts the active status item)
-    /// and every native AppKit replicant `NSStatusBarButton` (each for its own `_displayIdentifier`).
+    /// and every native AppKit replicant `NSStatusBarButton` (skipping unchanged displays).
     private func syncReplicantViews() {
         observeStatusWindowIfNeeded()
         if !tiling {
+            lastAppliedButton.removeAll()
             for rep in StatusBar.replicants(of: item) {
                 guard let btn = StatusBar.replicantButton(of: rep) else { continue }
                 btn.image = StatusBar.glyph
@@ -345,19 +398,16 @@ final class StatusBar: NSObject {
             let mainUUID = StatusBar.displayUUID(of: item)
                 ?? item.button?.window?.screen.flatMap { WindowManager.displayUUID(StatusBar.screenID($0)) }
             let mainGroup = (mainUUID.flatMap { renderedByUUID[$0] }) ?? fallbackRendered
-            if let g = mainGroup {
-                item.button?.image = nil
-                item.button?.imagePosition = .noImage
-                item.button?.attributedTitle = g.title
-                item.button?.toolTip = g.toolTip
+            if let g = mainGroup, let btn = item.button {
+                applyTitle(g.title, to: btn)
+                btn.toolTip = g.toolTip
             }
             for rep in StatusBar.replicants(of: item) {
                 guard let btn = StatusBar.replicantButton(of: rep) else { continue }
                 let uuid = StatusBar.displayUUID(of: rep)
-                let g = (uuid.flatMap { renderedByUUID[$0] }) ?? fallbackRendered
-                btn.image = nil
-                btn.imagePosition = .noImage
-                if let g { btn.attributedTitle = g.title }
+                if let g = (uuid.flatMap { renderedByUUID[$0] }) ?? fallbackRendered {
+                    applyTitle(g.title, to: btn)
+                }
             }
             return
         }
@@ -365,9 +415,7 @@ final class StatusBar: NSObject {
         let shared = item.button?.attributedTitle ?? NSAttributedString()
         for rep in StatusBar.replicants(of: item) {
             guard let btn = StatusBar.replicantButton(of: rep) else { continue }
-            btn.image = nil
-            btn.imagePosition = .noImage
-            btn.attributedTitle = shared
+            applyTitle(shared, to: btn)
         }
     }
 
@@ -404,7 +452,7 @@ final class StatusBar: NSObject {
             var parts: [String] = []
             if let g = mainGroup {
                 let left = (button.bounds.width - g.title.size().width) / 2
-                let spots = g.segments.map { s -> String in
+                let spots = segments(for: g.group).map { s -> String in
                     let p = win.convertPoint(toScreen: button.convert(NSPoint(x: left + (s.x0 + s.x1) / 2, y: button.bounds.midY), to: nil))
                     return "\(s.ws + 1)@\(Int(p.x)),\(Int(primary - p.y))"
                 }
@@ -419,7 +467,8 @@ final class StatusBar: NSObject {
         }
         // Each number's centre in screen coordinates (top-left origin), for tests that click it.
         let left = (button.bounds.width - button.attributedTitle.size().width) / 2
-        let spots = segments.map { s -> String in
+        let segs = last.map { sharedSegments(for: $0) } ?? []
+        let spots = segs.map { s -> String in
             let p = win.convertPoint(toScreen: button.convert(NSPoint(x: left + (s.x0 + s.x1) / 2, y: button.bounds.midY), to: nil))
             return "\(s.ws + 1)@\(Int(p.x)),\(Int(primary - p.y))"
         }

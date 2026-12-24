@@ -27,6 +27,8 @@ final class Hotkeys {
     private var keyContext: KeyTapContext?
     private var keyThread: Thread?
     private var mouseTap: CFMachPort?
+    private var mouseTapSource: CFRunLoopSource?
+    private var mouseTapIncludesMove = false
     private var activeObservers: [NSObjectProtocol] = []
     private nonisolated static let relevant: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
 
@@ -91,20 +93,45 @@ final class Hotkeys {
         ready.wait()
         self.keyThread = thread
 
+        installMouseTap(includeMouseMoved: manager.config.focusFollowsMouse)
+        return true
+    }
+
+    /// Installs (or recreates) the listen-only mouse tap. Excludes `mouseMoved` when
+    /// `focus_follows_mouse` is off so pointer movement never wakes `@MainActor`.
+    func setFocusFollowsMouse(_ enabled: Bool) {
+        guard mouseTap == nil || mouseTapIncludesMove != enabled else { return }
+        installMouseTap(includeMouseMoved: enabled)
+    }
+
+    private func installMouseTap(includeMouseMoved: Bool) {
+        if let src = mouseTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+            mouseTapSource = nil
+        }
+        if let old = mouseTap {
+            CGEvent.tapEnable(tap: old, enable: false)
+            CFMachPortInvalidate(old)
+            mouseTap = nil
+        }
+        mouseTapIncludesMove = includeMouseMoved
+        var mask = CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
+        if includeMouseMoved {
+            mask |= CGEventMask(1 << CGEventType.mouseMoved.rawValue)
+        }
         let me = Unmanaged.passUnretained(self).toOpaque()
-        if let mouseTap = CGEvent.tapCreate(
+        if let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
-            eventsOfInterest: CGEventMask(1 << CGEventType.mouseMoved.rawValue)
-                | CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
-                | CGEventMask(1 << CGEventType.leftMouseDragged.rawValue),
+            eventsOfInterest: mask,
             callback: mouseCallback, userInfo: me) {
-            self.mouseTap = mouseTap
-            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, mouseTap, 0), .commonModes)
-            CGEvent.tapEnable(tap: mouseTap, enable: true)
+            let src = CFMachPortCreateRunLoopSource(nil, tap, 0)
+            self.mouseTap = tap
+            self.mouseTapSource = src
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
         } else {
             print("couldn't create the mouse event tap: focus follows mouse and drag handling are off")
         }
-        return true
     }
 
     private nonisolated static func recordDeliveryLocked(_ s: inout KeyState, _ stamp: CGEventTimestamp, posted: Bool) {
@@ -157,7 +184,12 @@ final class Hotkeys {
         }
         guard let b = match else { return false }
         if !isRepeat || b.repeats {
-            let cmd = b.command
+            let cmd: Command
+            if isRepeat, case .resize(let px, let axis, let window, _) = b.command {
+                cmd = .resize(pixels: px, axis: axis, window: window, isRepeat: true)
+            } else {
+                cmd = b.command
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { _ = manager.run(cmd, from: "key") }
             }

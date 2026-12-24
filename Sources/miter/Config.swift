@@ -7,7 +7,7 @@ import ConfigText
 // The config file (TOML). Unsupported key actions are reported and left unbound.
 
 /// app_rules: matching windows float and/or open on a workspace.
-struct AppRule {
+struct AppRule: @unchecked Sendable {
     var appID: String?
     var appName: String?
     var titleRegex: NSRegularExpression?
@@ -118,9 +118,13 @@ struct Config {
     /// `SLSTransactionHideSpace` + `ShowSpace` (auto-enabled when `workspace_transition != "none"`).
     /// Off by default so active tiles stay on Desktop Space 1 (`isOnActiveSpace` / Chromium menus).
     var workspaceSpaces = false
-    /// GPU workspace transition style when `workspace_spaces` is active (`none`, `fade`, `slide`, `slidefade`).
+    /// GPU workspace transition style (`none`, `fade`, `slide`, `slidefade`).
     enum WorkspaceTransition: String, CaseIterable { case none, fade, slide, slidefade }
     var workspaceTransition: WorkspaceTransition = .none
+    /// Opt-in: uses `ScreenCaptureKit` zero-copy `IOSurface` curtains for GPU workspace transitions
+    /// when private Spaces are unavailable (macOS 27.3+). Strictly OFF by default (zero Screen
+    /// Recording calls or prompts unless explicitly enabled).
+    var screenCaptureTransitions = false
     /// Translation-only GPU moves (`sx = sy = 1`, zero text stretch) for swaps and equal-size moves,
     /// with the focused border in the same Space (0.000 ms hardware lockstep).
     var gpuTranslations = true
@@ -203,6 +207,8 @@ struct Config {
             case ("settings", "workspace_transition"):
                 if let t = value.string.flatMap(WorkspaceTransition.init) { c.workspaceTransition = t }
                 else { c.unsupported.append("workspace_transition = \(describe(value))") }
+            case ("settings", "screen_capture_transitions"):
+                c.screenCaptureTransitions = value.bool ?? c.screenCaptureTransitions
             case ("settings", "gpu_translations"):
                 c.gpuTranslations = value.bool ?? c.gpuTranslations
             case ("settings", "scratchpad_animation"):

@@ -42,14 +42,23 @@ extension WindowManager {
             return
         }
         guard let f = focused, borderShows(f), !NSApp.isActive else {
+            cancelBorderGlide()
             borderDrawnAt = nil
             border.show(around: nil); followBorder(nil, around: nil); updateInactiveBorders(); return
         }
-        if borderDragHold == f, dragFollowed { updateInactiveBorders(); return }     // the follower has it
-        if spaceHidden.contains(f) { return }
+        // Defer bright border reveal briefly while `unhide()` or new-window placement moves the
+        // focused window into its tile (prevents bright border flashing on empty wallpaper).
+        if borderPendingUnhide == f || borderPendingLanding == f {
+            cancelBorderGlide()
+            updateInactiveBorders()
+            return
+        }
+        if borderDragHold == f, dragFollowed { cancelBorderGlide(); updateInactiveBorders(); return }     // the follower has it
+        if spaceHidden.contains(f) { cancelBorderGlide(); return }
         if anims[f] != nil {
+            cancelBorderGlide()
             let sp = borderSpace(for: f)
-            if !BorderFollower.shared.isFollowing(f), let cur = SkyLight.bounds(f) {
+            if !BorderFollower.shared.isFollowing(f), let cur = shown[f]?.cg ?? SkyLight.bounds(f) {
                 borderDrawnAt = cur
                 followBorder(f, around: cur)
                 border.show(around: cur, corner: corner(of: f), space: sp)
@@ -60,7 +69,8 @@ extension WindowManager {
             return     // live single-window GPU follower keeps the border locked onto the animating window
         }
         if borderDragHold == f {
-            borderDragStarts(f, now: SkyLight.bounds(f))
+            cancelBorderGlide()
+            borderDragStarts(f, now: BorderFollower.shared.cachedFloatingFrame(f) ?? SkyLight.bounds(f))
             if dragFollowed { updateInactiveBorders(); return }
             borderDrawnAt = nil
             border.show(around: nil)
@@ -73,13 +83,24 @@ extension WindowManager {
         // receives the intermediate 806/807 frames a few ms later. Let BorderFollower track the
         // live WindowServer frames, then `settled(f)` reconciles once landing finishes.
         if isLanding(f), borderDrawnAt != nil, BorderFollower.shared.isFollowing(f) {
+            cancelBorderGlide()
             BorderFollower.shared.updateSpace(borderSpace(for: f))
             updateInactiveBorders()
             return
         }
         let frame = restingFrame(f)?.cg
             ?? shown[f]?.cg
+            ?? BorderFollower.shared.cachedFloatingFrame(f)
             ?? SkyLight.bounds(f)
+        // Guard against `kAXFocusedWindowChangedNotification` killing an in-flight pure-GPU focus glide
+        // already gliding toward this exact target window and frame.
+        if let bg = borderGlide, bg.target == f, let frame,
+           abs(bg.rect.target.x - frame.minX) < 1, abs(bg.rect.target.y - frame.minY) < 1,
+           abs(bg.rect.target.width - frame.width) < 1, abs(bg.rect.target.height - frame.height) < 1 {
+            updateInactiveBorders()
+            return
+        }
+        cancelBorderGlide()
         if !clippedTiles.isEmpty { syncCompositorSpaces() }
         borderDrawnAt = frame
         followBorder(f, around: frame)
@@ -88,8 +109,84 @@ extension WindowManager {
         updateInactiveBorders()
     }
 
-    func focus(_ target: WindowID, afterFrames: Bool = false, afterSwitch: Bool = false) {
+    /// Starts (or retargets) a 120 Hz pure-GPU spring glide for the active focus border when moving
+    /// focus between two visible windows on the same display (~145 ms settle, 0 AX IPC).
+    func startBorderGlideIfEligible(from prev: WindowID?, prevFrame: CGRect?, to target: WindowID) {
+        guard config.animate, let border, border.surface != nil, !NSApp.isActive,
+              let prev, prev != target, let from = prevFrame,
+              let pm = windows[prev], let tm = windows[target],
+              pm.display == tm.display, isShowing(pm), isShowing(tm),
+              anims[target] == nil, borderDragHold == nil, wsTransitions[tm.display] == nil,
+              borderPendingUnhide == nil, borderPendingLanding == nil, !isLanding(target),
+              let to = (restingFrame(target)?.cg ?? shown[target]?.cg ?? BorderFollower.shared.cachedFloatingFrame(target)),
+              abs(from.minX - to.minX) > 2 || abs(from.minY - to.minY) > 2
+                || abs(from.width - to.width) > 2 || abs(from.height - to.height) > 2 else { return }
+        let startRect: SpringRect
+        if var existing = borderGlide?.rect {
+            existing.retarget(to: Rect(x: to.minX, y: to.minY, width: to.width, height: to.height))
+            startRect = existing
+        } else {
+            startRect = SpringRect(
+                from: Rect(x: from.minX, y: from.minY, width: from.width, height: from.height),
+                to: Rect(x: to.minX, y: to.minY, width: to.width, height: to.height))
+        }
+        let sp = borderSpace(for: target)
+        let c = corner(of: target) ?? 16
+        let now = nowNS()
+        borderGlide = BorderGlideAnim(display: tm.display, target: target, corner: c, space: sp, rect: startRect, lastStepNS: now)
+        borderDrawnAt = to
+        // Keep `BorderFollower` aware of `target` + `glideActive = true` so if `target` moves or
+        // resizes mid-glide, `cid2` cancels the glide immediately and takes over at 0.17 ms!
+        followBorder(target, around: to)
+        BorderFollower.shared.setGlideActive(true)
+        border.order(above: target, level: level(of: target), space: sp)
+        tickBorderGlide(dt: 1.0 / 120.0, initialStep: true)
+        ensureTickerRunning()
+    }
+
+    func cancelBorderGlide() {
+        guard borderGlide != nil else { return }
+        borderGlide = nil
+        BorderFollower.shared.setGlideActive(false)
+    }
+
+    func tickBorderGlide(dt: Double, initialStep: Bool = false) {
+        guard var bg = borderGlide, let border else { return }
+        let now = nowNS()
+        let stepDt: Double
+        if initialStep {
+            stepDt = dt
+        } else {
+            let elapsedNS = now &- bg.lastStepNS
+            if elapsedNS < 1_000_000 { return }
+            stepDt = min(0.05, Double(elapsedNS) / 1e9)
+        }
+        bg.lastStepNS = now
+        let settled = bg.rect.step(dt: stepDt, spring: .focusGlide, epsilon: 0.5, velocityEpsilon: 12.0)
+        if settled {
+            let finalRect = bg.rect.target.cg
+            borderGlide = nil
+            BorderFollower.shared.setGlideActive(false)
+            borderDrawnAt = finalRect
+            followBorder(bg.target, around: finalRect)
+            border.show(around: finalRect, corner: bg.corner, space: bg.space)
+            refreshBorderOrder()
+        } else {
+            borderGlide = bg
+            border.glideStep(to: bg.rect.current.cg, corner: bg.corner, space: bg.space)
+        }
+    }
+
+    func focus(_ target: WindowID, afterFrames: Bool = false, afterSwitch: Bool = false, glideBorder: Bool = true) {
+        let prev = focused
+        let prevFrame = borderGlide?.rect.current.cg ?? border?.placedFrame ?? borderDrawnAt
+        let epoch = WindowManager.appSwitch.nextFocusEpoch()
         focused = target
+        if glideBorder {
+            startBorderGlideIfEligible(from: prev, prevFrame: prevFrame, to: target)
+        } else {
+            cancelBorderGlide()
+        }
         updateBorder()
         if let m = windows[target] {
             // Tiles rarely overlap: no raise unless zoomed, stacked (in dwindle mode) or overlapping.
@@ -101,13 +198,8 @@ extension WindowManager {
             let raise = m.floating || stacked || zoomed[m.display] != nil || tilesOverlap(m.display)
             if let worker = workers[m.pid] {
                 if afterSwitch {
-                    let expected = target
-                    WindowManager.appSwitch.afterSwitch { [weak self] in
-                        DispatchQueue.main.async {
-                            guard let self, self.focused == expected else { return }
-                            worker.focus(expected, raise: raise, afterFrames: afterFrames)
-                        }
-                    }
+                    // Direct off-main handoff inside `AppSwitchMailbox` (zero `@MainActor` hop).
+                    WindowManager.appSwitch.scheduleFocus(epoch: epoch, worker: worker, wid: target, raise: raise, afterFrames: afterFrames)
                 } else {
                     worker.focus(target, raise: raise, afterFrames: afterFrames)
                 }
@@ -127,8 +219,8 @@ extension WindowManager {
         }
         var floats = windows.filter { $0.value.floating && $0.value.display == d && isShowing($0.value) }.map(\.key)
         guard !floats.isEmpty else { return "focus floating: none showing" }
-        // Front to back, last-used at the end (focused last, so on top).
-        let order = WindowManager.onScreenOrder().order
+        // Front to back using last cached window order (zero main-thread CGWindowList stall).
+        let order = lastOrder
         floats.sort { (order.firstIndex(of: $0) ?? .max) > (order.firstIndex(of: $1) ?? .max) }
         if let l = lastFloating, let i = floats.firstIndex(of: l) { floats.append(floats.remove(at: i)) }
         let target = floats.removeLast()
@@ -154,21 +246,28 @@ extension WindowManager {
     /// main thread in a hot path: the WindowServer answers after the frame it's drawing (see CLAUDE.md).
     static let listQueue = DispatchQueue(label: "miter.windowlist", qos: .userInteractive)
 
-    /// A showing window's frame: its tile, or where the WindowServer shows it (floating).
+    /// A showing window's frame: its tile, or where `BorderFollower` / `shown` has it (zero main-thread bounds IPC).
     func shownFrame(_ wid: WindowID, _ m: Managed) -> CGRect? {
-        m.floating ? SkyLight.bounds(wid) : restingFrame(wid)?.cg
+        if m.floating {
+            return BorderFollower.shared.cachedFloatingFrame(wid) ?? shown[wid]?.cg ?? SkyLight.bounds(wid)
+        }
+        return restingFrame(wid)?.cg
     }
 
-    /// Rechecks border z-ordering now and after focus/window-order events settle.
+    /// Rechecks border z-ordering now and after focus/window-order events settle (coalesced within 15 ms).
     func refreshBorderOrder() {
+        let now = nowNS()
+        if now &- lastBorderOrderAt < 15_000_000 && !orderSettle.isEmpty { return }
+        lastBorderOrderAt = now
         borderOrderRun = 0
+        borderOrderWaitRun = 0
         recheckBorderOrder()
         for w in orderSettle { w.cancel() }
         let needsExtra = focused.map { f in
             floatingShowing(with: f) || (config.border && config.inactiveBorder)
                 || (windows[f].map { tilesCanCover($0.display) } ?? false)
         } ?? false
-        let delays: [Double] = needsExtra ? [0.025, 0.06, 0.2] : [0.04]
+        let delays: [Double] = needsExtra ? [0.025, 0.06, 0.2] : [0.04, 0.16]
         orderSettle = delays.map { delay in
             let work = DispatchWorkItem { [weak self] in self?.recheckBorderOrder() }
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -182,15 +281,14 @@ extension WindowManager {
         if orderReading { orderStale = true; return }
         orderReading = true
         WindowManager.listQueue.async { [weak self] in
-            let (order, owners) = WindowManager.onScreenOrder()
+            let (order, owners, layers) = WindowManager.onScreenOrder()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.orderReading = false
                 self.lastOrder = order
                 if self.orderStale { self.orderStale = false; self.recheckBorderOrder(); return }
                 guard self.focused != nil, self.borderDrawnAt != nil else { return }
-                self.updateInactiveBorders()
-                self.checkBorderOrder(order, owners: owners)
+                self.checkBorderOrder(order, owners: owners, layers: layers)
                 self.watchBorderOrder()
             }
         }
@@ -199,28 +297,50 @@ extension WindowManager {
     /// Borders not directly above their windows in `order` (as just read) are put there. That
     /// is how they get there at all: a window that's focused or raised jumps over its border,
     /// so the border follows once the order shows it (ordering it before would be undone).
-    func checkBorderOrder(_ order: [WindowID], owners: [WindowID: pid_t]) {
+    func checkBorderOrder(_ order: [WindowID], owners: [WindowID: pid_t], layers: [WindowID: Int]) {
         var all = inactiveBorders
         if let border, let f = focused { all[f] = border }
         var moved = false
+        var waitingFocused = false
         for (wid, b) in all where b.placedFrame != nil {
-            switch borderPlace(b.windowID, over: wid, order: order, owners: owners) {
-            case nil: continue
-            case .above: orderedOver[wid] = nil; continue
-            // Windows that stayed in between after an order are attached: as near as it gets.
-            case .aboveAttached(let between) where orderedOver[wid] == between: continue
-            case .aboveAttached(let between): orderedOver[wid] = between
-            case .off: break
+            var levelChanged = false
+            if let liveLayer = layers[wid], levels[wid] != liveLayer {
+                levels[wid] = liveLayer
+                levelChanged = true
+                if wid == focused { BorderFollower.shared.updateLevel(liveLayer) }
+            }
+            if !levelChanged {
+                switch borderPlace(b.windowID, over: wid, order: order, owners: owners) {
+                case nil:
+                    if wid == focused && !order.contains(wid) { waitingFocused = true }
+                    continue
+                case .above: orderedOver[wid] = nil; continue
+                // Windows that stayed in between after an order are attached: as near as it gets.
+                case .aboveAttached(let between) where orderedOver[wid] == between: continue
+                case .aboveAttached(let between): orderedOver[wid] = between
+                case .off: break
+                }
             }
             b.order(above: wid, level: level(of: wid), space: borderSpace(for: wid))
             moved = true
         }
         orderedOver = orderedOver.filter { all[$0.key] != nil }
-        guard moved else { borderOrderRun = 0; return }
-        borderOrderRun += 1
-        if borderOrderRun > 1 { borderReorders += 1 }      // the last one didn't take, or was undone
-        if borderOrderRun <= 4 {       // see that it took
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.recheckBorderOrder() }
+        if moved {
+            borderOrderRun += 1
+            if borderOrderRun > 1 { borderReorders += 1 }      // the last one didn't take, or was undone
+            if borderOrderRun <= 4 {       // see that it took
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.recheckBorderOrder() }
+            }
+            return
+        }
+        borderOrderRun = 0
+        // Slow-unhiding apps (Weather, Font Book, Bambu) may not have ordered their window in yet
+        // during the first 40–160 ms: keep checking until it actually enters `onScreenOrder()`.
+        if waitingFocused, borderOrderWaitRun < 12 {
+            borderOrderWaitRun += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.recheckBorderOrder() }
+        } else {
+            borderOrderWaitRun = 0
         }
     }
 
@@ -239,10 +359,24 @@ extension WindowManager {
     /// WindowServer, off main, and the tile put back (`putBackIfLeft`). Before, nothing happened
     /// until the app's next rescan (18 s later, once), the border left around the old place.
     func isLanding(_ wid: WindowID) -> Bool { landingSince[wid].map { nowNS() &- $0 < 1_000_000_000 } ?? false }
-    func settled(_ wid: WindowID) {
+    func settled(_ wid: WindowID, verifiedAt: UInt64? = nil) {
         landingSince[wid] = nil
-        if wid == focused { updateBorder() }
-        if pendingSelfCheck.remove(wid) != nil { noteSelfChange(wid) }
+        if borderPendingLanding == wid { borderPendingLanding = nil }
+        if wid == focused { updateBorder(); refreshBorderOrder() }
+        if pendingSelfCheck.remove(wid) != nil {
+            // Skip redundant +40 ms `noteSelfChange` ONLY when `AppWorker` actually verified bounds
+            // AND no WindowServer move/resize arrived after that verification AND no mouse-held
+            // self-resize queued this check independently.
+            let skip = verifiedAt.map { at in
+                NSEvent.pressedMouseButtons == 0
+                    && !mouseDeferredSelfCheck.contains(wid)
+                    && BorderFollower.shared.lastEventTimestamp(for: wid) <= at
+            } ?? false
+            mouseDeferredSelfCheck.remove(wid)
+            if !skip { noteSelfChange(wid) }
+        } else {
+            mouseDeferredSelfCheck.remove(wid)
+        }
     }
 
     func noteSelfChange(_ wid: WindowID) {
@@ -251,6 +385,7 @@ extension WindowManager {
             // App resized while the user's mouse button was still down (e.g. clicking a Zoom chat):
             // defer until `mouseUp` instead of dropping the event.
             pendingSelfCheck.insert(wid)
+            mouseDeferredSelfCheck.insert(wid)
             return
         }
         if isLanding(wid) {
@@ -285,9 +420,15 @@ extension WindowManager {
         }
     }
 
-    /// Tiled windows showing: the WindowServer tells the follower's connection when they move or resize.
+    /// Tiled windows showing (for self-resize watch) and floating windows showing (for off-main bounds cache).
     func updateWatched() {
-        BorderFollower.shared.watch(Set(windows.compactMap { (wid, m) in !m.floating && isShowing(m) ? CGWindowID(wid) : nil }))
+        var tiled = Set<CGWindowID>()
+        var floats = Set<CGWindowID>()
+        for (wid, m) in windows where isShowing(m) {
+            if m.floating { floats.insert(CGWindowID(wid)) } else { tiled.insert(CGWindowID(wid)) }
+        }
+        BorderFollower.shared.watch(tiled)
+        BorderFollower.shared.watchFloating(floats)
     }
 
     /// A tile that left its place with no write of ours (not animating, not dragged, our last write
@@ -371,6 +512,7 @@ extension WindowManager {
     func updateDimOverlays() {
         let strength = effectiveDimInactive
         guard strength > 0.005 else {
+            dimFades.removeAll()
             if !dimOverlays.isEmpty {
                 for d in dimOverlays.values { WindowManager.dimQueue.async { d.close() } }
                 dimOverlays = [:]
@@ -378,6 +520,7 @@ extension WindowManager {
             return
         }
         if NSApp.isActive || !anims.isEmpty || borderDragHold != nil || !wsTransitions.isEmpty {
+            dimFades.removeAll()
             for d in dimOverlays.values { WindowManager.dimQueue.async { d.hide() } }
             return
         }
@@ -385,27 +528,88 @@ extension WindowManager {
         for (wid, m) in windows where wid != focused && !m.floating && isShowing(m) && !isClosing(wid) {
             if let r = shownFrame(wid, m) { frames[wid] = r }
         }
+        let now = nowNS()
+        let smoothFade = config.animate
+        // Fade out (or immediately close) overlays no longer dimming an unfocused visible tile.
         for (wid, d) in dimOverlays where frames[wid] == nil {
-            WindowManager.dimQueue.async { d.close() }
             dimOverlays[wid] = nil
+            if smoothFade && windows[wid].map(isShowing) == true && wid == focused {
+                let startAlpha = dimFades[wid]?.alpha ?? 1.0
+                dimFades[wid] = DimFadeAnim(surface: d, alpha: startAlpha, target: 0.0, speed: 8.5, lastStepNS: now, closeOnZero: true)
+            } else {
+                dimFades[wid] = nil
+                WindowManager.dimQueue.async { d.close() }
+            }
         }
-        guard !frames.isEmpty else { return }
-        let scale = Double(NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0)
+        let scale = cachedMaxScale > 0 ? cachedMaxScale : Double(NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0)
         for (wid, frame) in frames {
             let overlay: GPUDimSurface
+            let isNew: Bool
             if let existing = dimOverlays[wid] {
                 overlay = existing
+                isNew = false
+            } else if let fading = dimFades.removeValue(forKey: wid) {
+                dimOverlays[wid] = fading.surface
+                overlay = fading.surface
+                isNew = false
             } else if let created = GPUDimSurface(strength: strength, scale: scale) {
                 dimOverlays[wid] = created
                 overlay = created
+                isNew = true
             } else {
                 continue
             }
             let c = corner(of: wid) ?? 16
             let lvl = Int32(level(of: wid))
             let sp = borderSpace(for: wid)
-            WindowManager.dimQueue.async {
-                overlay.show(over: CGWindowID(wid), frame: frame, corner: c, level: lvl, space: sp)
+            if smoothFade && isNew {
+                dimFades[wid] = DimFadeAnim(surface: overlay, alpha: 0.08, target: 1.0, speed: 8.5, lastStepNS: now, closeOnZero: false)
+                WindowManager.dimQueue.async {
+                    overlay.show(over: CGWindowID(wid), frame: frame, corner: c, level: lvl, space: sp, alpha: 0.08)
+                }
+            } else {
+                let targetAlpha: Float = dimFades[wid].map { Float($0.alpha) } ?? 1.0
+                if dimFades[wid] != nil {
+                    dimFades[wid]?.target = 1.0
+                }
+                WindowManager.dimQueue.async {
+                    overlay.show(over: CGWindowID(wid), frame: frame, corner: c, level: lvl, space: sp, alpha: targetAlpha)
+                }
+            }
+        }
+        if !dimFades.isEmpty { ensureTickerRunning() }
+    }
+
+    func tickDimFades(dt: Double) {
+        let now = nowNS()
+        for wid in Array(dimFades.keys) {
+            guard var f = dimFades[wid] else { continue }
+            let elapsedNS = now &- f.lastStepNS
+            if elapsedNS < 1_000_000 { continue }
+            let stepDt = min(0.05, Double(elapsedNS) / 1e9)
+            f.lastStepNS = now
+            let delta = f.speed * stepDt
+            if f.alpha < f.target {
+                f.alpha = min(f.target, f.alpha + delta)
+            } else {
+                f.alpha = max(f.target, f.alpha - delta)
+            }
+            let surf = f.surface
+            let a = Float(f.alpha)
+            if abs(f.alpha - f.target) <= 0.005 {
+                dimFades[wid] = nil
+                if f.target <= 0.005 {
+                    let closeIt = f.closeOnZero
+                    WindowManager.dimQueue.async {
+                        if closeIt { surf.close() } else { surf.setAlpha(0) }
+                    }
+                } else {
+                    let targetAlpha = Float(f.target)
+                    WindowManager.dimQueue.async { surf.setAlpha(targetAlpha) }
+                }
+            } else {
+                dimFades[wid] = f
+                WindowManager.dimQueue.async { surf.setAlpha(a) }
             }
         }
     }
@@ -437,20 +641,65 @@ extension WindowManager {
         }
     }
 
-    /// A window's level (asked once per window): its border goes on the same one.
-    func level(of wid: WindowID) -> Int {
-        if let l = levels[wid] { return l }
-        let l = SkyLight.level(wid) ?? 0
-        levels[wid] = l
-        return l
+    /// Off-main deduplicated fetch of WindowServer metadata (`minSize`, `cornerRadius`, `level`).
+    /// Never called synchronously on `@MainActor` (`SLSWindowQueryWindows` can stall 8–16 ms on a
+    /// freshly mapped Metal surface).
+    func fetchWindowMetaAsync(_ wid: WindowID) {
+        guard pendingMetaFetch.insert(wid).inserted else { return }
+        let needMeta = corners[wid] == nil || (windows[wid].map { !$0.floating && minSizes[wid] == nil } ?? false)
+        let needLevel = levels[wid] == nil
+        guard needMeta || needLevel else {
+            pendingMetaFetch.remove(wid)
+            return
+        }
+        WindowManager.listQueue.async { [weak self] in
+            let meta = needMeta ? SkyLight.windowMetadata(wid) : nil
+            let lvl = needLevel ? (SkyLight.level(wid) ?? 0) : nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.pendingMetaFetch.remove(wid)
+                guard let m = self.windows[wid] else { return }
+                var borderChanged = false
+                if let lvl, self.levels[wid] != lvl {
+                    self.levels[wid] = lvl
+                    if wid == self.focused { borderChanged = true }
+                }
+                if let r = meta?.corner, self.corners[wid] != r {
+                    self.corners[wid] = r
+                    if wid == self.focused { borderChanged = true }
+                }
+                if !m.floating, self.minSizes[wid] == nil, let ms = meta?.min, ms.width > 1 || ms.height > 1,
+                   let d = self.displays.first(where: { $0.id == m.display }) {
+                    let room = d.visible.inset(by: self.config.outerGap)
+                    let clamped = MinSize(width: min(ms.width, room.width), height: min(ms.height, room.height))
+                    self.minSizes[wid] = clamped
+                    self.unchecked.insert(wid)
+                    if ms.width > 300 || ms.height > 300 {
+                        self.log("  window \(wid): its app says at least \(Int(ms.width))×\(Int(ms.height))")
+                    }
+                    if self.isShowing(m),
+                       let cur = self.restingFrame(wid),
+                       clamped.width > cur.width + 1 || clamped.height > cur.height + 1 {
+                        self.layout([m.display])
+                    }
+                }
+                if borderChanged { self.updateBorder() }
+            }
+        }
     }
 
-    /// A window's corner radius as the WindowServer draws it (asked once per window).
+    /// A window's level (cached; never blocks `@MainActor` on WindowServer IPC).
+    func level(of wid: WindowID) -> Int {
+        if let l = levels[wid] { return l }
+        fetchWindowMetaAsync(wid)
+        return 0
+    }
+
+    /// A window's corner radius (cached; never blocks `@MainActor` on `SLSWindowQueryWindows`).
     func corner(of wid: WindowID) -> CGFloat? {
         if let r = corners[wid] { return r }
-        let r = SkyLight.cornerRadius(wid)
-        corners[wid] = r
-        return r
+        fetchWindowMetaAsync(wid)
+        return nil
     }
 
     /// While a floating window or overlapping tile is near the border, recheck z-order every 250 ms
@@ -461,7 +710,7 @@ extension WindowManager {
         let tiles = tilesCanCover(m.display)      // then a tile can come in front with no event, too
         let near = windows.contains { wid, w in
             guard wid != f, w.display == m.display, isShowing(w) else { return false }
-            if w.floating { return SkyLight.bounds(wid)?.intersects(reach) ?? false }
+            if w.floating { return (BorderFollower.shared.cachedFloatingFrame(wid) ?? shown[wid]?.cg)?.intersects(reach) ?? false }
             return tiles && (restingFrame(wid)?.cg.intersects(reach) ?? false)
         }
         let inactiveNear = config.inactiveBorder && windows.contains { $0.value.floating && isShowing($0.value) }
@@ -475,16 +724,18 @@ extension WindowManager {
         }
     }
 
-    /// App windows on screen (see `appLayers`) and our borders, front to back.
-    nonisolated static func onScreenOrder() -> (order: [WindowID], owners: [WindowID: pid_t]) {
+    /// App windows on screen (see `appLayers`) and our borders, front to back, plus live layers.
+    nonisolated static func onScreenOrder() -> (order: [WindowID], owners: [WindowID: pid_t], layers: [WindowID: Int]) {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        var order: [WindowID] = [], owners: [WindowID: pid_t] = [:]
-        for w in list where appLayers.contains(w[kCGWindowLayer as String] as? Int ?? -1) {
-            guard let wid = w[kCGWindowNumber as String] as? WindowID else { continue }
+        var order: [WindowID] = [], owners: [WindowID: pid_t] = [:], layers: [WindowID: Int] = [:]
+        for w in list {
+            guard let layer = w[kCGWindowLayer as String] as? Int, appLayers.contains(layer),
+                  let wid = w[kCGWindowNumber as String] as? WindowID else { continue }
             order.append(wid)
             owners[wid] = w[kCGWindowOwnerPID as String] as? pid_t
+            layers[wid] = layer
         }
-        return (order, owners)
+        return (order, owners, layers)
     }
 
     /// Where a border is in the window order, relative to its window.
@@ -507,8 +758,8 @@ extension WindowManager {
     func name(_ wid: WindowID) -> String { windows[wid].flatMap { workers[$0.pid]?.name } ?? "" }
 
     func neighbor(_ dir: Direction) -> WindowID? {
-        // Tiles plus the floating windows showing over them.
-        let frames = frontFrames().merging(readFloating()) { tile, _ in tile }
+        // Tiles plus the floating windows showing over them (0 µs cached frames, no main-thread bounds IPC).
+        let frames = frontFrames().merging(visibleFloating()) { tile, _ in tile }
         guard let f = focused, let current = frames[f] ?? lastFrames[f] else { return frames.keys.sorted().first }
         // Frames are global coordinates, so navigation crosses displays.
         var candidates = frames
@@ -520,7 +771,7 @@ extension WindowManager {
         return Navigation.neighbor(of: f, in: candidates, direction: dir)
     }
 
-    /// Showing floating windows at their current frames (cached briefly).
+    /// Showing floating windows at their current frames (maintained off-main by `BorderFollower`).
     func visibleFloating() -> [WindowID: Rect] {
         let now = nowNS()
         if let c = floatingCache, now - c.at < 250_000_000 { return c.frames }
@@ -533,8 +784,17 @@ extension WindowManager {
         var out: [WindowID: Rect] = [:]
         for (wid, m) in windows where m.floating {
             let showing = m.workspace == WindowManager.scratchpad ? scratchVisible : m.workspace == spaces[m.display]?.active
-            guard showing, let b = SkyLight.bounds(wid) else { continue }
-            out[wid] = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
+            guard showing else { continue }
+            if let b = BorderFollower.shared.cachedFloatingFrame(wid) {
+                out[wid] = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
+            } else if let s = shown[wid] {
+                out[wid] = s
+            } else if let b = SkyLight.bounds(wid) {
+                let r = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
+                shown[wid] = r
+                BorderFollower.shared.seedFloatingFrame(wid, b)
+                out[wid] = r
+            }
         }
         return out
     }

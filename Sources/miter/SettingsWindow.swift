@@ -577,6 +577,37 @@ private struct LayoutPane: View {
                         Text("Animate window resizes")
                         Text("Off snaps resizes in one step while keeping smooth window moves.")
                     }
+                    Toggle(isOn: Binding(
+                        get: { c.screenCaptureTransitions },
+                        set: { on in
+                            if on {
+                                if !WorkspaceCurtain.shared.hasPermission {
+                                    _ = WorkspaceCurtain.shared.requestPermission()
+                                }
+                                var edits: [(String, String, TOMLEdit.Value)] = [("settings", "screen_capture_transitions", .bool(true))]
+                                if c.workspaceTransition == .none {
+                                    edits.append(("settings", "workspace_transition", .string("slidefade")))
+                                }
+                                model.set(edits)
+                            } else {
+                                model.set("settings", "screen_capture_transitions", .bool(false))
+                            }
+                        }
+                    )) {
+                        Text("Smooth workspace transitions (opt-in)")
+                        Text("Uses Screen Recording permission to crossfade or slide workspaces cleanly on macOS 27.3+.")
+                    }
+                    if c.screenCaptureTransitions || c.workspaceTransition != .none {
+                        Picker("Workspace transition", selection: Binding(
+                            get: { c.workspaceTransition.rawValue },
+                            set: { model.set("settings", "workspace_transition", .string($0)) }
+                        )) {
+                            Text("Slide & fade").tag("slidefade")
+                            Text("Fade").tag("fade")
+                            Text("Slide").tag("slide")
+                            Text("Off").tag("none")
+                        }
+                    }
                     NumberRow(label: "Duration", value: c.animationDuration, range: 0.05...1.0, step: 0.01, unit: "s", decimals: 2) {
                         model.set("settings", "animation_duration", .number($0))
                     }

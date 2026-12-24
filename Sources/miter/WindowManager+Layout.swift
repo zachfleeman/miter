@@ -18,17 +18,30 @@ extension WindowManager {
             }
         }
         var perApp: [pid_t: [(WindowID, Rect)]] = [:]
+        // Count how many windows per app will resize in this layout so multi-window same-app
+        // serialization (`N * resizeCostEMA`) is factored into the 120 Hz slow-resize threshold.
+        var resizingPerApp: [pid_t: Int] = [:]
+        var displayFrames: [(Display, [WindowID: Rect])] = []
         for d in displays where which.contains(d.id) {
             guard trees[d.id] != nil else { continue }
             var frames = tileFrames(d)
             if let z = zoomed[d.id], frames[z] != nil {
                 frames[z] = d.visible.inset(by: config.outerGap).rounded
             }
+            displayFrames.append((d, frames))
+            for (wid, rect) in frames {
+                guard let pid = windows[wid]?.pid, let from = shown[wid],
+                      abs(from.width - rect.width) > 0.5 || abs(from.height - rect.height) > 0.5 else { continue }
+                resizingPerApp[pid, default: 0] += 1
+            }
+        }
+        let layoutNow = nowNS()
+        for (_, frames) in displayFrames {
             for (wid, rect) in frames {
                 guard let pid = windows[wid]?.pid else { continue }   // placeholder slot
                 if lastFrames[wid] != rect {
                     actualFrames[wid] = expectedRest(wid, asked: rect)   // the worker reports where it lands
-                    framedAt[wid] = nowNS()
+                    framedAt[wid] = layoutNow
                 }
                 if dragging.contains(wid) { lastFrames[wid] = rect; continue }   // don't fight the user
                 lastFrames[wid] = rect
@@ -55,13 +68,16 @@ extension WindowManager {
                         if sid != 0 {
                             if bWid != 0 { border?.surface?.syncSpace(sid); BorderFollower.shared.setPaused(true) }
                             let orig = existing?.realFrom ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) } ?? from
-                            anims[wid] = Anim(from: from, to: rect, start: nowNS() &- 8_333_333, pid: pid,
+                            anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
                                               mode: .gpuTranslate, realFrom: orig, spring: makeSpring(from, rect), borderInSpace: bWid != 0)
                         } else {
-                            anims[wid] = Anim(from: from, to: rect, start: nowNS() &- 8_333_333, pid: pid, spring: makeSpring(from, rect))
+                            anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
+                                              spring: makeSpring(from, rect), moveOnly: true)
                         }
                     } else {
-                        if resizing, !config.animateResizes || (workers[pid]?.resizeCostMs ?? 0) > WindowManager.slowResizeMs {
+                        let ema = workers[pid]?.resizeCostMs ?? 0
+                        let batchCost = Double(max(1, resizingPerApp[pid] ?? 1)) * (ema > 0 ? ema : 4.0)
+                        if resizing, !config.animateResizes || batchCost > WindowManager.slowResizeMs {
                             // Slow resizer (or animate_resizes = false): resize once; animate only the position.
                             let rightFixed = abs((from.x + from.width) - (rect.x + rect.width)) < 1
                             let bottomFixed = abs((from.y + from.height) - (rect.y + rect.height)) < 1
@@ -83,16 +99,19 @@ extension WindowManager {
                             let sid = SpaceHider.shared.beginTransform(CGWindowID(wid), level: 0, includeBorder: bWid, borderFromSpace: bFrom)
                             if sid != 0 {
                                 if bWid != 0 { border?.surface?.syncSpace(sid); BorderFollower.shared.setPaused(true) }
-                                anims[wid] = Anim(from: from, to: rect, start: nowNS() &- 8_333_333, pid: pid,
+                                anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
                                                   mode: .gpuTranslate, realFrom: from, spring: makeSpring(from, rect), borderInSpace: bWid != 0)
                             } else {
-                                anims[wid] = Anim(from: from, to: rect, start: nowNS() &- 8_333_333, pid: pid, spring: makeSpring(from, rect))
+                                anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
+                                                  spring: makeSpring(from, rect), moveOnly: true)
                             }
                         } else {
                             // Crisp 1:1 native AX reflow (zero text stretch) + CAFenceHandle-fenced GPU border!
-                            anims[wid] = Anim(from: from, to: rect, start: nowNS() &- 8_333_333, pid: pid, spring: makeSpring(from, rect))
+                            let pureMove = abs(from.width - rect.width) <= 0.5 && abs(from.height - rect.height) <= 0.5
+                            anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
+                                              spring: makeSpring(from, rect), moveOnly: pureMove)
                             if existing?.isCompositor == true || inAnimSpace { finishCompositorTransform(wid) }
-                            if resizing, from.width == rect.width, from.height == rect.height {
+                            if resizing, pureMove {
                                 shown[wid] = from
                                 workers[pid]?.submit([(wid, from)], final: false)   // the one resize, now
                             }
@@ -108,25 +127,49 @@ extension WindowManager {
                 openedAt[wid] = nil
             }
         }
+        BorderFollower.shared.setAnimating(Set(anims.keys))
         updateWatched()
         for (pid, batch) in perApp {
             let name = workers[pid]?.name ?? "?"
             let count = batch.count
-            for (wid, _) in batch { landingSince[wid] = nowNS() }
+            for (wid, _) in batch { landingSince[wid] = layoutNow }
             let since = commandAt
-            workers[pid]?.submit(batch, final: true) { [weak self] ns, _ in
-                let end = nowNS()
-                DispatchQueue.main.async {
-                    let ms = { (t: UInt64) in Double(Int64(bitPattern: t &- since)) / 1e6 }
-                    self?.log(String(format: "  applied %d frame(s) to %@ in %.1f ms (AX from +%.1f to +%.1f ms, logged +%.1f, after the command)",
-                                     count, name, Double(ns) / 1e6, ms(end - ns), ms(end), ms(nowNS())))
+            let pendingBorderItem = borderPendingLanding.flatMap { pw in batch.first { $0.0 == pw } }
+            if verbose || pendingBorderItem != nil {
+                let isVerbose = verbose
+                workers[pid]?.submit(batch, final: true) { [weak self] ns, _ in
+                    let end = nowNS()
+                    // Verify WindowServer bounds off-main (~12 µs) before revealing a new-window border:
+                    // if Electron ignored/overwrote pre-show `prePlace` (e.g. Signal), wait for `settled`
+                    // (or the 220 ms failsafe) instead of flashing an empty border over wallpaper.
+                    let borderReady: Bool = {
+                        guard let (pw, target) = pendingBorderItem else { return false }
+                        guard let b = SkyLight.bounds(pw) else { return true }
+                        return abs(b.minX - target.x) <= 6 && abs(b.minY - target.y) <= 6
+                            && abs(b.width - target.width) <= 24 && abs(b.height - target.height) <= 24
+                    }()
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if isVerbose {
+                            let ms = { (t: UInt64) in Double(Int64(bitPattern: t &- since)) / 1e6 }
+                            self.log(String(format: "  applied %d frame(s) to %@ in %.1f ms (AX from +%.1f to +%.1f ms, logged +%.1f, after the command)",
+                                             count, name, Double(ns) / 1e6, ms(end - ns), ms(end), ms(nowNS())))
+                        }
+                        if borderReady, let (pw, _) = pendingBorderItem, self.borderPendingLanding == pw {
+                            self.borderPendingLanding = nil
+                            self.updateBorder()
+                            self.applyBorder()
+                        }
+                    }
                 }
+            } else {
+                workers[pid]?.submit(batch, final: true)
             }
         }
         syncCompositorSpaces()
         updateBorder()
         if !anims.isEmpty {
-            tickWindowAnims(dt: 1.0 / 120.0)   // first frame goes out with the key press
+            tickWindowAnims(dt: 1.0 / 120.0, initialStep: true)   // first frame goes out with the key press
             if hasActiveAnimations { ensureTickerRunning() }
         }
         for d in displays where which.contains(d.id) {
@@ -242,7 +285,7 @@ extension WindowManager {
             landingSince[wid] = now
             let askW = width, askH = height
             workers[m.pid]?.askForLess(wid, width: askW, height: askH) { [weak self] got in
-                DispatchQueue.main.async { self?.settled(wid); self?.minimumChecked(wid, askedWidth: askW, askedHeight: askH, got: got) }
+                DispatchQueue.main.async { self?.settled(wid, verifiedAt: nil); self?.minimumChecked(wid, askedWidth: askW, askedHeight: askH, got: got) }
             }
         }
     }
@@ -336,6 +379,7 @@ extension WindowManager {
         if let f = focused, anims[f] != nil, let d = windows[f]?.display { return d }
         if let first = anims.keys.first, let d = windows[first]?.display { return d }
         if let d = wsTransitions.keys.first { return d }
+        if let bg = borderGlide { return bg.display }
         if let f = focused, let d = windows[f]?.display { return d }
         return focusedDisplay
     }
@@ -353,8 +397,11 @@ extension WindowManager {
     func tickAll(dt: Double) {
         if !anims.isEmpty { tickWindowAnims(dt: dt) }
         if !wsTransitions.isEmpty { tickWorkspaceTransitions(dt: dt) }
+        if borderGlide != nil { tickBorderGlide(dt: dt) }
+        if !dimFades.isEmpty { tickDimFades(dt: dt) }
         if scratchAnim != nil { tickScratchpad(dt: dt) }
         if !closePopouts.isEmpty { tickClosePopouts() }
+        if !curtainAnims.isEmpty { tickCurtainTransitions(dt: dt) }
         stopTickerIfIdle()
     }
 
@@ -384,27 +431,44 @@ extension WindowManager {
         }
     }
 
-    func tickWindowAnims(dt: Double) {
+    func tickWindowAnims(dt: Double, initialStep: Bool = false) {
         let now = nowNS()
         let duration = max(1e-6, config.animationDuration) * 1e9
-        var moving: [pid_t: [(WindowID, Rect)]] = [:]
+        var movingResize: [pid_t: [(WindowID, Rect)]] = [:]
+        var movingPosOnly: [pid_t: [(WindowID, Rect)]] = [:]
         var landed: [pid_t: [(WindowID, Rect)]] = [:]
         var compLanded: [WindowID] = []
         let activeSpring = effectiveSpring
 
         for wid in Array(anims.keys) {
             guard var a = anims[wid] else { continue }
+            // Per-animation elapsed `dt` eliminates frame-0/1 double-stepping when `layout()` ticks synchronously.
+            let stepDt: Double
+            if initialStep {
+                stepDt = dt
+            } else {
+                let elapsedNS = now &- a.lastStepNS
+                if elapsedNS < 1_000_000 { continue }   // already stepped < 1 ms ago
+                stepDt = min(0.05, Double(elapsedNS) / 1e9)
+            }
+            a.lastStepNS = now
             let done: Bool
             let cur: Rect
             if var sp = a.spring, let spring = activeSpring {
-                done = sp.step(dt: dt, spring: spring)
+                done = sp.step(dt: stepDt, spring: spring)
                 a.spring = sp
                 anims[wid] = a
                 cur = done ? a.to : sp.current
             } else {
-                let progress = min(1, Double(now - a.start) / duration)
-                done = progress >= 1
-                cur = done ? a.to : a.from.lerp(to: a.to, curve(progress))
+                let elapsed = initialStep ? (dt * 1e9) : Double(now &- a.start)
+                let progress = min(1, elapsed / duration)
+                let eased = progress >= 1 ? a.to : a.from.lerp(to: a.to, curve(progress))
+                // Early-settle cubic bezier once within 0.5 px of target (kills 100 ms dead tail).
+                let nearTarget = abs(eased.x - a.to.x) < 0.5 && abs(eased.y - a.to.y) < 0.5
+                    && abs(eased.width - a.to.width) < 0.5 && abs(eased.height - a.to.height) < 0.5
+                done = progress >= 1 || nearTarget
+                anims[wid] = a
+                cur = done ? a.to : eased
             }
 
             switch a.mode {
@@ -428,12 +492,19 @@ extension WindowManager {
                     anims[wid] = nil
                 } else {
                     let r = cur.rounded
+                    guard r != shown[wid] else { continue }   // skip no-op rounded-pixel ticks
                     shown[wid] = r
-                    moving[a.pid, default: []].append((wid, r))
+                    if a.moveOnly {
+                        movingPosOnly[a.pid, default: []].append((wid, r))
+                    } else {
+                        movingResize[a.pid, default: []].append((wid, r))
+                    }
                 }
             }
         }
-        for (pid, batch) in moving { workers[pid]?.submit(batch, final: false) }
+        if !landed.isEmpty { BorderFollower.shared.setAnimating(Set(anims.keys)) }
+        for (pid, batch) in movingPosOnly { workers[pid]?.submit(batch, final: false, moveOnly: true) }
+        for (pid, batch) in movingResize { workers[pid]?.submit(batch, final: false) }
         defer { if !landed.isEmpty, anims.isEmpty, !unchecked.isEmpty { for d in displays { checkMinimums(d) } } }
         let compSet = Set(compLanded)
         if !landed.isEmpty, anims.isEmpty {
@@ -444,30 +515,34 @@ extension WindowManager {
             let count = batch.count
             let focLanded = focused.map { f in batch.contains { $0.0 == f } } ?? false
             let batchComp = batch.map(\.0).filter { compSet.contains($0) }
-            for (wid, _) in batch { landingSince[wid] = nowNS() }
+            for (wid, _) in batch { landingSince[wid] = now }
             guard let worker = workers[pid] else {
                 for w in batchComp where anims[w] == nil && closePopouts[w] == nil { finishCompositorTransform(w) }
                 continue
             }
-            worker.submit(batch, final: true) { [weak self] _, steps in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.log("  animated \(count) window(s) of \(name): \(steps) frame(s) applied")
-                    if !batchComp.isEmpty {
-                        // Allow 806/807 zero-snap handoff to clear the Space transform, then return to home/workspace Space.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                            guard let self else { return }
-                            for w in batchComp where self.anims[w] == nil && self.closePopouts[w] == nil {
-                                self.finishCompositorTransform(w)
+            if verbose || !batchComp.isEmpty || focLanded {
+                worker.submit(batch, final: true) { [weak self] _, steps in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.log("  animated \(count) window(s) of \(name): \(steps) frame(s) applied")
+                        if !batchComp.isEmpty {
+                            // Allow 806/807 zero-snap handoff to clear the Space transform, then return to home/workspace Space.
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                                guard let self else { return }
+                                for w in batchComp where self.anims[w] == nil && self.closePopouts[w] == nil {
+                                    self.finishCompositorTransform(w)
+                                }
+                                self.updateBorder()
                             }
-                            self.updateBorder()
+                        } else if focLanded {
+                            // Sync border metadata AFTER the final frame lands so the border never
+                            // jumps ahead of the window (`border-moved-before-window = 0`).
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in self?.updateBorder() }
                         }
-                    } else if focLanded {
-                        // Sync border metadata AFTER the final frame lands so the border never
-                        // jumps ahead of the window (`border-moved-before-window = 0`).
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in self?.updateBorder() }
                     }
                 }
+            } else {
+                worker.submit(batch, final: true)
             }
         }
     }
@@ -547,6 +622,64 @@ extension WindowManager {
                 closePopouts[wid] = nil
                 workers[cp.pid]?.close(wid)
             }
+        }
+    }
+
+    // MARK: Opt-in ScreenCaptureKit GPU workspace curtain (macOS 27.3 fallback)
+
+    static let curtainQueue = DispatchQueue(label: "miter.curtain-render", qos: .userInteractive)
+
+    func beginCurtainOverlay(display d: CGDirectDisplayID, surface: WorkspaceCurtainSurface,
+                             direction: Double, style: Config.WorkspaceTransition, clipRect: CGRect) {
+        if let prev = curtainAnims.removeValue(forKey: d) {
+            WindowManager.curtainQueue.async { prev.surface.close() }
+        }
+        curtainAnims[d] = CurtainAnim(
+            display: d, surface: surface, direction: direction, style: style, clipRect: clipRect,
+            progress: SpringValue(value: 0.0, target: 1.0, velocity: 0.0), lastStepNS: nowNS())
+    }
+
+    func startCurtainPeel(display d: CGDirectDisplayID) {
+        guard curtainAnims[d] != nil else { return }
+        curtainAnims[d]?.lastStepNS = nowNS()
+        ensureTickerRunning()
+    }
+
+    func tickCurtainTransitions(dt: Double) {
+        let now = nowNS()
+        for d in Array(curtainAnims.keys) {
+            guard var c = curtainAnims[d] else { continue }
+            let elapsedNS = now &- c.lastStepNS
+            if elapsedNS < 1_000_000 { continue }
+            let stepDt = min(0.05, Double(elapsedNS) / 1e9)
+            c.lastStepNS = now
+            let settled = c.progress.step(dt: stepDt, spring: .quick, epsilon: 0.008, velocityEpsilon: 0.04)
+            let p = max(0.0, min(1.0, c.progress.value))
+            let surf = c.surface
+            if settled {
+                curtainAnims[d] = nil
+                WindowManager.curtainQueue.async { surf.close() }
+            } else {
+                curtainAnims[d] = c
+                let dx: CGFloat
+                switch c.style {
+                case .fade: dx = 0
+                case .slide: dx = -CGFloat(c.direction * p) * c.clipRect.width * 0.18
+                case .slidefade: dx = -CGFloat(c.direction * p) * c.clipRect.width * 0.10
+                case .none: dx = 0
+                }
+                let alpha = Float(1.0 - p)
+                WindowManager.curtainQueue.async { surf.step(dx: dx, alpha: alpha) }
+            }
+        }
+    }
+
+    func cancelAllCurtains() {
+        let active = Array(curtainAnims.values)
+        curtainAnims.removeAll()
+        curtainGen.removeAll()
+        if !active.isEmpty {
+            WindowManager.curtainQueue.async { for c in active { c.surface.close() } }
         }
     }
 

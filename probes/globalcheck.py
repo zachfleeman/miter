@@ -211,7 +211,7 @@ try:
     fa = frames()[a]
     ctl("todisplay", "left"); time.sleep(0.9)
     fb = frames()[a]
-    rel = lambda r, d: ((r[0] - d[0]) / d[2], (r[1] - d[1]) / d[3])
+    rel = lambda r, d: ((r[0] + r[2] / 2 - d[0]) / d[2], (r[1] + r[3] / 2 - d[1]) / d[3])
     check("floating A moved left: on display 1, same relative place", inside(fb, d1)
           and all(abs(x - y) < 0.12 for x, y in zip(rel(fa, d2), rel(fb, d1))), f"before {fa} after {fb}")
     ctl("float"); time.sleep(0.6)           # tiled again, alone on display 1's workspace 10

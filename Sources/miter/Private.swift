@@ -79,27 +79,42 @@ enum SkyLight {
     typealias ConstraintsFn = @convention(c) (CFTypeRef, UnsafeMutablePointer<CGSize>, UnsafeMutablePointer<CGSize>, UnsafeMutablePointer<CGSize>) -> Void
     private static let constraints = sym("SLSWindowIteratorGetConstraints", ConstraintsFn.self)
 
+    /// Reads a window's size limits (`NSWindow` min/max) and resolved corner radius in a single
+    /// `SLSWindowQueryWindows` iterator (~0.24 ms total; call off-main).
+    static func windowMetadata(_ wid: CGWindowID) -> (min: CGSize?, max: CGSize?, corner: CGFloat?)? {
+        guard let query, let copyWindows, let advance,
+              let q = query(cid, [wid] as CFArray, 0)?.takeRetainedValue(),
+              let it = copyWindows(q)?.takeRetainedValue(), advance(it) else { return nil }
+        var minOut: CGSize? = nil
+        var maxOut: CGSize? = nil
+        if let constraints {
+            var mn = CGSize.zero, mx = CGSize.zero, cur = CGSize.zero
+            constraints(it, &mn, &mx, &cur)
+            if mn.width.isFinite, mn.height.isFinite, mn.width >= 0, mn.height >= 0, mn.width < 100_000, mn.height < 100_000,
+               mn.width > 1 || mn.height > 1 || mx.width < 100_000 || mx.height < 100_000 {
+                minOut = mn
+                maxOut = mx
+            }
+        }
+        var cornerOut: CGFloat? = nil
+        if let radii {
+            let r = radii(it).width
+            if r.isFinite && r > 0 && r < 64 { cornerOut = r }
+        }
+        return (minOut, maxOut, cornerOut)
+    }
+
     /// The minimum and maximum frame size the app gives the WindowServer for `wid` (NSWindow
     /// minSize/maxSize, content limits, Auto Layout's), nil if it gives none. A maximum of 100000
     /// means none. Limits an app enforces only while resizing aren't here. ~0.24 ms: not on main.
     static func sizeLimits(_ wid: CGWindowID) -> (min: CGSize, max: CGSize)? {
-        guard let query, let copyWindows, let advance, let constraints,
-              let q = query(cid, [wid] as CFArray, 0)?.takeRetainedValue(),
-              let it = copyWindows(q)?.takeRetainedValue(), advance(it) else { return nil }
-        var mn = CGSize.zero, mx = CGSize.zero, cur = CGSize.zero
-        constraints(it, &mn, &mx, &cur)
-        guard mn.width.isFinite, mn.height.isFinite, mn.width >= 0, mn.height >= 0, mn.width < 100_000, mn.height < 100_000,
-              mn.width > 1 || mn.height > 1 || mx.width < 100_000 || mx.height < 100_000 else { return nil }
+        guard let meta = windowMetadata(wid), let mn = meta.min, let mx = meta.max else { return nil }
         return (mn, mx)
     }
 
     /// The corner radius the WindowServer draws `wid` with (16 for app windows on macOS 27).
     static func cornerRadius(_ wid: CGWindowID) -> CGFloat? {
-        guard let query, let copyWindows, let advance, let radii,
-              let q = query(cid, [wid] as CFArray, 0)?.takeRetainedValue(),
-              let it = copyWindows(q)?.takeRetainedValue(), advance(it) else { return nil }
-        let r = radii(it).width
-        return r.isFinite && r > 0 && r < 64 ? r : nil
+        windowMetadata(wid)?.corner
     }
 
     /// The WindowServer's frame for `wid` (AX coordinates). Read-only; never touches the app.
@@ -109,18 +124,83 @@ enum SkyLight {
     typealias SpaceTypeFn = @convention(c) (Int32, UInt64) -> Int32
     private static let spaceType = sym("SLSSpaceGetType", SpaceTypeFn.self)
 
+    typealias IsOrderedInFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Bool>) -> Int32
+    private static let windowIsOrderedIn = sym("SLSWindowIsOrderedIn", IsOrderedInFn.self)
+
+    typealias GetOwnerFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Int32>) -> Int32
+    typealias ConnPIDFn = @convention(c) (Int32, UnsafeMutablePointer<pid_t>) -> Int32
+    private static let getWindowOwner = sym("SLSGetWindowOwner", GetOwnerFn.self)
+    private static let connectionGetPID = sym("SLSConnectionGetPID", ConnPIDFn.self)
+
+    /// True when WindowServer has `wid` ordered into the on-screen scene (~17 µs, zero app IPC).
+    static func isOrderedIn(_ wid: CGWindowID) -> Bool? {
+        guard let windowIsOrderedIn, cid != 0 else { return nil }
+        var ordered = false
+        return windowIsOrderedIn(cid, wid, &ordered) == 0 ? ordered : nil
+    }
+
+    /// Owning PID of `wid` directly from WindowServer (~20 µs, no `CGWindowListCopyWindowInfo`).
+    static func ownerPID(_ wid: CGWindowID) -> pid_t? {
+        guard let getWindowOwner, let connectionGetPID, cid != 0 else { return nil }
+        var ownerCid: Int32 = 0
+        guard getWindowOwner(cid, wid, &ownerCid) == 0, ownerCid != 0 else { return nil }
+        var pid: pid_t = 0
+        return connectionGetPID(ownerCid, &pid) == 0 && pid > 0 ? pid : nil
+    }
+
+    nonisolated(unsafe) private static var cacheLock = os_unfair_lock()
+    nonisolated(unsafe) private static var uuidCache: [CGDirectDisplayID: CFString] = [:]
+    nonisolated(unsafe) private static var spaceCache: [CGDirectDisplayID: (space: UInt64, at: UInt64)] = [:]
+
+    /// Clears cached display UUIDs and current-Space IDs (on display/Space/screen changes).
+    static func invalidateSpacesCache(clearUUIDs: Bool = false) {
+        os_unfair_lock_lock(&cacheLock)
+        spaceCache.removeAll()
+        if clearUUIDs { uuidCache.removeAll() }
+        os_unfair_lock_unlock(&cacheLock)
+    }
+
+    static func displayUUIDString(_ id: CGDirectDisplayID) -> String? {
+        cachedUUID(id) as String?
+    }
+
+    private static func cachedUUID(_ id: CGDirectDisplayID) -> CFString? {
+        os_unfair_lock_lock(&cacheLock)
+        if let hit = uuidCache[id] { os_unfair_lock_unlock(&cacheLock); return hit }
+        os_unfair_lock_unlock(&cacheLock)
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+              let str = CFUUIDCreateString(nil, uuid) else { return nil }
+        os_unfair_lock_lock(&cacheLock)
+        uuidCache[id] = str
+        os_unfair_lock_unlock(&cacheLock)
+        return str
+    }
+
     /// Is this Space a desktop (not a fullscreen app's)? True when it can't be told.
     static func isDesktop(_ space: UInt64) -> Bool { spaceType.map { $0(cid, space) == 0 } ?? true }
 
-    /// The Space each display is showing (a desktop, or a fullscreen app's).
+    /// The Space each display is showing (event-invalidated on Space/display/wake changes, 5 s fallback TTL).
     static func currentSpaces(_ displays: [CGDirectDisplayID]) -> Set<UInt64> {
         guard let currentSpace else { return [] }
-        return Set(displays.compactMap { id -> UInt64? in
-            guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
-                  let str = CFUUIDCreateString(nil, uuid) else { return nil }
+        let now = nowNS()
+        let ttl: UInt64 = 5_000_000_000
+        var out = Set<UInt64>()
+        for id in displays {
+            os_unfair_lock_lock(&cacheLock)
+            let cached = spaceCache[id]
+            os_unfair_lock_unlock(&cacheLock)
+            if let cached, now &- cached.at < ttl {
+                if cached.space != 0 { out.insert(cached.space) }
+                continue
+            }
+            guard let str = cachedUUID(id) else { continue }
             let space = currentSpace(cid, str)
-            return space == 0 ? nil : space
-        })
+            os_unfair_lock_lock(&cacheLock)
+            spaceCache[id] = (space, now)
+            os_unfair_lock_unlock(&cacheLock)
+            if space != 0 { out.insert(space) }
+        }
+        return out
     }
 
     static func bounds(_ wid: CGWindowID) -> CGRect? {

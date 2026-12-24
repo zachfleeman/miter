@@ -660,7 +660,9 @@ final class GPUDimSurface: @unchecked Sendable {
     private var currentCorner: CGFloat = 16
     private var currentSpace: UInt64 = 0
     private var currentLevel: Int32 = 0
+    private var currentTarget: UInt32 = 0
     private var currentAlpha: Float = 0
+    private var orderedIn = false
     private var closed = false
 
     init?(strength: Double, scale: Double) {
@@ -703,12 +705,11 @@ final class GPUDimSurface: @unchecked Sendable {
             _ = RawWindowAPI.txnEventShape?(txn, outWid, empty)
             _ = RawWindowAPI.txnLevel?(txn, outWid, 0)
             _ = RawWindowAPI.txnAlpha?(txn, outWid, 0)
-            _ = RawWindowAPI.txnOrder?(txn, outWid, 1, 0)
+            _ = RawWindowAPI.txnOrder?(txn, outWid, 0, 0)
             RawWindowAPI.commitFenced(txn, caContext: ctx)
         }
         if let bw {
             RawWindowAPI.bridgedSetLevel(bw, level: 0)
-            RawWindowAPI.bridgedOrder(bw, op: 1, relativeTo: 0)
         }
         self.wid = outWid
         self.caContext = ctx
@@ -716,22 +717,30 @@ final class GPUDimSurface: @unchecked Sendable {
         self.layer = l
     }
 
-    func show(over target: UInt32, frame: CGRect, corner: CGFloat, level: Int32, space: UInt64) {
+    func show(over target: UInt32, frame: CGRect, corner: CGFloat, level: Int32, space: UInt64, alpha: Float = 1.0) {
         guard frame.width > 1, frame.height > 1 else { return }
         os_unfair_lock_lock(&lock)
         guard !closed else { os_unfair_lock_unlock(&lock); return }
+        let clampedAlpha = max(0, min(1, alpha))
         let needShape = abs(frame.width - currentFrame.width) > 0.25 || abs(frame.height - currentFrame.height) > 0.25
         let needOrigin = abs(frame.minX - currentFrame.minX) > 0.25 || abs(frame.minY - currentFrame.minY) > 0.25
         let needCorner = abs(corner - currentCorner) > 0.25
-        let needAlpha = currentAlpha < 0.99
+        let needAlpha = abs(clampedAlpha - currentAlpha) > 0.005
+        let needOrder = !orderedIn || target != currentTarget || level != currentLevel
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
+        guard needShape || needOrigin || needCorner || needAlpha || needOrder || moveSpace != 0 else {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
         let prevSpace = currentSpace
         let levelChanged = level != currentLevel
         if moveSpace != 0 { currentSpace = moveSpace }
         currentFrame = frame
         currentCorner = corner
         currentLevel = level
-        currentAlpha = 1.0
+        currentTarget = target
+        currentAlpha = clampedAlpha
+        orderedIn = true
         let id = wid, bw = bridgedWindow
         autoreleasepool {
             if moveSpace != 0 { RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace) }
@@ -746,21 +755,21 @@ final class GPUDimSurface: @unchecked Sendable {
                     _ = RawWindowAPI.txnMove?(txn, id, frame.origin)
                     _ = RawWindowAPI.txnLevel?(txn, id, level)
                     _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
-                    if needAlpha { _ = RawWindowAPI.txnAlpha?(txn, id, 1.0) }
+                    if needAlpha { _ = RawWindowAPI.txnAlpha?(txn, id, clampedAlpha) }
                     RawWindowAPI.commitFenced(txn, caContext: caContext)
                 } else {
                     CATransaction.commit(); CATransaction.flush()
                 }
-            } else if needOrigin || needAlpha || levelChanged || moveSpace != 0 {
-                if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
-                    if needOrigin { _ = RawWindowAPI.txnMove?(txn, id, frame.origin) }
+            } else if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
+                if needOrigin { _ = RawWindowAPI.txnMove?(txn, id, frame.origin) }
+                if needOrder {
                     _ = RawWindowAPI.txnLevel?(txn, id, level)
                     _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
-                    if needAlpha { _ = RawWindowAPI.txnAlpha?(txn, id, 1.0) }
-                    _ = RawWindowAPI.txnCommit?(txn, 0)
                 }
+                if needAlpha { _ = RawWindowAPI.txnAlpha?(txn, id, clampedAlpha) }
+                _ = RawWindowAPI.txnCommit?(txn, 0)
             }
-            if let bw {
+            if needOrder, let bw {
                 if levelChanged { RawWindowAPI.bridgedSetLevel(bw, level: level) }
                 RawWindowAPI.bridgedOrder(bw, op: 1, relativeTo: target)
             }
@@ -768,17 +777,38 @@ final class GPUDimSurface: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
-    func hide() {
+    /// Updates dim opacity (~18 µs). When `alpha <= 0.005`, orders the surface OUT so it never
+    /// lingers in the on-screen window list at alpha 0.
+    func setAlpha(_ alpha: Float) {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        guard !closed, currentAlpha > 0.01 else { return }
-        currentAlpha = 0
+        guard !closed else { return }
+        let clamped = max(0, min(1, alpha))
+        if clamped <= 0.005 {
+            guard orderedIn || currentAlpha > 0.005 else { return }
+            currentAlpha = 0
+            orderedIn = false
+            let id = wid
+            autoreleasepool {
+                guard let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() else { return }
+                _ = RawWindowAPI.txnAlpha?(txn, id, 0)
+                _ = RawWindowAPI.txnOrder?(txn, id, 0, 0)
+                _ = RawWindowAPI.txnCommit?(txn, 0)
+            }
+            return
+        }
+        guard abs(clamped - currentAlpha) > 0.005 else { return }
+        currentAlpha = clamped
         let id = wid
         autoreleasepool {
             guard let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() else { return }
-            _ = RawWindowAPI.txnAlpha?(txn, id, 0)
+            _ = RawWindowAPI.txnAlpha?(txn, id, clamped)
             _ = RawWindowAPI.txnCommit?(txn, 0)
         }
+    }
+
+    func hide() {
+        setAlpha(0)
     }
 
     func close() {
@@ -877,14 +907,42 @@ final class Border {
         guard !closed, let surface else { return }
         guard let frame else {
             hidden = true
+            placed = nil
+            placedSpace = 0
             surface.setTarget(0)
             let tok = surface.beginPlacement(clearLive: true)
             Border.queue.async { surface.setAlpha(0, expectedToken: tok) }
             return
         }
+        let nextCorner = corner ?? self.corner
+        if !hidden, let p = placed,
+           abs(p.minX - frame.minX) < 0.25, abs(p.minY - frame.minY) < 0.25,
+           abs(p.width - frame.width) < 0.25, abs(p.height - frame.height) < 0.25,
+           abs(nextCorner - self.corner) < 0.25,
+           (space == 0 || space == placedSpace),
+           surface.liveInnerFrame == nil {
+            return   // identical placement: skip redundant Border.queue dispatch
+        }
         if let corner { self.corner = corner }
         place(frame, reveal: true, space: space)
         hidden = false
+    }
+
+    /// Steps the border smoothly during a pure-GPU 120 Hz focus-border glide (~33 µs off-main).
+    func glideStep(to frame: CGRect, corner: CGFloat, space: UInt64) {
+        guard !closed, let surface else { return }
+        self.corner = corner
+        let pad = surface.outerPad
+        let outer = frame.insetBy(dx: -pad, dy: -pad)
+        guard outer.width > 1, outer.height > 1 else { return }
+        placed = frame
+        placedSpace = space
+        hidden = false
+        let tok = surface.beginPlacement(clearLive: true)
+        let c = resolvedCorner
+        Border.queue.async {
+            surface.place(outer: outer, corner: c, reveal: true, space: space, expectedToken: tok)
+        }
     }
 
     /// The frame the ring is around (nil while hidden).
@@ -915,6 +973,7 @@ final class Border {
 
     private var ringRadius: CGFloat { CGFloat(radius ?? corner) + width / 2 }
     private var placed: CGRect?
+    private var placedSpace: UInt64 = 0
     private var hidden = true
 
     private func place(_ frame: CGRect, reveal: Bool, space: UInt64) {
@@ -923,6 +982,7 @@ final class Border {
         let outer = frame.insetBy(dx: -pad, dy: -pad)
         guard outer.width > 1, outer.height > 1 else { return }
         placed = frame
+        placedSpace = space
         let tok = surface.beginPlacement(clearLive: true)
         let c = resolvedCorner
         Border.queue.async {

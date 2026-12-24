@@ -20,11 +20,12 @@ hide_apps = true                   # hide off-workspace apps via AppKit when pri
 floating_on_top = true
 gpu_translations = true            # translation-only GPU swaps (no text stretch, border stays locked to window)
 scratchpad_animation = true        # GPU slide+fade for the scratchpad
-# Optional compositor tuning:
+# Optional visual & compositor tuning:
 # close_animation = true             # uniform GPU pop-out on close (enabled by --compositor-effects)
 # clip_self_resizing = true          # hard-clip self-resizing tiles in a private Space (enabled by --compositor-effects)
 # workspace_spaces = true            # per-workspace private Spaces (note: Chromium popups expect Desktop Space 1)
-# workspace_transition = "slidefade" # GPU workspace transitions (enables workspace_spaces): "none", "fade", "slide", "slidefade"
+# workspace_transition = "slidefade" # GPU workspace transitions: "none", "fade", "slide", "slidefade"
+# screen_capture_transitions = true  # opt-in ScreenCaptureKit GPU workspace transitions on macOS 27.3+ (requires Screen Recording)
 # animation_curve = "spring"         # interruptible spring ("spring", "spring_smooth", "spring_bouncy")
 # dim_inactive = 0.12                # subtle dark overlay on unfocused tiles (0.0-0.6)
 
