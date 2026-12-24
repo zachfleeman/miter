@@ -38,13 +38,31 @@ lipo -archs "$APP/Contents/MacOS/miter"
 mkdir -p dist
 ZIP=dist/Miter-$VERSION.zip
 rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
+# Strip xattrs and omit AppleDouble (`._*`) resource forks: Homebrew extracts `.zip` casks with
+# `unzip`, which writes `._*` files into the app bundle and breaks sealed-resource code signatures.
+xattr -cr "$APP"
+ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
 if [ "${MITER_SKIP_NOTARIZE:-0}" != 1 ]; then
     xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
     xcrun stapler staple "$APP"
     spctl --assess --type execute --verbose=2 "$APP"
+    xattr -cr "$APP"
     rm -f "$ZIP"
-    ditto -c -k --keepParent "$APP" "$ZIP"          # again, with the stapled ticket
+    ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"   # again, with the stapled ticket
+fi
+
+# Verify the exact archive Homebrew extracts (`unzip`, not `ditto`) passes codesign + Gatekeeper.
+VERIFY_DIR=$(mktemp -d)
+trap 'rm -rf "$VERIFY_DIR"' EXIT
+unzip -q "$ZIP" -d "$VERIFY_DIR"
+if unzip -Z1 "$ZIP" | grep -q '/\._'; then
+    echo "error: release zip contains AppleDouble ._* entries" >&2
+    exit 1
+fi
+codesign --verify --strict --deep --verbose=2 "$VERIFY_DIR/Miter.app"
+if [ "${MITER_SKIP_NOTARIZE:-0}" != 1 ]; then
+    xcrun stapler validate "$VERIFY_DIR/Miter.app"
+    spctl --assess --type execute --verbose=2 "$VERIFY_DIR/Miter.app"
 fi
 
 SHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)

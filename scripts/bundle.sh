@@ -49,5 +49,6 @@ if [ -z "${MITER_SIGN_IDENTITY:-}" ] && [[ "$identities" == *'"macwm local signi
 fi
 SIGN_OPTS=()
 [ "${MITER_HARDENED:-0}" = 1 ] && SIGN_OPTS=(--options runtime --timestamp)
+xattr -cr "$APP"
 codesign --force --sign "${MITER_SIGN_IDENTITY:--}" --identifier "$BUNDLE_ID" ${SIGN_OPTS[@]+"${SIGN_OPTS[@]}"} "$APP"
 echo "built $APP $VERSION (signed: ${MITER_SIGN_IDENTITY:-ad hoc})"
