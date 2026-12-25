@@ -118,15 +118,6 @@ final class WindowManager {
     var focusedDisplay: CGDirectDisplayID? {
         didSet { if focusedDisplay != oldValue { refreshBar() } }
     }
-    /// Workspaces numbered once across displays, each on one display (config's mode, when
-    /// there are at least as many workspaces as displays). See CLAUDE.md, Displays.
-    var global: Bool {
-        config.globalWorkspaces && (spaces.values.map(\.count).min() ?? config.workspaceCount) >= max(1, displays.count)
-    }
-    /// The workspace in focus before the last switch (global mode's "last workspace").
-    var globalPrevious: Int?
-    /// Saved places moved at start (two displays had the same workspace number).
-    var startMoves: [CGDirectDisplayID: [Int: (display: CGDirectDisplayID, workspace: Int)]] = [:]
     /// Tests: displays taken as unplugged.
     nonisolated(unsafe) static var simulatedOff = Set<CGDirectDisplayID>()
     var pendingRescan = Set<pid_t>()
@@ -329,8 +320,8 @@ final class WindowManager {
     var overlapCache: [CGDirectDisplayID: Bool] = [:]
     /// Workspaces of displays that went away, restored if the display returns.
     var departed: [CGDirectDisplayID: (set: WorkspaceSet, active: Int)] = [:]
-    /// Where each window lived before its display went away.
-    var exiled: [WindowID: (display: CGDirectDisplayID, workspace: Int, host: CGDirectDisplayID)] = [:]
+    /// Where each window lived before its display went away (including which workspace it landed in on `host`).
+    var exiled: [WindowID: (display: CGDirectDisplayID, workspace: Int, host: CGDirectDisplayID, hostWorkspace: Int)] = [:]
 
     /// When the last command started (for timing the work it causes).
     var commandAt: UInt64 = 0
@@ -338,7 +329,6 @@ final class WindowManager {
 
     var borderPending = false
     var barPending = false
-    var barFixPending = false
     /// Focused window whose border reveal is briefly deferred while `NSRunningApplication.unhide()`
     /// orders it onto screen (<= 25 ms failsafe; prevents bright border flashing on empty wallpaper).
     var borderPendingUnhide: WindowID?
@@ -449,7 +439,6 @@ final class WindowManager {
             spaces[d.id] = set
         }
         restoreLayouts()
-        if global { fixWorkspaces(atStart: true) }
         // Covers are created lazily when a split-workspace app actually parks (zero startup WallpaperAgent XPC).
         log("displays: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
         for d in displays { adoptHome(d.id) }
@@ -472,13 +461,17 @@ final class WindowManager {
             MainActor.assumeIsolated { self?.removeApp(p) }
         }
         nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
-            guard let p = WindowManager.pid(n) else { return }
+            let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard let p = app?.processIdentifier else { return }
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.activeAppPID = p
+                if let worker = self.workers[p], !worker.isRegular, app?.activationPolicy == .regular {
+                    worker.isRegular = true
+                }
                 // An app missed at launch (not a regular app yet then, or an LSUIElement/accessory
                 // app like LocalSend opening its standard window) is adopted when it activates.
-                if self.workers[p] == nil, let a = NSRunningApplication(processIdentifier: p) {
+                if self.workers[p] == nil, let a = app {
                     let allowAcc = a.bundleIdentifier.map { !$0.hasPrefix("com.apple.") } ?? false
                     self.addApp(a, allowAccessory: allowAcc)
                 }
@@ -586,6 +579,14 @@ final class WindowManager {
         worker.onLanded = { [weak self] wid, asked, actual in
             DispatchQueue.main.async { self?.landed(wid, asked: asked, actual: actual) }
         }
+        worker.onCloseOrderedOut = { [weak self] wid in
+            DispatchQueue.main.async {
+                guard let self, let m = self.windows[wid],
+                      self.isShowing(m), self.isClosing(wid),
+                      !self.appHidden.contains(m.pid), !self.away, !self.screenUnreliable else { return }
+                self.scheduleRescan(m.pid, delay: 0.008)
+            }
+        }
         worker.onCloseGone = { [weak self] wid in
             DispatchQueue.main.async {
                 guard let self, let m = self.windows[wid],
@@ -646,9 +647,12 @@ final class WindowManager {
 
     func removeApp(_ pid: pid_t) {
         if cachedFinderPID == pid { cachedFinderPID = 0 }
-        if appHidden.remove(pid) != nil { hiddenAppPIDs.set(appHidden) }
+        appHidden.remove(pid)
+        hiddenAppPIDs.set(appHidden)
         appHideExpected[pid] = nil
         appHideLate.remove(pid)
+        hideGen[pid] = nil
+        unhideGen[pid] = nil
         launchedAt[pid] = nil
         launchingPIDs.remove(pid)
         launchingOnScreen.remove(pid)
@@ -755,8 +759,9 @@ final class WindowManager {
             let now = nowNS()
             self.recentlyRemovedAt = self.recentlyRemovedAt.filter { now &- $0.value < 1_500_000_000 }
             let unseen = onScreenMap.filter { wid, p in
-                p == pid && !listed.contains(wid) && skipped[wid] == nil && self.windows[wid] == nil
-                    && !self.isClosing(wid) && self.recentlyRemovedAt[wid] == nil
+                let knownSkip = self.loggedSkips[wid].map { $0.hasPrefix("AXHelpTag/") || $0.hasSuffix("/AXUnknown") } == true
+                return p == pid && !listed.contains(wid) && skipped[wid] == nil && !knownSkip
+                    && self.windows[wid] == nil && !self.isClosing(wid) && self.recentlyRemovedAt[wid] == nil
             }.map(\.key)
             if !unseen.isEmpty && found.isEmpty {
                 worker.enableManualAccessibility()
@@ -777,29 +782,42 @@ final class WindowManager {
                 self.stateChanged()
             }
             for (wid, why) in skipped where self.loggedSkips[wid] != why && why != "closed" {
+                if self.loggedSkips.count > 512 { self.loggedSkips.removeAll(keepingCapacity: true) }
                 self.loggedSkips[wid] = why
                 self.log("  \(worker.name): not tiling window \(wid) (\(why))")
             }
-            let existing = existingIDs ?? (unlisted.isEmpty ? [] : WindowManager.existingWindowIDs())
-            if !unlisted.isEmpty, self.away {
+            let existing = existingIDs ?? (unlisted.isEmpty && !(miterHidden && !skipped.isEmpty) ? [] : WindowManager.existingWindowIDs())
+            if !self.screenAsleep && !self.locked, !unlisted.isEmpty, self.away {
                 // Another Space is showing: the desktop's windows are just out of sight.
                 self.sync(worker: worker, found: found, keep: Set(unlisted).intersection(existing).union(stuck), isFront: isFront, appFocused: appFocused)
                 return
             }
             // Still on screen (or existing off-workspace/arriving) but missing from AX: an AX glitch,
             // not a close. Keep them and timed-out windows, unless they've left the screen.
-            // Asleep or at the lock screen, AX and the WindowServer can both list nothing: nothing closed.
+            // Asleep or at the lock screen, AX and the WindowServer can report apps as hidden,
+            // skipped, or empty: never drop any managed window (nor clear `appHidden`) until back.
             let glitched: Set<WindowID>
             let keptHidden: Set<WindowID>
             if self.screenAsleep || self.locked {
-                glitched = Set(unlisted)
-                keptHidden = []
+                let missing = mine.keys.filter { !listed.contains($0) || (hidden && !miterHidden) }
+                if !missing.isEmpty, self.keptAsleep.insert(pid).inserted {
+                    self.log("  \(worker.name): \(missing.count) window(s) not listed while \(self.locked ? "locked" : "asleep"): kept (session locked \(self.sessionLocked))")
+                }
+                glitched = Set(missing)
+                keptHidden = Set(mine.keys)
             } else if self.screenUnreliable {
                 glitched = Set(unlisted).intersection(existing)
                 keptHidden = []
             } else if miterHidden {
                 glitched = []
-                keptHidden = unlisted.isEmpty ? [] : Set(unlisted).intersection(existing)
+                // Keep unlisted windows AND already-managed windows whose hidden-state AX subrole
+                // transiently became non-standard/dialog (e.g. wxWidgets/Bambu Studio while hidden)
+                // as long as the WindowServer still owns the window.
+                let skippedKept = mine.keys.filter { wid in
+                    guard let why = skipped[wid], why != "closed", !why.hasSuffix(" fullscreen") else { return false }
+                    return existing.contains(wid)
+                }
+                keptHidden = Set(unlisted).intersection(existing).union(skippedKept)
             } else {
                 glitched = Set(unlisted.filter { wid in
                     if let m = self.windows[wid], !self.isShowing(m) || arriving(wid) { return existing.contains(wid) }
@@ -807,14 +825,16 @@ final class WindowManager {
                 })
                 keptHidden = []
             }
-            if self.screenAsleep || self.locked, !unlisted.isEmpty, self.keptAsleep.insert(pid).inserted {
-                self.log("  \(worker.name): \(unlisted.count) window(s) not listed while \(self.locked ? "locked" : "asleep"): kept (session locked \(self.sessionLocked))")
-            }
             let keep = glitched.union(keptHidden).union(stuck.subtracting(vanished))
             self.sync(worker: worker, found: (hidden && !miterHidden) ? [] : found, keep: keep, isFront: isFront, appFocused: appFocused)
-            if self.appHidden.contains(pid), !self.windows.values.contains(where: { $0.pid == pid }) {
+            if !self.screenAsleep && !self.locked,
+               self.appHidden.contains(pid), !self.windows.values.contains(where: { $0.pid == pid }) {
                 self.appHidden.remove(pid)
                 self.hiddenAppPIDs.set(self.appHidden)
+                // Never strand a live process permanently invisible if Miter hid it and stopped tracking it.
+                if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated, app.isHidden {
+                    WindowManager.appSwitch.unhide(pid)
+                }
             }
             // At the lock screen, or with another Space showing, it lists nothing: that doesn't count.
             if !self.screenUnreliable, !self.away { self.scannedSinceStart.insert(pid) }
@@ -885,9 +905,8 @@ final class WindowManager {
     }
 
     func savedPlace(_ wid: WindowID, pid: pid_t) -> SavedState.Place? {
-        guard stillRestoring(pid), !leftThisRun.contains(wid), var p = restored.place(of: wid, pid: pid) else { return nil }
-        if let to = startMoves[p.display]?[p.workspace] { p.display = to.display; p.workspace = to.workspace }
-        return p
+        guard stillRestoring(pid), !leftThisRun.contains(wid) else { return nil }
+        return restored.place(of: wid, pid: pid)
     }
     let startedAt = nowNS()
 
@@ -1064,6 +1083,11 @@ final class WindowManager {
             return focusEpoch
         }
 
+        func isCurrentFocusEpoch(_ epoch: UInt64) -> Bool {
+            cond.lock(); defer { cond.unlock() }
+            return focusEpoch == epoch
+        }
+
         /// Begins an atomic workspace-switch batch so `unhide`, `activate`, `wait`, `focus`, and
         /// `hide` always enter the mailbox together instead of draining piecemeal.
         func beginBatch() {
@@ -1172,7 +1196,9 @@ final class WindowManager {
                 let toUnhide = ops.filter { $0.value }.map(\.key)
                 let toHide = ops.filter { !$0.value }.map(\.key)
                 for pid in toUnhide {
-                    _ = NSRunningApplication(processIdentifier: pid)?.unhide()
+                    if !SkyLight.showProcess(pid: pid) {
+                        _ = NSRunningApplication(processIdentifier: pid)?.unhide()
+                    }
                 }
                 if let act {
                     if !SkyLight.activateProcess(pid: act.pid, wid: act.wid) {
@@ -1186,7 +1212,7 @@ final class WindowManager {
                     let stillCurrent = (foc.epoch == focusEpoch)
                     cond.unlock()
                     if stillCurrent {
-                        foc.worker.focus(foc.wid, raise: foc.raise, afterFrames: foc.afterFrames)
+                        foc.worker.focus(foc.wid, raise: foc.raise, afterFrames: foc.afterFrames, epoch: foc.epoch)
                     }
                 }
                 // Show-before-hide readiness wait: wait up to 20 ms for unhidden incoming windows to
@@ -1244,8 +1270,7 @@ final class WindowManager {
 
     func canAppHide(_ pid: pid_t) -> Bool {
         guard usesAppHiding else { return false }
-        guard workers[pid]?.bundleID != "com.apple.finder" else { return false }
-        guard NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular else { return false }
+        guard let worker = workers[pid], worker.bundleID != "com.apple.finder", worker.isRegular else { return false }
         let mine = windows.filter { $0.value.pid == pid }
         guard !mine.isEmpty, mine.values.allSatisfy({ !isShowing($0) }) else { return false }
         guard !fullscreenHome.values.contains(where: { $0.pid == pid }) else { return false }
@@ -1266,6 +1291,8 @@ final class WindowManager {
     func hideAppIfEligible(_ pid: pid_t) -> Bool {
         if appHidden.contains(pid) { return true }
         guard canAppHide(pid) else { return false }
+        let gen = (hideGen[pid] ?? 0) &+ 1
+        hideGen[pid] = gen
         let until = nowNS() + 500_000_000
         appHideExpected[pid] = until
         WindowEventMonitor.shared.markExpectedHideUnhide(pid, until: until)
@@ -1279,25 +1306,31 @@ final class WindowManager {
             overlapCache[m.display] = nil
         }
         stateChanged()
-        // Verify off-main: retry once at +150 ms (handles Chromium/Brave dropping a hide mid-unhide
-        // during rapid cycling), and fall back to corner parking at +380 ms if truly stuck.
+        // Verify off-main (generation-guarded so rapid workspace switching can never let a stale
+        // timer from an earlier switch corner-park a fresh hide): retry once at +150 ms and fall
+        // back to corner parking at +380 ms if truly stuck.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, self.appHidden.contains(pid) else { return }
+            guard let self, self.hideGen[pid] == gen, self.appHidden.contains(pid) else { return }
             WindowManager.listQueue.async { [weak self] in
                 let onScreen = WindowManager.onScreenWindows(fresh: true)
                 DispatchQueue.main.async {
-                    guard let self, self.appHidden.contains(pid) else { return }
+                    guard let self, self.hideGen[pid] == gen, self.appHidden.contains(pid) else { return }
                     let stuck = self.windows.contains { $0.value.pid == pid && !self.isShowing($0.value) && onScreen[$0.key] != nil }
-                    if stuck { WindowManager.appSwitch.hide(pid) }
+                    if stuck {
+                        WindowManager.appSwitch.beginBatch()
+                        if self.focused == nil { self.focusDesktop() }
+                        WindowManager.appSwitch.hide(pid)
+                        WindowManager.appSwitch.commitBatch()
+                    }
                 }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) { [weak self] in
-            guard let self, self.appHidden.contains(pid) else { return }
+            guard let self, self.hideGen[pid] == gen, self.appHidden.contains(pid) else { return }
             WindowManager.listQueue.async { [weak self] in
                 let onScreen = WindowManager.onScreenWindows(fresh: true)
                 DispatchQueue.main.async {
-                    guard let self, self.appHidden.contains(pid) else { return }
+                    guard let self, self.hideGen[pid] == gen, self.appHidden.contains(pid) else { return }
                     let stuck = self.windows.filter { $0.value.pid == pid && !self.isShowing($0.value) && onScreen[$0.key] != nil }
                     guard !stuck.isEmpty else { return }
                     self.log("  app-hide didn't take for \(self.workers[pid]?.name ?? "\(pid)"): parking at a corner instead")
@@ -1313,6 +1346,7 @@ final class WindowManager {
     }
 
     func unhideApp(_ pid: pid_t, parkHidden: Bool = true) {
+        hideGen[pid] = (hideGen[pid] ?? 0) &+ 1
         let wasHidden = appHidden.remove(pid) != nil
         let wasLate = appHideLate.contains(pid)
         guard wasHidden || wasLate else { return }
@@ -1331,45 +1365,82 @@ final class WindowManager {
         }
         let showingWids = rawShowingWids
         let hiddenWids = parkHidden ? windows.filter { $0.value.pid == pid && !isShowing($0.value) }.map(\.key) : []
-        if hiddenWids.isEmpty {
-            WindowManager.appSwitch.unhide(pid, waitWids: showingWids)
+        // Skip re-parking hidden siblings that WindowServer ALREADY holds parked at the corner
+        // (~20 µs via `BorderFollower` `cid2`, zero `mainCid` stall): avoids waking an App-Napped
+        // app with redundant AX writes and eliminates 60–107 ms queue stalls on `workspace 4/5 → 1`.
+        let needPark: [WindowID] = hiddenWids.filter { wid in
+            guard let m = windows[wid], let d = displays.first(where: { $0.id == m.display }),
+                  let b = BorderFollower.shared.bounds(wid) else { return true }
+            if m.floating && parkedFrames[wid] == nil { return true }
+            let visW = max(0, min(b.maxX, d.frame.maxX) - max(b.minX, d.frame.x))
+            if visW <= ParkingCovers.stripWidth {
+                shown[wid] = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
+                return false
+            }
+            return true
+        }
+        let reparkStragglers: @MainActor () -> Void = { [weak self] in
+            guard let self, !self.appHidden.contains(pid) else { return }
+            let checks: [(WindowID, Rect)] = hiddenWids.compactMap { wid in
+                guard let m = self.windows[wid], !self.isShowing(m),
+                      let d = self.displays.first(where: { $0.id == m.display }) else { return nil }
+                return (wid, d.frame)
+            }
+            guard !checks.isEmpty else { return }
+            WindowManager.listQueue.async { [weak self] in
+                var exposed: [WindowID] = []
+                for (wid, frame) in checks {
+                    guard let b = SkyLight.bounds(wid) else { continue }
+                    let w = max(0, min(b.maxX, frame.maxX) - max(b.minX, frame.x))
+                    if w > ParkingCovers.stripWidth { exposed.append(wid) }
+                }
+                guard !exposed.isEmpty else { return }
+                DispatchQueue.main.async {
+                    guard let self, !self.appHidden.contains(pid) else { return }
+                    var reparked = false
+                    for wid in exposed {
+                        guard let m = self.windows[wid], !self.isShowing(m) else { continue }
+                        self.park(wid)
+                        reparked = true
+                    }
+                    if reparked { self.updateCovers() }
+                }
+            }
+        }
+        if needPark.isEmpty {
+            if !hiddenWids.isEmpty { self.updateCovers() }
+            WindowManager.appSwitch.unhide(pid, waitWids: showingWids) {
+                if !hiddenWids.isEmpty {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { reparkStragglers() }
+                }
+            }
         } else {
-            // Submit corner parks BEFORE unhiding and give AX up to 20 ms to move hidden siblings
-            // to the corner off-main so they don't flash full-screen when AppKit orders them in.
+            // Submit corner parks in a single batched write BEFORE unhiding and give AX up to 20 ms
+            // to move unparked hidden siblings to the corner so they don't flash full-screen.
             let parkGroup = DispatchGroup()
-            for wid in hiddenWids {
+            var tiledBatch: [(WindowID, Rect)] = []
+            for wid in needPark {
+                guard let m = windows[wid], let d = displays.first(where: { $0.id == m.display }) else { continue }
+                if m.floating {
+                    parkGroup.enter()
+                    self.park(wid, done: { parkGroup.leave() })
+                } else {
+                    anims[wid] = nil
+                    lastFrames[wid] = nil
+                    actualFrames[wid] = nil
+                    overlapCache[m.display] = nil
+                    let size = shown[wid] ?? openedAt[wid] ?? Rect(x: 0, y: 0, width: 800, height: 600)
+                    let rect = WindowManager.parkRect(display: d.frame, width: size.width, height: size.height,
+                                                      others: displays.filter { $0.id != d.id }.map(\.frame))
+                    shown[wid] = rect
+                    tiledBatch.append((wid, rect))
+                }
+            }
+            if !tiledBatch.isEmpty {
                 parkGroup.enter()
-                self.park(wid, done: { parkGroup.leave() })
+                workers[pid]?.submit(tiledBatch, final: false, moveOnly: true, isPark: true) { _, _ in parkGroup.leave() }
             }
             self.updateCovers()
-            let reparkStragglers: @MainActor () -> Void = { [weak self] in
-                guard let self, !self.appHidden.contains(pid) else { return }
-                let checks: [(WindowID, Rect)] = hiddenWids.compactMap { wid in
-                    guard let m = self.windows[wid], !self.isShowing(m),
-                          let d = self.displays.first(where: { $0.id == m.display }) else { return nil }
-                    return (wid, d.frame)
-                }
-                guard !checks.isEmpty else { return }
-                WindowManager.listQueue.async { [weak self] in
-                    var exposed: [WindowID] = []
-                    for (wid, frame) in checks {
-                        guard let b = SkyLight.bounds(wid) else { continue }
-                        let w = max(0, min(b.maxX, frame.maxX) - max(b.minX, frame.x))
-                        if w > ParkingCovers.stripWidth { exposed.append(wid) }
-                    }
-                    guard !exposed.isEmpty else { return }
-                    DispatchQueue.main.async {
-                        guard let self, !self.appHidden.contains(pid) else { return }
-                        var reparked = false
-                        for wid in exposed {
-                            guard let m = self.windows[wid], !self.isShowing(m) else { continue }
-                            self.park(wid)
-                            reparked = true
-                        }
-                        if reparked { self.updateCovers() }
-                    }
-                }
-            }
             // Wait up to 20 ms off-main for corner-park writes before issuing `unhide()` (never blocks main).
             let gen = (unhideGen[pid] ?? 0) &+ 1
             unhideGen[pid] = gen
@@ -1386,7 +1457,7 @@ final class WindowManager {
                     }
                 }
             }
-            checkParkedExposure(hiddenWids)
+            checkParkedExposure(needPark)
         }
         // Re-order the focused border once WindowServer has ordered the unhidden windows back in.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
@@ -1395,6 +1466,7 @@ final class WindowManager {
         }
         stateChanged()
     }
+    var hideGen: [pid_t: UInt64] = [:]
     var unhideGen: [pid_t: UInt64] = [:]
 
     func appHid(_ pid: pid_t) {
@@ -1861,7 +1933,6 @@ final class WindowManager {
                let r = config.appRules.first(where: { $0.workspace != nil && $0.matches(bundleID: worker.bundleID, appName: worker.name, title: w.title) }) {
                 rule = r
                 workspace = min(r.workspace!, set.count - 1)
-                if global, let t = displays.first(where: { $0.id == workspaceMap().target(workspace, from: home.id) }) { home = t }
                 if workspace != set.active, let bid = worker.bundleID {
                     _ = takeSlot(bid)
                 }
@@ -2056,7 +2127,6 @@ final class WindowManager {
            let r = config.appRules.first(where: { $0.workspace != nil && $0.matches(bundleID: worker.bundleID, appName: worker.name, title: w.title) }) {
             rule = r
             workspace = min(r.workspace!, set.count - 1)
-            if global, let t = displays.first(where: { $0.id == workspaceMap().target(workspace, from: home.id) }) { home = t }
             if workspace != set.active, let bid = worker.bundleID { _ = takeSlot(bid) }
         }
         windows[w.wid] = Managed(pid: pid, display: home.id, floating: floating, workspace: workspace)
@@ -2482,14 +2552,17 @@ final class WindowManager {
     }
 
     /// Synchronous WindowServer termination (`804` on `cid3`): immediately hides the border on close
-    /// (`0 ms` lag) and coalesces rescan at 15 ms so AppKit native tab promotion finishes cleanly.
+    /// (`0 ms` lag) and schedules a 12 ms rescan (preserving AppKit native tab promotion while
+    /// cutting close-to-reflow latency on both external and Miter-initiated closes).
     func handleWindowTerminated(_ wid: WindowID) {
-        guard let m = windows[wid], !isClosing(wid) else { return }
-        let at = nowNS()
-        lastCloseAt = at
-        closing[wid] = at
-        if wid == focused { updateBorder(); applyBorder() }
-        scheduleRescan(m.pid, delay: 0.015)
+        guard let m = windows[wid] else { return }
+        if !isClosing(wid) {
+            let at = nowNS()
+            lastCloseAt = at
+            closing[wid] = at
+            if wid == focused { updateBorder(); applyBorder() }
+        }
+        scheduleRescan(m.pid, delay: 0.012)
     }
 
     /// WindowServer Space-membership map (`1325` on `cid3`, instant 0 ms for launching/retrying PIDs,
@@ -2497,7 +2570,8 @@ final class WindowManager {
     /// re-showing hidden windows without `kAXWindowCreatedNotification` (Shapr3D, Bambu, Bear, Electron),
     /// and `LSUIElement` / `.accessory` apps (e.g. LocalSend) mapping a real layer-0 window.
     func handleSpaceWindowAdded(pid: pid_t, wid: WindowID) {
-        guard !screenUnreliable, windows[wid] == nil, !inspectInFlight.contains(pid) else { return }
+        let knownSkip = loggedSkips[wid].map { $0.hasPrefix("AXHelpTag/") || $0.hasSuffix("/AXUnknown") } == true
+        guard !screenUnreliable, windows[wid] == nil, !knownSkip, !inspectInFlight.contains(pid) else { return }
         if launchingPIDs.contains(pid) || launchedAt[pid] != nil { launchingOnScreen.insert(pid) }
         if workers[pid] == nil {
             if let a = NSRunningApplication(processIdentifier: pid) {
@@ -2759,7 +2833,7 @@ final class WindowManager {
             let at = nowNS()
             lastCloseAt = at          // closed from the app (Cmd+W, the red button)
             if let wid = windowID(of: element) { closing[wid] = at }
-            scheduleRescan(worker.pid)
+            scheduleRescan(worker.pid, delay: 0.010)
         default:
             scheduleRescan(worker.pid)
         }

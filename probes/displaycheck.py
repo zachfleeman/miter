@@ -1,7 +1,7 @@
-"""Two-display check, each display with its own workspaces (mode = "per_display";
-`globalcheck.py` covers shared ones): test windows open on the second display;
-checks tiling there, the border, focus between displays, per-display workspaces,
-swapping and dragging across displays, and focus-follows-mouse across them.
+"""Two-display check: test windows open on the second display;
+checks tiling there, the border, focus between displays, independent workspaces
+per display, swapping and dragging across displays, unplug/replug reconciliation,
+and focus-follows-mouse across them.
 
 The user's windows on the first display are only ever focused, or parked by
 switching that display to an empty workspace (and shown again at the end);
@@ -66,7 +66,7 @@ d1, d2 = sorted(ds)
 user_before = frames()
 
 daemon.stop()
-assert daemon.start(LOG, workspace=None, sections={("virtual_workspaces", "mode"): '"per_display"'}), "daemon didn't start"
+assert daemon.start(LOG, workspace=None), "daemon didn't start"
 helpers = []
 def helper(n, at, tag):
     cmd, log = f"{TMP}/{tag}.cmd", f"{TMP}/{tag}.log"
@@ -243,10 +243,11 @@ finally:
     ctl("ffm", "on")
     daemon.restore_user_daemon()
     def is_hidden(r): return on_screen_area(r) <= 34 * 2 + 1
-    back = lambda: all(frames().get(w) == user_before[w] if not is_hidden(user_before[w])
-                       else (daemon.SUITE or is_hidden(frames()[w]))
-                       for w in user_before if w in frames())
-    check("user's windows back where they were", wait(back, 4), str({w: frames().get(w) for w in user_before}))
+    def diffs():
+        cur = frames()
+        return {w: (user_before[w], cur[w]) for w in user_before if w in cur and not (
+            cur[w] == user_before[w] if not is_hidden(user_before[w]) else (daemon.SUITE or is_hidden(cur[w])))}
+    check("user's windows back where they were", wait(lambda: not diffs(), 4), str(diffs()))
 
 failed = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))

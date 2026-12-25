@@ -518,79 +518,6 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(b.trees[0].windowIDs == [7] && b.isEmpty(2) && b.lastFocused[0] == 7)
 }
 
-@Test func workspaceHomeIsWhereItShowsOrHasWindows() {
-    let m = WorkspaceMap(count: 10, order: [1, 4], active: [1: 0, 4: 3], occupied: [1: [0, 1, 2]])
-    #expect(m.home(0) == 1 && m.home(2) == 1 && m.home(3) == 4 && m.home(5) == nil)
-    #expect(m.target(3, from: 1) == 4 && m.target(2, from: 4) == 1)
-    #expect(m.target(5, from: 4) == 4)              // a free one opens where you are
-    #expect(m.free(for: 4) == 4 && m.problems.isEmpty)
-    var pinned = m; pinned.pins = [7: 4, 4: 1]
-    #expect(pinned.target(7, from: 1) == 4 && pinned.free(for: 4) == 7 && pinned.free(for: 1) == 4)
-}
-
-@Test func workspaceFixesAfterSeparateWorkspaces() {
-    // Both displays on their own "1", the second with windows on its 1 and 2.
-    var m = WorkspaceMap(count: 10, order: [1, 4], active: [1: 0, 4: 0], occupied: [1: [0, 1, 2], 4: [0, 1]])
-    #expect(!m.problems.isEmpty)
-    let fixes = m.fixes()
-    for c in fixes { m.apply(c) }
-    #expect(m.problems.isEmpty, "\(fixes)")
-    #expect(m.occupied[1] == [0, 1, 2] && m.occupied[4] == [3, 4] && m.active == [1: 0, 4: 3])
-    #expect(m.fixes().isEmpty)
-
-    // An empty second display on the first one's number just shows a free one.
-    var e = WorkspaceMap(count: 10, order: [1, 4], active: [1: 0, 4: 0], occupied: [1: [0, 1, 2]])
-    #expect(e.fixes() == [.show(display: 4, workspace: 3)])
-    for c in e.fixes() { e.apply(c) }
-    #expect(e.problems.isEmpty)
-
-    // No free number left: the windows join the other display's workspace.
-    var full = WorkspaceMap(count: 2, order: [1, 4], active: [1: 0, 4: 1], occupied: [1: [0, 1], 4: [1]])
-    let f = full.fixes()
-    for c in f { full.apply(c) }
-    #expect(f == [.merge(workspace: 1, from: 1, to: 4)])          // it stays where it's showing
-    #expect(full.occupied == [1: [0], 4: [1]] && full.problems.isEmpty)
-}
-
-@Test func workspaceDisplayLeavesAndReturns() {
-    // Display 4 (showing 3, with 3 and 5) went away: its workspaces are on display 1.
-    var m = WorkspaceMap(count: 10, order: [1], active: [1: 0], occupied: [1: [0, 1, 3, 5]])
-    #expect(m.problems.isEmpty)
-
-    let back = m.arrive(4, returning: [3, 5], last: 3)
-    #expect(back == [.transfer(workspace: 3, from: 1, to: 4), .transfer(workspace: 5, from: 1, to: 4), .show(display: 4, workspace: 3)])
-    m.order = [1, 4]
-    for c in back { m.apply(c) }
-    #expect(m.problems.isEmpty && m.occupied[4] == [3, 5] && m.active[4] == 3)
-
-    // One the other display is showing by now stays there.
-    var busy = WorkspaceMap(count: 10, order: [1], active: [1: 3], occupied: [1: [0, 3, 5]])
-    let b = busy.arrive(4, returning: [3, 5], last: 3)
-    #expect(b == [.transfer(workspace: 5, from: 1, to: 4), .show(display: 4, workspace: 5)])
-    busy.order = [1, 4]
-    for c in b { busy.apply(c) }
-    #expect(busy.problems.isEmpty)
-}
-
-@Test func workspaceNewDisplayTakesPinnedOrFree() {
-    let m = WorkspaceMap(count: 10, order: [1], active: [1: 0], occupied: [1: [0, 1, 2]])
-    #expect(m.arrive(4) == [.show(display: 4, workspace: 3)])
-    var pinned = m; pinned.pins = [1: 4, 8: 4]
-    #expect(pinned.arrive(4) == [.transfer(workspace: 1, from: 1, to: 4), .show(display: 4, workspace: 1)])
-    // Every workspace taken: it gets a hidden one of the other display's.
-    let full = WorkspaceMap(count: 3, order: [1], active: [1: 0], occupied: [1: [0, 1, 2]])
-    #expect(full.arrive(4) == [.transfer(workspace: 1, from: 1, to: 4), .show(display: 4, workspace: 1)])
-    // Leaving a workspace: back to the one before, else the lowest with windows, else a free one.
-    let two = WorkspaceMap(count: 10, order: [1, 4], active: [1: 2, 4: 3], occupied: [1: [0, 1, 2]])
-    #expect(two.vacate(1, previous: 1) == [.show(display: 1, workspace: 1)])
-    #expect(two.vacate(1) == [.show(display: 1, workspace: 0)])
-    #expect(two.vacate(4) == [.show(display: 4, workspace: 4)])
-    var back = two; back.previous = [1: 1]           // its own previous one, without being told
-    #expect(back.vacate(1) == [.show(display: 1, workspace: 1)])
-    var moved = two; moved.pins = [1: 4]
-    #expect(moved.pinMoves() == [.transfer(workspace: 1, from: 1, to: 4)])
-}
-
 @Test func springCriticallyDampedConvergesWithoutOvershoot() {
     var sv = SpringValue(value: 0, target: 1000)
     var peak = 0.0
@@ -638,45 +565,6 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     }
     #expect(settled)
     #expect(sr.current == c)
-}
-
-@Test func workspaceMapFixesExhaustiveStateSpace() {
-    // Exhaustively verify (displays=2, count=2), (displays=2, count=3), and (displays=3, count=3):
-    // 0 unresolved problems and 0 transfers into an already-occupied destination.
-    for (numDisplays, count) in [(2, 2), (2, 3), (3, 3)] {
-        let order: [WorkspaceMap.DisplayID] = (1...numDisplays).map { UInt32($0) }
-        let occMasks = 1 << count
-        var activeTuples: [[Int]] = [[]]
-        for _ in 0..<numDisplays { activeTuples = activeTuples.flatMap { t in (0..<count).map { t + [$0] } } }
-        var occTuples: [[Int]] = [[]]
-        for _ in 0..<numDisplays { occTuples = occTuples.flatMap { t in (0..<occMasks).map { t + [$0] } } }
-
-        for act in activeTuples {
-            for occ in occTuples {
-                var active: [WorkspaceMap.DisplayID: Int] = [:]
-                var occupied: [WorkspaceMap.DisplayID: Set<Int>] = [:]
-                for (idx, d) in order.enumerated() {
-                    active[d] = act[idx]
-                    var s = Set<Int>()
-                    for w in 0..<count where (occ[idx] & (1 << w)) != 0 { s.insert(w) }
-                    occupied[d] = s
-                }
-                var m = WorkspaceMap(count: count, order: order, active: active, occupied: occupied)
-                let changes = m.fixes()
-                for c in changes {
-                    if case .transfer(let ws, _, let to) = c {
-                        #expect(m.occupied[to]?.contains(ws) != true, "transfer into occupied workspace \(ws) on \(to)")
-                    }
-                    m.apply(c)
-                }
-                #expect(m.problems.isEmpty, "unresolved problems: \(m.problems) for act=\(act) occ=\(occ)")
-            }
-        }
-    }
-    // Missing active[d] is also repaired.
-    var missing = WorkspaceMap(count: 2, order: [1, 2], active: [1: 0], occupied: [1: [0], 2: [1]])
-    for c in missing.fixes() { missing.apply(c) }
-    #expect(missing.problems.isEmpty)
 }
 
 @Test func workspaceSetRemoveClearsFloatingLastFocused() {

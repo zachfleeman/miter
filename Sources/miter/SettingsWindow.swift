@@ -312,18 +312,7 @@ final class SettingsModel: ObservableObject {
         // A dwindle-only rule is the default: drop it.
         rules.removeAll { $0.keys.sorted() == ["layout", "workspace"] && $0["layout"]?.string == "bsp" }
         set("virtual_workspaces", "workspace_rules",
-            .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: ["workspace", "layout", "display"]) }, multiline: !rules.isEmpty))
-    }
-
-    /// The display workspace `i` opens on (shared workspaces); nil: any.
-    func setDisplay(_ display: String?, workspace i: Int) {
-        var rules = config.rawWorkspaceRules.compactMap(\.table)
-        let index = rules.firstIndex { Self.resolveWorkspaceIndex($0["workspace"], names: config.workspaceNames) == i }
-        if let index { rules[index]["display"] = display.map { .string($0) } }
-        else if let display { rules.append(["workspace": .number(Double(i)), "display": .string(display)]) }
-        rules.removeAll { $0.keys.sorted() == ["workspace"] }
-        set("virtual_workspaces", "workspace_rules",
-            .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: ["workspace", "layout", "display"]) }, multiline: !rules.isEmpty))
+            .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: ["workspace", "layout"]) }, multiline: !rules.isEmpty))
     }
 }
 
@@ -680,22 +669,13 @@ private struct WorkspacesPane: View {
                 }
             }
             Section {
-                Toggle(isOn: Binding(get: { c.globalWorkspaces },
-                                     set: { model.set("virtual_workspaces", "mode", .string($0 ? "global" : "per_display")) })) {
-                    Text("Share workspaces across displays")
-                    Text(c.globalWorkspaces
-                         ? "Numbered once across displays: each workspace lives on one display, and its key goes there. A display that connects shows the lowest free one."
-                         : "Every display has its own 1 to \(c.workspaceCount); workspace keys act on the display in use.")
-                }
                 Picker(selection: Binding(get: { c.menuBarDisplays },
                                           set: { model.set("settings.ui.menu_bar", "multi_display", .string($0.rawValue)) })) {
                     Text("Each display its own").tag(Config.BarDisplays.perDisplay)
-                    Text("Grouped by display").tag(Config.BarDisplays.group)
-                    Text("One row, other displays underlined").tag(Config.BarDisplays.underline)
                     Text("Display in use only").tag(Config.BarDisplays.focused)
                 } label: {
                     Text("Menu bar with several displays")
-                    Text("Which workspaces are shown on each display's menu bar.")
+                    Text("Each display has its own independent 1–\(c.workspaceCount) workspaces.")
                 }
             } header: {
                 Text("Displays")
@@ -719,39 +699,16 @@ private struct WorkspacesPane: View {
                             Image(systemName: "sidebar.left").help("Master and stack").tag(LayoutMode.master)
                         }
                         .pickerStyle(.segmented).labelsHidden().frame(width: 90)
-                        DisplayPicker(value: c.workspaceDisplays[i]?.first) { model.setDisplay($0, workspace: i) }
-                            .disabled(!c.globalWorkspaces)
                     }
                 }
             } header: {
-                Text("Names, starting layouts and displays")
+                Text("Names and starting layouts")
             } footer: {
-                Text("Names: app rules can refer to a workspace by its name (press Return to save). Layout: dwindle or master and stack; cycle_layout switches it while you work. Display: where the workspace opens, and where it goes when that display connects (shared workspaces).")
+                Text("Names: app rules can refer to a workspace by its name (press Return to save). Layout: dwindle or master and stack; cycle_layout switches it while you work.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-    }
-}
-
-/// A workspace's display: any, built-in, left, right, or a connected display by name.
-private struct DisplayPicker: View {
-    let value: String?
-    let set: (String?) -> Void
-
-    var body: some View {
-        let names = Array(Set(NSScreen.screens.map(\.localizedName))).sorted()
-        Picker("", selection: Binding(get: { value ?? "" }, set: { set($0.isEmpty ? nil : $0) })) {
-            Text("Any display").tag("")
-            Text("Built-in").tag("builtin")
-            Text("Left").tag("left")
-            Text("Right").tag("right")
-            ForEach(names, id: \.self) { Text($0).tag($0) }
-            if let value, !["builtin", "left", "right"].contains(value), !names.contains(value) { Text(value).tag(value) }
-        }
-        .labelsHidden()
-        .frame(width: 130)
-        .help("The display this workspace opens on")
     }
 }
 

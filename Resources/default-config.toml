@@ -11,7 +11,7 @@
 
 [settings]
 animate = true
-animate_resizes = true             # set false to snap resizes immediately while keeping smooth moves
+animate_resizes = false            # snap resizes in 1 write (zero terminal/TUI redraw storms); moves still glide smoothly
 animation_duration = 0.303
 focus_follows_mouse = false
 mouse_follows_focus = "monitors"   # "monitors" (warp cursor across displays), true/"always", or false/"off"
@@ -53,21 +53,15 @@ vertical = 8
 [settings.ui.menu_bar]
 # Workspaces 1-5 always shown in the menu bar (click one to switch there).
 persistent_workspaces = 5
-# Several displays: "per_display" (each display shows only its own workspaces in its own menu
-# bar — automatic in per_display mode), "group" (each display's workspaces separated by ⏐),
-# "underline" (one row, other displays underlined) or "focused" (the display in use only).
-multi_display = "group"
+# Several displays: "per_display" (each display shows its own workspaces in its own menu bar)
+# or "focused" (the display in use only).
+multi_display = "per_display"
 
 [virtual_workspaces]
-# "per_display" (default): every display has its own independent 1-10 workspaces, with its own
-# menu bar workspace list. "global": workspaces are numbered once across displays.
-mode = "per_display"
 default_workspace_count = 10
 workspace_auto_back_and_forth = false
 prevent_wrapping = false
 workspace_names = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
-# { workspace = 4, display = "right" } opens workspace 5 on the right-hand display
-# (builtin, left, right, top, bottom, a display's name or UUID; a list for fallbacks).
 workspace_rules = []
 app_rules = [
   { app_id = "com.apple.finder", title_regex = "^Copy$", floating = true },

@@ -205,6 +205,17 @@ final class BorderFollower: @unchecked Sendable {
         return floatingFrames[wid]
     }
 
+    /// Reads `SLSGetWindowBounds` via dedicated `cid2` (~20 µs, avoids `mainCid` stalls on `@MainActor`).
+    func bounds(_ wid: UInt32) -> CGRect? {
+        guard let api else { return SkyLight.bounds(wid) }
+        os_unfair_lock_lock(&lock)
+        let c = cid2
+        os_unfair_lock_unlock(&lock)
+        guard c != 0 else { return SkyLight.bounds(wid) }
+        var r = CGRect.zero
+        return api.bounds(c, wid, &r) == 0 && r.width > 0 && r.height > 0 ? r : nil
+    }
+
     func forgetWindow(_ wid: UInt32) {
         os_unfair_lock_lock(&lock)
         lastEventAt[wid] = nil

@@ -85,26 +85,36 @@ final class ParkingCovers {
         }
     }
 
+    private struct SendableScreen: @unchecked Sendable { let value: NSScreen }
+
     private func paintWallpaper(_ d: Display, left: Bool) {
         guard covers[d.id] != nil,
               let screen = NSScreen.screens.first(where: {
                   ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.id
-              }), let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return }
-        let opts = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
-        let layout = WallpaperLayout(
-            scaling: (opts[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) },
-            clip: (opts[.allowClipping] as? NSNumber)?.boolValue ?? true,
-            fill: (opts[.fillColor] as? NSColor)?.cgColor ?? NSColor.black.cgColor)
+              }) else { return }
         let scale = screen.backingScaleFactor
-        let key = "\(url.path)|\(left)|\(Int(d.frame.width))x\(Int(d.frame.height))@\(scale)|\(layout.scaling?.rawValue ?? 0)|\(layout.clip)"
-        guard painted[d.id] != key else { return }
-        painted[d.id] = key
         let strip = stripRect(d, left: left)
         let display = d.frame
         let id = d.id
+        let previousKey = painted[id]
+        let box = SendableScreen(value: screen)
+        // Run WallpaperAgent XPC (`desktopImageURL` / `desktopImageOptions`) and thumbnail decoding
+        // completely off `@MainActor` so a cold WallpaperAgent wake never stalls input or switches.
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let url = NSWorkspace.shared.desktopImageURL(for: box.value) else { return }
+            let opts = NSWorkspace.shared.desktopImageOptions(for: box.value) ?? [:]
+            let layout = WallpaperLayout(
+                scaling: (opts[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) },
+                clip: (opts[.allowClipping] as? NSNumber)?.boolValue ?? true,
+                fill: (opts[.fillColor] as? NSColor)?.cgColor ?? NSColor.black.cgColor)
+            let key = "\(url.path)|\(left)|\(Int(display.width))x\(Int(display.height))@\(scale)|\(layout.scaling?.rawValue ?? 0)|\(layout.clip)"
+            guard previousKey != key else { return }
             let image = ParkingCovers.renderStrip(url: url, layout: layout, display: display, strip: strip, scale: scale)
-            DispatchQueue.main.async { self?.covers[id]?.contentView?.layer?.contents = image }
+            DispatchQueue.main.async {
+                guard let self, let cover = self.covers[id] else { return }
+                self.painted[id] = key
+                cover.contentView?.layer?.contents = image
+            }
         }
     }
 

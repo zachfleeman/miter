@@ -88,10 +88,7 @@ extension WindowManager {
             updateInactiveBorders()
             return
         }
-        let frame = restingFrame(f)?.cg
-            ?? shown[f]?.cg
-            ?? BorderFollower.shared.cachedFloatingFrame(f)
-            ?? SkyLight.bounds(f)
+        let frame = liveBorderFrame(of: f)
         // Guard against `kAXFocusedWindowChangedNotification` killing an in-flight pure-GPU focus glide
         // already gliding toward this exact target window and frame.
         if let bg = borderGlide, bg.target == f, let frame,
@@ -109,6 +106,19 @@ extension WindowManager {
         updateInactiveBorders()
     }
 
+    /// Live frame of `wid` for border placement, focus glide, and pointer warp:
+    /// tiles use `restingFrame` / `shown`; floating windows prefer `BorderFollower.bounds`
+    /// (`cid2`, ~20 µs, always reflects external moves/resizes) over stale `shown`.
+    func liveBorderFrame(of wid: WindowID) -> CGRect? {
+        if let rest = restingFrame(wid) { return rest.cg }
+        if windows[wid]?.floating == true {
+            return BorderFollower.shared.bounds(wid)
+                ?? BorderFollower.shared.cachedFloatingFrame(wid)
+                ?? shown[wid]?.cg
+        }
+        return shown[wid]?.cg ?? BorderFollower.shared.cachedFloatingFrame(wid) ?? BorderFollower.shared.bounds(wid)
+    }
+
     /// Starts (or retargets) a 120 Hz pure-GPU spring glide for the active focus border when moving
     /// focus between two visible windows on the same display (~145 ms settle, 0 AX IPC).
     func startBorderGlideIfEligible(from prev: WindowID?, prevFrame: CGRect?, to target: WindowID) {
@@ -118,7 +128,7 @@ extension WindowManager {
               pm.display == tm.display, isShowing(pm), isShowing(tm),
               anims[target] == nil, borderDragHold == nil, wsTransitions[tm.display] == nil,
               borderPendingUnhide == nil, borderPendingLanding == nil, !isLanding(target),
-              let to = (restingFrame(target)?.cg ?? shown[target]?.cg ?? BorderFollower.shared.cachedFloatingFrame(target)),
+              let to = liveBorderFrame(of: target),
               abs(from.minX - to.minX) > 2 || abs(from.minY - to.minY) > 2
                 || abs(from.width - to.width) > 2 || abs(from.height - to.height) > 2 else { return }
         let startRect: SpringRect
@@ -201,7 +211,7 @@ extension WindowManager {
                     // Direct off-main handoff inside `AppSwitchMailbox` (zero `@MainActor` hop).
                     WindowManager.appSwitch.scheduleFocus(epoch: epoch, worker: worker, wid: target, raise: raise, afterFrames: afterFrames)
                 } else {
-                    worker.focus(target, raise: raise, afterFrames: afterFrames)
+                    worker.focus(target, raise: raise, afterFrames: afterFrames, epoch: epoch)
                 }
             }
         }
@@ -358,7 +368,7 @@ extension WindowManager {
     /// tiled window showing): once it has been still for 40 ms, its frame is read from the
     /// WindowServer, off main, and the tile put back (`putBackIfLeft`). Before, nothing happened
     /// until the app's next rescan (18 s later, once), the border left around the old place.
-    func isLanding(_ wid: WindowID) -> Bool { landingSince[wid].map { nowNS() &- $0 < 1_000_000_000 } ?? false }
+    func isLanding(_ wid: WindowID) -> Bool { landingSince[wid].map { nowNS() &- $0 < 550_000_000 } ?? false }
     func settled(_ wid: WindowID, verifiedAt: UInt64? = nil) {
         landingSince[wid] = nil
         if borderPendingLanding == wid { borderPendingLanding = nil }
@@ -389,9 +399,9 @@ extension WindowManager {
             return
         }
         if isLanding(wid) {
-            // Ours landing (an app can take its time: the last read-back is at 450 ms).
+            // Ours landing (the final read-back is at 450 ms; `settled(wid)` triggers immediately).
             if pendingSelfCheck.insert(wid).inserted {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
                     if self?.pendingSelfCheck.remove(wid) != nil { self?.noteSelfChange(wid) }
                 }
             }

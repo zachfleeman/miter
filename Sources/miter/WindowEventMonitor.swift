@@ -227,6 +227,12 @@ final class WindowEventMonitor: @unchecked Sendable {
             os_unfair_lock_lock(&lock)
             let expected = expectedHideUntil[pid].map { now < $0 } ?? false
             let isFast = !expected && fastPIDs.contains(pid)
+            // Ignore tiny transient layer-3 tooltips/badges (e.g. Chromium hover AXHelpTag) for
+            // already-running apps so hovering links/tabs never triggers full AXWindows rescans.
+            if lvl == 3 && !isFast && (r.height < 45 || r.width < 120) {
+                os_unfair_lock_unlock(&lock)
+                return
+            }
             let fireFast = isFast && coalescedFastWids.insert(wid).inserted
             let shouldSchedule = !expected && !isFast && coalescedPIDs.insert(pid).inserted
             os_unfair_lock_unlock(&lock)

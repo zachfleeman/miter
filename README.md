@@ -56,10 +56,10 @@ Active borders are rendered in a GPU `CAContext` layer synchronized with WindowS
 - **Fast workspace switching:** Off-main app hiding and coalesced activation keep rapid workspace switches under half a millisecond on the main thread.
 
 ### Multi-display workspaces and per-display menu bars
-- **Independent workspaces per monitor (default):** Each display gets its own workspaces `1–10` (`mode = "per_display"`). Switch to `mode = "global"` in config or Settings if you prefer one shared `1–10` pool across displays.
+- **Independent workspaces per monitor:** Each display gets its own workspaces `1–10`.
 - **Native per-display menu bars:** Each monitor's menu bar shows only that monitor's workspaces using AppKit's status-item replicants, preserving native spacing, notch clearance, light/dark vibrancy, and fullscreen hiding. Click any workspace number on either monitor to switch that monitor directly.
 - **Cross-monitor movement:** Directional focus (`Opt + H/J/K/L` or `Ctrl + Opt + Arrows`) crosses into adjacent displays, including empty ones. `Ctrl + Opt + Shift` groups cross-monitor window and workspace moves, and `mouse_follows_focus = "monitors"` moves the pointer when focus changes displays.
-- **Disconnect and reconnect:** Unplugging an external display merges its workspaces onto your remaining screen and surfaces its active windows if you were on an empty workspace. Reconnecting restores windows to their original display, workspace, and split layout.
+- **Disconnect and reconnect:** Unplugging an external display reconciles each of its occupied workspaces onto free slots on your remaining screen (preserving split layouts and surfacing active windows if you were on an empty workspace). Reconnecting restores windows to their original display, workspace, and split layout.
 
 ### macOS-friendly defaults and presets
 Default shortcuts use `Option` (`Alt`) and `Ctrl + Option`, leaving standard macOS `Cmd` shortcuts (`Cmd+Tab`, `Cmd+W`, `Cmd+1..9`, `Cmd+Arrows`, `Cmd+H`, `Cmd+-/+`) and `Option+Arrow` word navigation untouched.
@@ -149,7 +149,7 @@ Config lives at `~/.config/miter/config.toml` and reloads automatically on save.
 ```toml
 [settings]
 animate = true
-animate_resizes = true             # set false to snap resizes while keeping smooth moves
+animate_resizes = false            # snap resizes in 1 write while keeping smooth moves (set true to animate resizes)
 animation_duration = 0.303
 focus_follows_mouse = false
 mouse_follows_focus = "monitors"   # "monitors", true/"always", or false/"off"
@@ -176,10 +176,9 @@ vertical = 8
 
 [settings.ui.menu_bar]
 persistent_workspaces = 5
-multi_display = "group"            # "per_display" (automatic in per_display mode), "group", "underline", or "focused"
+multi_display = "per_display"      # "per_display" (each monitor shows its own) or "focused"
 
 [virtual_workspaces]
-mode = "per_display"               # independent 1-10 per display, or "global" for one shared pool
 default_workspace_count = 10
 workspace_rules = [
   { workspace = "4", layout = "master_stack" },

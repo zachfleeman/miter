@@ -19,8 +19,6 @@ final class StatusBar: NSObject {
     }
     struct State: Equatable {
         var groups: [Group]
-        var style: Config.BarDisplays
-        var main: UInt32                // the display with the menu bar
         var perDisplay: Bool = false
         var away: Set<UInt32> = []
     }
@@ -163,9 +161,9 @@ final class StatusBar: NSObject {
             }
             return popMenu()
         }
-        guard let state = last,
+        guard let state = last, let g = state.groups.first,
               let ws = StatusBar.hitWorkspace(at: localX, width: button.bounds.width,
-                                              title: button.attributedTitle, segments: sharedSegments(for: state)) else { return popMenu() }
+                                              title: button.attributedTitle, segments: segments(for: g)) else { return popMenu() }
         manager.run(.switchWorkspace(ws), from: "menu bar")
     }
 
@@ -225,64 +223,33 @@ final class StatusBar: NSObject {
     private static let regularFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
     private static let boldFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold)
     private static let spaceAttr = NSAttributedString(string: " ", attributes: [.font: regularFont])
-    private static let sepAttr = NSAttributedString(string: "  ⏐  ", attributes: [
-        .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.tertiaryLabelColor, .baselineOffset: 1])
 
-    private func buildGroupTitle(_ g: Group, underline: Bool = false) -> NSAttributedString {
+    private func buildGroupTitle(_ g: Group) -> NSAttributedString {
         let title = NSMutableAttributedString()
         for (n, i) in g.workspaces.enumerated() {
             if n > 0 { title.append(StatusBar.spaceAttr) }
             let showing = i == g.active
-            var attrs: [NSAttributedString.Key: Any] = [
+            let attrs: [NSAttributedString.Key: Any] = [
                 .font: showing ? StatusBar.boldFont : StatusBar.regularFont,
                 .foregroundColor: showing && g.focused ? NSColor.labelColor
                     : showing || g.occupied.contains(i) ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
             ]
-            if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
             title.append(NSAttributedString(string: "\(i + 1)", attributes: attrs))
         }
         return title
     }
 
     /// Computes clickable segment x-ranges lazily (only on mouse click or `ctl dump`, never on hot switches).
-    private func segments(for g: Group, underline: Bool = false) -> [(x0: CGFloat, x1: CGFloat, ws: Int)] {
+    private func segments(for g: Group) -> [(x0: CGFloat, x1: CGFloat, ws: Int)] {
         let title = NSMutableAttributedString()
         var segs: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
         for (n, i) in g.workspaces.enumerated() {
             if n > 0 { title.append(StatusBar.spaceAttr) }
             let showing = i == g.active
-            var attrs: [NSAttributedString.Key: Any] = [.font: showing ? StatusBar.boldFont : StatusBar.regularFont]
-            if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+            let attrs: [NSAttributedString.Key: Any] = [.font: showing ? StatusBar.boldFont : StatusBar.regularFont]
             let start = title.size().width
             title.append(NSAttributedString(string: "\(i + 1)", attributes: attrs))
             segs.append((start, title.size().width, i))
-        }
-        return segs
-    }
-
-    private func sharedSegments(for state: State) -> [(x0: CGFloat, x1: CGFloat, ws: Int)] {
-        let title = NSMutableAttributedString()
-        var segs: [(x0: CGFloat, x1: CGFloat, ws: Int)] = []
-        func add(_ i: Int, of g: Group) {
-            let showing = i == g.active
-            let start = title.size().width
-            title.append(NSAttributedString(string: "\(i + 1)", attributes: [.font: showing ? StatusBar.boldFont : StatusBar.regularFont]))
-            segs.append((start, title.size().width, i))
-        }
-        if state.style == .underline, state.groups.count > 1 {
-            let all = state.groups.flatMap { g in g.workspaces.map { (i: $0, g: g) } }.sorted { $0.i < $1.i }
-            for (n, e) in all.enumerated() {
-                if n > 0 { title.append(StatusBar.spaceAttr) }
-                add(e.i, of: e.g)
-            }
-        } else {
-            for (k, g) in state.groups.enumerated() {
-                if k > 0 { title.append(StatusBar.sepAttr) }
-                for (n, i) in g.workspaces.enumerated() {
-                    if n > 0 { title.append(StatusBar.spaceAttr) }
-                    add(i, of: g)
-                }
-            }
         }
         return segs
     }
@@ -338,36 +305,9 @@ final class StatusBar: NSObject {
         fallbackRendered = nil
         if item.length != NSStatusItem.variableLength { item.length = NSStatusItem.variableLength }
 
-        let title = NSMutableAttributedString()
-        func add(_ i: Int, of g: Group, underline: Bool) {
-            let showing = i == g.active
-            var attrs: [NSAttributedString.Key: Any] = [
-                .font: showing ? StatusBar.boldFont : StatusBar.regularFont,
-                .foregroundColor: showing && g.focused ? NSColor.labelColor
-                    : showing || g.occupied.contains(i) ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
-            ]
-            if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
-            title.append(NSAttributedString(string: "\(i + 1)", attributes: attrs))
-        }
-        if state.style == .underline, state.groups.count > 1 {
-            // One row by number; workspaces on displays other than the main one underlined.
-            let all = state.groups.flatMap { g in g.workspaces.map { (i: $0, g: g) } }.sorted { $0.i < $1.i }
-            for (n, e) in all.enumerated() {
-                if n > 0 { title.append(StatusBar.spaceAttr) }
-                add(e.i, of: e.g, underline: e.g.display != state.main)
-            }
-        } else {
-            for (k, g) in state.groups.enumerated() {
-                if k > 0 { title.append(StatusBar.sepAttr) }
-                for (n, i) in g.workspaces.enumerated() {
-                    if n > 0 { title.append(StatusBar.spaceAttr) }
-                    add(i, of: g, underline: false)
-                }
-            }
-        }
+        let title = state.groups.first.map(buildGroupTitle) ?? NSAttributedString()
         if let btn = item.button { applyTitle(title, to: btn) }
-        item.button?.toolTip = state.groups.count > 1
-            ? state.groups.map { "\($0.name): " + $0.workspaces.map { "\($0 + 1)" }.joined(separator: " ") }.joined(separator: "\n") : nil
+        item.button?.toolTip = nil
         syncReplicantViews()
     }
 
@@ -467,7 +407,7 @@ final class StatusBar: NSObject {
         }
         // Each number's centre in screen coordinates (top-left origin), for tests that click it.
         let left = (button.bounds.width - button.attributedTitle.size().width) / 2
-        let segs = last.map { sharedSegments(for: $0) } ?? []
+        let segs = last?.groups.first.map(segments(for:)) ?? []
         let spots = segs.map { s -> String in
             let p = win.convertPoint(toScreen: button.convert(NSPoint(x: left + (s.x0 + s.x1) / 2, y: button.bounds.midY), to: nil))
             return "\(s.ws + 1)@\(Int(p.x)),\(Int(primary - p.y))"

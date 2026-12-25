@@ -310,8 +310,7 @@ extension WindowManager {
             ? (changedWindow || changedDisplay)
             : changedDisplay
         guard shouldWarp else { return }
-        let rect = restingFrame(f) ?? shown[f] ?? BorderFollower.shared.cachedFloatingFrame(f).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
-        guard let r = rect else { return }
+        guard let r = liveBorderFrame(of: f).map({ Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }) else { return }
         suppressFollowUntil = max(suppressFollowUntil, nowNS() + 250_000_000)
         mouseRejected = nil
         CGWarpMouseCursorPosition(CGPoint(x: r.midX, y: r.midY))
@@ -532,7 +531,6 @@ extension WindowManager {
             for set in spaces.values where i < set.count { set.modes[i] = .dwindle }
         }
         for set in spaces.values { applyWorkspaceLayouts(set) }
-        fixWorkspaces()                       // mode or pins may have changed
         refreshBar()
         layoutAll()
         return "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
@@ -619,17 +617,11 @@ extension WindowManager {
                 what = switchWorkspace(target, to: i)
                 break
             }
-            if global { what = switchGlobal(to: i); break }
             guard let d = commandDisplay() else { break }
             what = switchWorkspace(d, to: i)
 
         case .switchWorkspaceOnDisplay(let d, let i):
-            if global {
-                if workspaceMap().home(i) != nil { what = switchGlobal(to: i) }
-                else { what = switchWorkspace(d, to: i) }
-            } else {
-                what = switchWorkspace(d, to: i)
-            }
+            what = switchWorkspace(d, to: i)
 
         case .moveToWorkspace(let j, let follow, let displaySpec):
             if let displaySpec {
@@ -640,15 +632,7 @@ extension WindowManager {
                 what = moveWindow(f, to: target, workspace: j, follow: follow)
                 break
             }
-            what = global ? moveFocusedGlobal(to: j, follow: follow) : moveFocused(to: j, follow: follow)
-
-        case .stepWorkspace(let forward, let skipEmpty, let onDisplay) where global:
-            what = onDisplay ? stepOnDisplay(forward: forward, skipEmpty: skipEmpty)
-                             : stepGlobal(forward: forward, skipEmpty: skipEmpty)
-
-        case .lastWorkspace where global:
-            guard let p = globalPrevious else { what = "last workspace: none"; break }
-            what = switchGlobal(to: p)
+            what = moveFocused(to: j, follow: follow)
 
         case .cycleDisplay(let forward):
             what = handleCycleDisplay(forward)
@@ -1176,10 +1160,7 @@ extension WindowManager {
           + (effectiveSpring != nil ? "; spring=true" : "")
           + (effectiveDimInactive > 0 ? String(format: "; dim_inactive=%.2f", effectiveDimInactive) : "")
           + (effectiveBorderGlowRadius > 0 ? String(format: "; border_glow=%.0f", effectiveBorderGlowRadius) : ""))
-        let problems = workspaceMap().problems
-        p("workspaces: " + (global ? "shared across displays" : "each display its own")
-          + (global && !problems.isEmpty ? " — " + problems.joined(separator: "; ") : "")
-          + (config.globalWorkspaces && !global ? " (fewer workspaces than displays)" : ""))
+        p("workspaces: each display its own")
         for d in displays {
             let set = spaces[d.id]
             p("display \(d.id) \(fmt(d.visible))  workspace \((set?.active ?? 0) + 1)\(zoomed[d.id].map { "  zoomed: \($0)" } ?? "")")

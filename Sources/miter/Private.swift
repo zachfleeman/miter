@@ -60,6 +60,7 @@ enum SkyLight {
 
     typealias SetFrontFn = @convention(c) (UnsafePointer<ProcessSerialNumber>, UInt32, UInt32) -> Int32
     typealias PostRecordFn = @convention(c) (UnsafePointer<ProcessSerialNumber>, UnsafePointer<UInt8>) -> Int32
+    typealias ShowHideFn = @convention(c) (UnsafePointer<ProcessSerialNumber>) -> Int32
 
     typealias MainConnFn = @convention(c) () -> Int32
     typealias GetBoundsFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<CGRect>) -> Int32
@@ -220,6 +221,16 @@ enum SkyLight {
     }
 
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
+    private static let postShowReq = sym("SLPSPostShowReq", ShowHideFn.self)
+
+    /// Direct WindowServer show (`_CGSAppShowHideOp`, ~0.17 ms call, zero `launchservicesd` XPC).
+    @discardableResult
+    static func showProcess(pid: pid_t) -> Bool {
+        guard let postShowReq else { return false }
+        var psn = ProcessSerialNumber()
+        guard GetProcessForPID(pid, &psn) == 0 else { return false }
+        return postShowReq(&psn) == 0
+    }
 
     /// Fast (~0.4 ms) user-generated process activation without `NSRunningApplication.activate()`'s 3-18 ms main-thread block.
     @discardableResult

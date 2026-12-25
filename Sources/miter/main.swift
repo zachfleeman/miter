@@ -110,6 +110,13 @@ if !config.unsupported.isEmpty {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+// `.accessory` apps with no visible `NSWindow`s get throttled into App Nap (10-22 ms runloop/IPC
+// wakeup stalls). Keep App Nap and timer coalescing off while allowing normal idle system sleep.
+let wmActivity = ProcessInfo.processInfo.beginActivity(
+    options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+    reason: "Latency-sensitive tiling window manager"
+)
+_ = wmActivity
 
 /// A Quit request (Homebrew upgrading, logout, `osascript … quit`) brings parked windows back first.
 final class AppDelegate: NSObject, NSApplicationDelegate {

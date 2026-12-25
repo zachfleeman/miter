@@ -131,6 +131,7 @@ def desktop_spaces(wid):
 
 daemon.build()
 daemon.TEST_SETTINGS["animate"] = "true"
+daemon.TEST_SETTINGS["animate_resizes"] = "true"
 daemon.TEST_SETTINGS["floating_on_top"] = "true"
 daemon.TEST_SETTINGS["clip_self_resizing"] = "true"
 
@@ -188,7 +189,7 @@ try:
           and (f1[2] - f0[2]) > 80 and len(lags_br) >= 5 and med_br < 2.0 and min(alphas_br) > 0.9
           and (f2[0] - f1[0]) > 35 and len(lags_tl) >= 5 and med_tl < 2.0 and min(alphas_tl) > 0.9
           and wait(lambda: daemon.border_right(b), 2),
-          f"med(ms) glide={med_gl:.2f} drag={med_mv:.2f} BR={med_br:.2f} TL={med_tl:.2f}")
+          f"ring={ring_b} pad={pad_b} med(ms) glide={med_gl:.2f}({len(l_gl)}) drag={med_mv:.2f}({len(lags_mv)}) BR={med_br:.2f}({len(lags_br)},dw={f1[2]-f0[2]}) TL={med_tl:.2f}({len(lags_tl)},dx={f2[0]-f1[0]}) br={daemon.border_of(b)} bc={daemon.border_check()}")
 
     # Unfloat B back into tiling alongside A
     daemon.ctl("float"); time.sleep(0.5)

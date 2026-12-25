@@ -75,10 +75,7 @@ TEST_SETTINGS["hide_apps"] = "true" if HIDING == "space" else "false"
 if HIDING == "space":
     os.environ["WMTOOL_HIDDEN_FAR"] = "1"           # wmtool list: such a window far off screen
 # The same, in other sections: (section, key) -> value. The border checks need it on.
-# Tests were written for workspaces per display; globalcheck.py covers shared ones.
-TEST_SECTION_SETTINGS = {("settings.border", "enabled"): "true", ("virtual_workspaces", "mode"): '"per_display"'}
-if os.environ.get("MITER_TEST_MODE") in ("global", "per_display"):     # run the suite in the other mode
-    TEST_SECTION_SETTINGS[("virtual_workspaces", "mode")] = f'"{os.environ["MITER_TEST_MODE"]}"'
+TEST_SECTION_SETTINGS = {("settings.border", "enabled"): "true"}
 
 
 def set_in_section(text, section, key, value):

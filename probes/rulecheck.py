@@ -35,7 +35,6 @@ conf = conf.replace("workspace_rules = []", '''workspace_rules = [
   { workspace = 7, layout = "master_stack" },
   { workspace = "9", layout = "scrolling" },
 ]''', 1)
-conf = daemon.set_in_section(conf, "virtual_workspaces", "mode", '"per_display"')
 open(CONF, "w").write(conf)
 
 daemon.build()

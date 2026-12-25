@@ -66,26 +66,21 @@ struct Config {
     var masterRatio = 0.55
     /// Menu bar: workspaces 1…N always shown (0: only those with windows).
     var menuBarPersistent = 0
-    /// Workspaces are numbered once across displays (`mode = "global"`), each on one display;
-    /// false (default): every display has its own independent 1–N set (`"per_display"`).
-    var globalWorkspaces = false
-    /// workspace_rules' `display`: where a workspace opens, in order of preference (global mode).
-    var workspaceDisplays: [Int: [String]] = [:]
-    /// Menu bar with several displays: each display's workspaces as a group, all in one row with
-    /// other displays' underlined, each display showing only its own in its own menu bar, or the
-    /// display in use's only.
+    /// Menu bar with several displays: each display shows its own workspaces in its own menu bar
+    /// (`per_display`, default), or only the display in use (`focused`).
     enum BarDisplays: String, CaseIterable {
-        case group, underline, focused
         case perDisplay = "per_display"
+        case focused
     }
-    var menuBarDisplays = BarDisplays.group
+    var menuBarDisplays = BarDisplays.perDisplay
     /// [keys] and rules as written, so editors keep fields Miter doesn't use.
     var rawKeys: [(combo: String, value: TOMLValue)] = []
     var rawAppRules: [TOMLValue] = []
     var rawWorkspaceRules: [TOMLValue] = []
     var animate = true
-    /// When false, resizes snap in 1 AX write while equal-size moves/swaps still glide smoothly.
-    var animateResizes = true
+    /// When false (default), resizes snap in 1 AX write (1 SIGWINCH for terminals, zero multi-step
+    /// TUI/browser reflow storms) while equal-size moves/swaps and GPU borders still glide smoothly.
+    var animateResizes = false
     var animationDuration = 0.303
     var bindings: [KeyBinding] = []
     var appRules: [AppRule] = []
@@ -226,14 +221,16 @@ struct Config {
             case ("virtual_workspaces", "prevent_wrapping"):
                 c.wrapWorkspaces = !(value.bool ?? false)
             case ("virtual_workspaces", "mode"):
-                switch value.string {
-                case "global": c.globalWorkspaces = true
-                case "per_display": c.globalWorkspaces = false
-                default: c.unsupported.append("virtual_workspaces mode = \(describe(value))")
+                // Every display has its own independent workspaces; keep accepting legacy values silently.
+                if value.string != "per_display" && value.string != "global" {
+                    c.unsupported.append("virtual_workspaces mode = \(describe(value))")
                 }
             case ("settings.ui.menu_bar", "multi_display"):
-                if let o = value.string.flatMap(BarDisplays.init) { c.menuBarDisplays = o }
-                else { c.unsupported.append("menu_bar multi_display = \(describe(value))") }
+                switch value.string {
+                case "per_display", "group", "underline": c.menuBarDisplays = .perDisplay
+                case "focused": c.menuBarDisplays = .focused
+                default: c.unsupported.append("menu_bar multi_display = \(describe(value))")
+                }
             case ("settings.border", "enabled"):
                 c.border = value.bool ?? c.border
             case ("settings.border", "width"):
@@ -340,11 +337,6 @@ struct Config {
             case "master_stack": c.workspaceLayouts[ws] = .master
             case nil: break
             case let other?: c.unsupported.append("workspace rule for workspace \(ws + 1): layout \"\(other)\"")
-            }
-            if let d = t["display"] {
-                let wanted = (d.array ?? [d]).compactMap(\.string).filter { !$0.isEmpty }
-                if wanted.isEmpty { c.unsupported.append("workspace rule for workspace \(ws + 1): display \(describe(d))") }
-                else { c.workspaceDisplays[ws] = wanted }
             }
         }
         return c

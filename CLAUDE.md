@@ -116,6 +116,15 @@ symbol and a 0 return don't mean the call worked.
     - **Ghostty `snappedSize` cache & zero-clamp cross-display moves**: `AppWorker` caches verified cell-snapped sizes `(asked, actual)` (including downward cell snaps) so same-size swaps/unparks skip `setSize` (`SIGWINCH` / Metal re-render) and confirm landing in `12 µs` via `SkyLight.bounds`. Cross-display moves (detected by max intersection area with cached display bounds) shrink-before-move when both target dimensions fit within the current size (eliminating AppKit `constrainFrameRect:` double-resizes & 160 ms clamp stalls when moving from an external 3008×1662 display to the 1728×1084 built-in display — single-frame atomic landing), move-before-size when growing onto a larger display, perform a synchronous `frame(of: el)` check (`0.15 ms`, healing `pos` before `size`) to kill Display-1-height (`1079 px`) clamps immediately instead of waiting for the `+150 ms` retry, plus a 1-frame (`+8 ms`) cross-display heal for async `NSWindowDidChangeScreenNotification` clamps.
     - **Parallel zero-hop pre-placement & synchronized new-window arrival**: `reserveSlot` stores intent metadata without prematurely shrinking existing tiles into an empty hole. On `kAXWindowCreatedNotification`, `@MainActor` computes the exact target tile on a non-mutating dry-run copy of the layout (`predictNewWindowTile`) and dispatches `inspectCreated` at the front of `AppWorker`'s priority queue (with `readFocused` offloaded onto its own coalescing `focusQueue` so focus-change bursts never stall window placement). Once validated (`!dialog`, `resizable`, not a native tab, not routed away by `app_rules`), `inspectCreated` dispatches `adoptCreated` to `@MainActor` (resizing all neighbors and placing the GPU border immediately in parallel) and simultaneously executes the new window's `setSize`/`setPosition` on `worker.queue` with zero extra dispatch hop (`q = 0.0–0.1 ms`, `m = 0.1–0.4 ms`; Ghostty `27.6–44.0 ms`).
     - **Pure-GPU 120 Hz visual polish & zero `@MainActor` stalls**: `GPUBorderSurface` spring-glides smoothly between same-display windows on focus changes (`Spring.focusGlide`, ~145 ms settle, 0 AX IPC, immediate handoff to `BorderFollower` on live move/resize); `GPUDimSurface` crossfades opacity smoothly and orders out (`txnOrder(0, 0)`) at alpha 0; `BorderFollower` maintains off-main `floatingFrames` and suppresses `changed(wid)` for actively animated tiles; `mouseMoved` tap is disabled when `focus_follows_mouse = false`; `CGAssociateMouseAndMouseCursorPosition(1)` kills the 250 ms post-warp HID freeze; `corner(of:)` / `level(of:)` use cached values + deduplicated off-main `fetchWindowMetaAsync` (eliminating 8–16 ms `SLSWindowQueryWindows` freezes on `@MainActor`); `activeAppPID` replaces main-thread `_SLPSGetFrontProcess` calls (10–16 ms stalls); `SkyLight.currentSpaces` uses an event-invalidated 5 s TTL; `ParkingCovers` skips WallpaperAgent XPC when nothing is parked and defers wallpaper rendering off the hot path; `StatusBar` diffs per display/replicant and computes click segments lazily.
+  - **App Nap suppression, lock-free border metadata, zero-stall `unhideApp`, and display-disconnect reconciliation (0.3.2)**:
+    - **Daemon App Nap suppression**: As an `.accessory` app with no visible `NSWindow`s, Miter itself was throttled into App Nap by macOS (causing 11–22 ms `@MainActor` wake stalls on workspace switches). `main.swift` now holds a `ProcessInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], ...)` token (0% idle CPU, allows normal idle system sleep).
+    - **Split `GPUBorderSurface` locks & pre-park border detach**: `GPUBorderSurface` separates nanosecond metadata `stateLock` (`targetWID`, `placeToken`, `liveFrame`, `currentSpace`, `closed`) from off-main `renderLock` (strict `renderLock → stateLock` order) so `@MainActor` never blocks on `CATransaction.flush()` / `SLSWMBridgedWindow` XPC; `performSwitchWorkspace` detaches `BorderFollower` before hiding/parking outgoing windows.
+    - **Zero-stall `unhideApp` & cached `canAppHide`**: `AppWorker.isRegular` caches `activationPolicy == .regular` (updated on `didActivateApplicationNotification`, zero `launchservicesd` XPC in `canAppHide`); `unhideApp` checks `BorderFollower.shared.bounds(wid)` (`cid2`, ~20 µs) to skip already-parked hidden siblings (eliminating 58–107 ms App-Napped Ghostty queue stalls and 20 ms pre-unhide waits on same-workspace returns) and batches unparked tiled windows into one `isPark` write; `AppWorker.applyFrames` pre-filters already-parked windows and skips `quietly` (`AXEnhancedUserInterface` IPC) on `isPark`-only batches.
+    - **Late-resize, rapid-switch & close-reflow fixes**: `AppWorker` landing checks fall back to `SkyLight.bounds(wid)` and always call `onSettled` even when unreadable (fixing leaked 1.0 s `landingSince` causing 1188 ms late resizes), `settle()` re-applies immediately at +55 ms when `before == nil && wrongOrigin`, `isLanding` failsafe is 0.55 s, `findMenuItem` only negative-caches `missingMenuItems` once `topMenus.count >= 2`, `WindowEventMonitor` (`1325`) filters tiny layer-3 hover tooltips (`lvl == 3 && !isFast && (h < 45 || w < 120)`), and `rescan` / `handleSpaceWindowAdded` skip known `AXHelpTag/` / `/AXUnknown` entries in `loggedSkips`. `hideAppIfEligible` generation-tags its `+150 ms`/`+380 ms` timers (`hideGen[pid]`, invalidated on `unhideApp`), `AppSwitchMailbox` uses direct `SLPSPostShowReq` (`SkyLight.showProcess`, skipping `launchservicesd` XPC on unhide while keeping `NSRunningApplication.hide()` which beat `SLPSPostHideReq` 14.1 vs 21.2 ms in live probes), and `AppWorker.focus` checks `AppSwitchMailbox.isCurrentFocusEpoch` before `AXMain` and `SkyLight.makeKeyWindow` (invalidated on every `focus()`, `focusDesktop()`, and empty-workspace switch) so rapid focus cycling never queues stale `makeKey` bursts or unhides outgoing apps mid-switch. `ParkingCovers.paintWallpaper` runs `NSWorkspace.desktopImageURL`/`desktopImageOptions` off `@MainActor` so cold WallpaperAgent XPC never stalls main. `handleWindowTerminated` (`804`) schedules a 12 ms rescan even when `askToClose` already marked `closing[wid]`, `kAXUIElementDestroyedNotification` coalesces at 10 ms (down from 30 ms), and `AppWorker.close` polls `SLSWindowIsOrderedIn` (17 µs) at +25/+55/+90 ms to trigger an 8 ms rescan as soon as a closing window orders out. `[settings] animate_resizes` now defaults to `false` so `animate = true` sends 1 `AXSize` write (`1` `SIGWINCH` for terminals) instead of 15–28 intermediate resizes.
+    - **macOS 27.3 compositor/AppKit walls verified by disassembly & live probes (2026-12-25)**:
+      - *Atomic foreign resize*: `WindowManager.app` uses cooperative AppKit XPC (`com.apple.windowmanager.app-service`) + `CAFenceHandle`, not SkyLight freezing. `SLSDisableUpdate` is per-connection only; `SLSWindowFreezeWithOptions` / `SLSDeferredUpdates` / `SLSWindowDirtyRegionSeed` are no-op stubs; `SLSGetWindowResizeState` returns `kCGErrorNotImplemented`; `SLSGetWindowFlushSeed` / `SLSGetWindowLayerContext` are own-process only; `SLSTransactionSetWindowLockedBounds` / `SLSDeferWindowMoveEvents` require WM flags; `NSWindow` has only 6 settable AX attrs (`AXFrame` is strictly read-only). `SLSNewTransition` + `SLSInvokeTransition` (`wid = 0`) works unprivileged with zero Screen Recording permission (`~10 ms` New + `~11 ms` Invoke), but `Transition::CopyUpdateRegion` does not freeze live updates between `New` and `Invoke`.
+      - *Pre-map foreign sizing*: `811` (`kCGSWindowDidCreate`) broadcasts globally 50–83 ms before `1325` once `SLSRequestNotificationsForWindows` initializes `conn->+0x108`, but `AppKit` does not service `AXWindows` until after `orderFront` (`1325`), so unprivileged foreign pre-map AX sizing is not possible for arbitrary apps.
+    - **Display-disconnect workspace reconciliation & sleep retention**: In `per_display` mode, `displaysChanged()` migrates each occupied workspace on an unplugged display intact (tree, mode, ratio, `lastFocused`, floating windows) into the same slot if empty on `primary`, else the lowest empty workspace on `primary`, recording `hostWorkspace` in `exiled` for replug restoration. While `screenAsleep || locked`, `rescan()` unconditionally preserves all managed windows and `appHidden`; while `miterHidden` (awake), already-managed windows whose hidden-state AX subrole transiently changed stay kept, and any `appHidden` app losing all tracked windows while alive is explicitly unhidden.
 - **Focus** = set `AXMain`, then `_SLPSSetFrontProcessWithOptions`
   (0x200 user-generated) + two `SLPSPostEventRecordTo` make-key records
   (their point is −1,000,000 in four doubles at 0x10-0x2F, as yabai writes
@@ -532,41 +541,30 @@ the next two points.
 
 ## Displays: per-display & shared workspaces
 
-`virtual_workspaces.mode = "per_display"` (the default since 0.2.3): every
-display has its own independent 1–10 workspaces, its own native menu bar
-workspace list (`NSStatusItemDelegate` replicants), and `Meta+Ctrl+Shift+1..0`
-sends a window directly to workspace 1–10 on the other display (`display =
-"next"`). `mode = "global"` (shared-pool mode) numbers workspaces once
-across displays so each workspace lives on one display at a time.
+Every display has its own independent 1–10 workspaces (`WorkspaceSet` per
+display), its own native menu bar workspace list (`NSStatusItemDelegate`
+replicants), and `Meta+Ctrl+Shift+1..0` sends a window directly to workspace
+1–10 on the other display (`display = "next"`). Legacy `virtual_workspaces.mode`
+and `multi_display = "group"|"underline"` keys are accepted silently for config
+compatibility.
 
-- The model didn't change shape: each display keeps its `WorkspaceSet`, and in
-  global mode a workspace number has windows on one display only.
-  `WorkspaceMap` (LayoutCore, unit-tested) decides where things go; moving a
-  workspace is `exchange` of its tree, focus memory and layout between two
-  sets, and `state.json` keeps its format (0.1.6 reads what this writes).
-- Invariants, shown in `ctl dump` (`workspaces:` line) when broken: every
-  display shows one workspace, no workspace is on two. They're restored after
-  any change (`fixWorkspaces`): at start (a per-display `state.json` with two
-  "1"s: the second display's are renumbered to free numbers, and saved places of
-  windows still to come follow, `startMoves`), on reload, on display changes,
-  and when a window arrives with an old place.
-- A workspace key goes to the display that has it (focus moves there); a free
-  one opens on the display in use, or the one `workspace_rules` pins it to
-  (`display`: builtin/left/right/top/bottom/name/UUID). With fewer workspaces
-  than displays the mode falls back to per display. Both `global` and
-  `per_display` support `swap_workspaces_with_display`, `move_workspace_to_display`,
-  and per-monitor cycling (`next_workspace_on_display` / `prev_workspace_on_display`).
-- **Native per-display menu bar items (`StatusBar.swift`)**: in `per_display`
-  mode (or `settings.ui.menu_bar.multi_display = "per_display"`) with 2+
-  displays, Miter implements AppKit's private `NSStatusItemDelegate`
-  (`createReplicantViewOfStatusItem:` / `statusItemContentViewsDidChange:`) on
-  its single `NSStatusItem`, returning a real `NSStatusBarButton` inside each
-  display's Apple-managed `NSStatusBarWindow` replicant (`_replicants`, keyed
-  by each replicant's `_displayIdentifier` UUID). Zero custom overlay windows:
-  Apple's own menu bar handles exact layout, height (`33 pt` notched vs `30 pt`
-  external), vertical centering, vibrancy, dark/light adaptation, notch
-  avoidance, Cmd-drag reordering, and fullscreen hiding while each display
-  shows only its own workspaces and clicking switches that specific display.
+- Moving or swapping a workspace between displays uses `WorkspaceSet.exchange`
+  of its tree, focus memory, and layout between two sets; `state.json` keeps
+  its format. Unplugging a display reconciles each occupied workspace intact
+  into the same index if free on `primary`, else the lowest empty workspace,
+  and restores them cleanly on replug (`exiled`).
+- **Native per-display menu bar items (`StatusBar.swift`)**: with 2+ displays
+  and `settings.ui.menu_bar.multi_display = "per_display"` (the default;
+  `"focused"` shows only the active display), Miter implements AppKit's private
+  `NSStatusItemDelegate` (`createReplicantViewOfStatusItem:` /
+  `statusItemContentViewsDidChange:`) on its single `NSStatusItem`, returning a
+  real `NSStatusBarButton` inside each display's Apple-managed
+  `NSStatusBarWindow` replicant (`_replicants`, keyed by each replicant's
+  `_displayIdentifier` UUID). Zero custom overlay windows: Apple's own menu bar
+  handles exact layout, height (`33 pt` notched vs `30 pt` external), vertical
+  centering, vibrancy, dark/light adaptation, notch avoidance, Cmd-drag
+  reordering, and fullscreen hiding while each display shows only its own
+  workspaces and clicking switches that specific display.
 - Focusing an empty display moves the pointer there and activates Finder; a
   hidden window taking focus then (Finder's) is ignored, so commands and new
   windows stay on that display. Clicking (or `focus_follows_mouse` onto) an
@@ -774,18 +772,16 @@ across displays so each workspace lives on one display at a time.
   every grace period, killed and started again, then unlocked. It can't
   lock the real screen. `fullscreenstartcheck.py` restarts Miter while a
   test window's fullscreen Space is showing.
-- Two displays: `globalcheck.py` (shared workspaces, a simulated unplug, a
-  restart) and `displaycheck.py` (per display) need exactly two, the second
-  on the right. Every other test runs with `mode = "per_display"`
-  (`TEST_SECTION_SETTINGS`), starts on the main display (`ctl display main`),
-  and the harness puts every display back on the workspace it showed before
-  handing back, and the window that was focused (`USER_SHOWING`: read from
-  the user's own Miter as a run stops it, applied once it runs again; it used
-  to come from the first test daemon, or nothing under suite.py, and the user
-  was left on workspace 1): a plain `workspace 1` at clean-up
-  acts on whichever display has focus, and with the user's window on the
-  external display that was the external one. Tests that read "the
-  workspace showing" take the main display's line of the dump, not the last.
+- Two displays: `displaycheck.py` needs exactly two, the second on the right.
+  Every other test starts on the main display (`ctl display main`), and the
+  harness puts every display back on the workspace it showed before handing back,
+  and the window that was focused (`USER_SHOWING`: read from the user's own
+  Miter as a run stops it, applied once it runs again; it used to come from the
+  first test daemon, or nothing under suite.py, and the user was left on
+  workspace 1): a plain `workspace 1` at clean-up acts on whichever display has
+  focus, and with the user's window on the external display that was the
+  external one. Tests that read "the workspace showing" take the main display's
+  line of the dump, not the last.
 - Tests use test windows only (`probes/helper`), on workspaces 6–10,
   never the user's windows; close them by id. They run Miter with a copy
   of the user's config (`daemon.test_config`), never writing the real one,

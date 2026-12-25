@@ -28,6 +28,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     let pid: pid_t
     let name: String
     let bundleID: String?
+    /// Cached `activationPolicy == .regular` at registration (avoids `launchservicesd` XPC on hot path).
+    var isRegular: Bool
     private let queue: DispatchQueue
     private let focusQueue: DispatchQueue
     private let axApp: AXUIElement
@@ -52,6 +54,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         pid = app.processIdentifier
         name = app.localizedName ?? "pid \(app.processIdentifier)"
         bundleID = app.bundleIdentifier
+        isRegular = app.activationPolicy == .regular
         queue = DispatchQueue(label: "ax.\(name)", qos: .userInteractive)
         focusQueue = DispatchQueue(label: "ax.\(name).focus", qos: .userInteractive)
         axApp = AXUIElementCreateApplication(pid)
@@ -367,12 +370,17 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     var onSettled: (@Sendable (WindowID, UInt64?) -> Void)?
     /// Optional diagnostic callback when `close(_:)` falls back or fails (verbose logging).
     var onCloseInfo: (@Sendable (WindowID, String) -> Void)?
+    /// Fired early (+25/+55/+90 ms after `AXCloseButton` press) as soon as `SLSWindowIsOrderedIn`
+    /// reports `false` (~17 µs, zero AX IPC) so `WindowManager` rescans before `AXUIElementDestroyed`
+    /// while still preserving native tab promotion.
+    var onCloseOrderedOut: (@Sendable (WindowID) -> Void)?
     /// Fired when a window we asked to close ordered itself off screen (`SLSWindowIsOrderedIn == false`)
     /// without destroying its window or firing `kAXUIElementDestroyed` (e.g. Mac Catalyst Clock).
     var onCloseGone: (@Sendable (WindowID) -> Void)?
     /// Above a terminal's cell snapping (the 4 px slack below). A window this little over
     /// is asked for less before it counts as a minimum.
     static let minSizeSlack = 24.0
+    private var closeOrderNotified: [WindowID: Int] = [:]   // queue-owned: closeGen already notified ordered-out
     private var offTarget: Set<WindowID> = []   // queue-owned: reported as resting off their frame
     private var lastSeen: [WindowID: Rect] = [:]   // queue-owned: each window's frame as last read
     private var unverified: Set<WindowID> = []     // queue-owned: last written as an animation step
@@ -531,109 +539,131 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             }
             return rank(a) < rank(b)
         }
-        if !work.isEmpty {
-            quietly { for (wid, rect, el, final, moveOnly, isPark, startGen) in work {
-                runPriority()
-                // Skip if urgent work (`park`/`unpark`/`close`/`forget`/`discover`) mutated or removed `wid`.
-                guard elements[wid] != nil, (generation[wid] ?? 0) == startGen else { continue }
-                let previous = lastApplied[wid]
-                if moveOnly {
-                    setPosition(el, rect)
-                    lastApplied[wid] = Rect(x: rect.x, y: rect.y,
-                                            width: previous?.width ?? rect.width,
-                                            height: previous?.height ?? rect.height)
-                    let g = (generation[wid] ?? 0) + 1
-                    generation[wid] = g
-                    if isPark {
-                        unverified.remove(wid)
-                    } else if final {
-                        finals.append((wid, rect, el, g, lastSeen[wid], false))
-                        unverified.remove(wid)
-                    } else {
-                        // Keep unverified so the final resting frame still verifies landing & minSizes.
-                        unverified.insert(wid)
+        // Pre-filter already-parked `isPark` windows via SkyLight (~12 µs) BEFORE entering `quietly`
+        // so we never wake an App-Napped app with an `AXEnhancedUserInterface` read when nothing needs moving.
+        var toRun: [(WindowID, Rect, AXUIElement, Bool, Bool, Bool, Int)] = []
+        toRun.reserveCapacity(work.count)
+        for item in work {
+            let (wid, rect, _, _, moveOnly, isPark, _) = item
+            if moveOnly, isPark, let b = SkyLight.bounds(wid),
+               abs(b.minX - rect.x) <= 2 && abs(b.minY - rect.y) <= 2 {
+                let prev = lastApplied[wid]
+                lastApplied[wid] = Rect(x: rect.x, y: rect.y,
+                                        width: prev?.width ?? b.width,
+                                        height: prev?.height ?? b.height)
+                generation[wid] = (generation[wid] ?? 0) + 1
+                unverified.remove(wid)
+                continue
+            }
+            toRun.append(item)
+        }
+        if !toRun.isEmpty {
+            func applyBody() {
+                for (wid, rect, el, final, moveOnly, isPark, startGen) in toRun {
+                    runPriority()
+                    // Skip if urgent work (`park`/`unpark`/`close`/`forget`/`discover`) mutated or removed `wid`.
+                    guard elements[wid] != nil, (generation[wid] ?? 0) == startGen else { continue }
+                    let previous = lastApplied[wid]
+                    if moveOnly {
+                        setPosition(el, rect)
+                        lastApplied[wid] = Rect(x: rect.x, y: rect.y,
+                                                width: previous?.width ?? rect.width,
+                                                height: previous?.height ?? rect.height)
+                        let g = (generation[wid] ?? 0) + 1
+                        generation[wid] = g
+                        if isPark {
+                            unverified.remove(wid)
+                        } else if final {
+                            finals.append((wid, rect, el, g, lastSeen[wid], false))
+                            unverified.remove(wid)
+                        } else {
+                            // Keep unverified so the final resting frame still verifies landing & minSizes.
+                            unverified.insert(wid)
+                        }
+                        continue
                     }
-                    continue
-                }
-                let cur = previous ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
-                let matchesSnapped: Bool = {
-                    guard let cur, let snap = snappedSize[wid] else { return false }
-                    return abs(snap.asked.width - rect.width) <= 0.5 && abs(snap.asked.height - rect.height) <= 0.5
-                        && abs(cur.width - snap.actual.width) <= 1.0 && abs(cur.height - snap.actual.height) <= 1.0
-                }()
-                if previous == nil, let cur,
-                   (!AppWorker.differ(cur, rect, by: 0.5)
-                    || (matchesSnapped && abs(cur.x - rect.x) <= 1.0 && abs(cur.y - rect.y) <= 1.0)) {
-                    // Already resting at the exact (or verified cell-snapped) target frame.
-                    let verifiedAt = nowNS()
+                    let cur = previous ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+                    let matchesSnapped: Bool = {
+                        guard let cur, let snap = snappedSize[wid] else { return false }
+                        return abs(snap.asked.width - rect.width) <= 0.5 && abs(snap.asked.height - rect.height) <= 0.5
+                            && abs(cur.width - snap.actual.width) <= 1.0 && abs(cur.height - snap.actual.height) <= 1.0
+                    }()
+                    if previous == nil, let cur,
+                       (!AppWorker.differ(cur, rect, by: 0.5)
+                        || (matchesSnapped && abs(cur.x - rect.x) <= 1.0 && abs(cur.y - rect.y) <= 1.0)) {
+                        // Already resting at the exact (or verified cell-snapped) target frame.
+                        let verifiedAt = nowNS()
+                        lastApplied[wid] = rect
+                        let g = (generation[wid] ?? 0) + 1
+                        generation[wid] = g
+                        lastSeen[wid] = cur
+                        if final { landedGen[wid] = g; noteLanding(wid, rect, cur); onSettled?(wid, verifiedAt); unverified.remove(wid) }
+                        continue
+                    }
+                    let srcDisp = cur.flatMap { AppWorker.displayInfo(for: $0) }
+                    let dstDisp = AppWorker.displayInfo(for: rect)
+                    let crossingDisplays = srcDisp != nil && dstDisp != nil && srcDisp!.index != dstDisp!.index
+                    if crossingDisplays { snappedSize[wid] = nil }
+                    let sizeChanged = matchesSnapped ? false
+                        : (cur.map { abs($0.width - rect.width) > 0.5 || abs($0.height - rect.height) > 0.5 } ?? true)
+                    let posChanged = cur.map { abs($0.x - rect.x) > 0.5 || abs($0.y - rect.y) > 0.5 } ?? true
+                    if !sizeChanged {
+                        if posChanged { setPosition(el, rect) }
+                    } else if crossingDisplays {
+                        let shrinkingBoth = cur.map { rect.width <= $0.width + 0.5 && rect.height <= $0.height + 0.5 } ?? false
+                        if shrinkingBoth {
+                            // Moving from a larger display to a smaller tile: shrink BEFORE crossing so
+                            // AppKit's `constrainFrameRect:` never clamps the oversized window on arrival
+                            // (single-frame atomic teleport, zero double Chromium resize).
+                            timedSetSize(el, rect)
+                            if posChanged { setPosition(el, rect) }
+                        } else {
+                            // Growing onto a larger display: move onto the destination display first, then size.
+                            if posChanged { setPosition(el, rect) }
+                            timedSetSize(el, rect)
+                        }
+                        // Synchronous AX frame check (~0.15 ms, zero WindowServer async lag): AppKit/Chromium
+                        // frequently clamps the first cross-display `setPosition` (when old width overhangs
+                        // `dst.maxX`) and/or clamps the first `setSize` to the old display's height (e.g. 1079
+                        // instead of 1646). Heal position FIRST (so unclamped target origin is active), then
+                        // heal size immediately so there is zero 25–150 ms half-height stall.
+                        if let actual = frame(of: el) {
+                            let posClamped = abs(actual.x - rect.x) > 2 || abs(actual.y - rect.y) > 2
+                            let sizeClamped = abs(actual.width - rect.width) > 4 || abs(actual.height - rect.height) > 4
+                            if posClamped { setPosition(el, rect) }
+                            if sizeClamped {
+                                timedSetSize(el, rect)
+                                if let after = frame(of: el),
+                                   abs(after.x - rect.x) > 2 || abs(after.y - rect.y) > 2 {
+                                    setPosition(el, rect)
+                                }
+                            }
+                        } else if let cur, let dst = dstDisp?.bounds,
+                                  rect.x + cur.width > dst.maxX + 1 || rect.y + cur.height > dst.maxY + 1 {
+                            setPosition(el, rect)
+                        }
+                    } else {
+                        let shrinking = cur.map { rect.width <= $0.width && rect.height <= $0.height } ?? false
+                        let fitsHere = cur.map { AppWorker.fitsOnScreen(x: $0.x, y: $0.y, width: rect.width, height: rect.height) } ?? false
+                        if shrinking || fitsHere {
+                            // Size before move: keeps edge-overhanging shrinks from clamping and leaves
+                            // only a 0.36 ms gap between size and origin commits.
+                            timedSetSize(el, rect)
+                            if posChanged { setPosition(el, rect) }
+                        } else {
+                            // Otherwise position first (if it changes), then size.
+                            if posChanged { setPosition(el, rect) }
+                            timedSetSize(el, rect)
+                        }
+                    }
                     lastApplied[wid] = rect
                     let g = (generation[wid] ?? 0) + 1
                     generation[wid] = g
-                    lastSeen[wid] = cur
-                    if final { landedGen[wid] = g; noteLanding(wid, rect, cur); onSettled?(wid, verifiedAt); unverified.remove(wid) }
-                    continue
+                    if final { finals.append((wid, rect, el, g, lastSeen[wid], crossingDisplays)); unverified.remove(wid) } else { unverified.insert(wid) }
                 }
-                let srcDisp = cur.flatMap { AppWorker.displayInfo(for: $0) }
-                let dstDisp = AppWorker.displayInfo(for: rect)
-                let crossingDisplays = srcDisp != nil && dstDisp != nil && srcDisp!.index != dstDisp!.index
-                if crossingDisplays { snappedSize[wid] = nil }
-                let sizeChanged = matchesSnapped ? false
-                    : (cur.map { abs($0.width - rect.width) > 0.5 || abs($0.height - rect.height) > 0.5 } ?? true)
-                let posChanged = cur.map { abs($0.x - rect.x) > 0.5 || abs($0.y - rect.y) > 0.5 } ?? true
-                if !sizeChanged {
-                    if posChanged { setPosition(el, rect) }
-                } else if crossingDisplays {
-                    let shrinkingBoth = cur.map { rect.width <= $0.width + 0.5 && rect.height <= $0.height + 0.5 } ?? false
-                    if shrinkingBoth {
-                        // Moving from a larger display to a smaller tile: shrink BEFORE crossing so
-                        // AppKit's `constrainFrameRect:` never clamps the oversized window on arrival
-                        // (single-frame atomic teleport, zero double Chromium resize).
-                        timedSetSize(el, rect)
-                        if posChanged { setPosition(el, rect) }
-                    } else {
-                        // Growing onto a larger display: move onto the destination display first, then size.
-                        if posChanged { setPosition(el, rect) }
-                        timedSetSize(el, rect)
-                    }
-                    // Synchronous AX frame check (~0.15 ms, zero WindowServer async lag): AppKit/Chromium
-                    // frequently clamps the first cross-display `setPosition` (when old width overhangs
-                    // `dst.maxX`) and/or clamps the first `setSize` to the old display's height (e.g. 1079
-                    // instead of 1646). Heal position FIRST (so unclamped target origin is active), then
-                    // heal size immediately so there is zero 25–150 ms half-height stall.
-                    if let actual = frame(of: el) {
-                        let posClamped = abs(actual.x - rect.x) > 2 || abs(actual.y - rect.y) > 2
-                        let sizeClamped = abs(actual.width - rect.width) > 4 || abs(actual.height - rect.height) > 4
-                        if posClamped { setPosition(el, rect) }
-                        if sizeClamped {
-                            timedSetSize(el, rect)
-                            if let after = frame(of: el),
-                               abs(after.x - rect.x) > 2 || abs(after.y - rect.y) > 2 {
-                                setPosition(el, rect)
-                            }
-                        }
-                    } else if let cur, let dst = dstDisp?.bounds,
-                              rect.x + cur.width > dst.maxX + 1 || rect.y + cur.height > dst.maxY + 1 {
-                        setPosition(el, rect)
-                    }
-                } else {
-                    let shrinking = cur.map { rect.width <= $0.width && rect.height <= $0.height } ?? false
-                    let fitsHere = cur.map { AppWorker.fitsOnScreen(x: $0.x, y: $0.y, width: rect.width, height: rect.height) } ?? false
-                    if shrinking || fitsHere {
-                        // Size before move: keeps edge-overhanging shrinks from clamping and leaves
-                        // only a 0.36 ms gap between size and origin commits.
-                        timedSetSize(el, rect)
-                        if posChanged { setPosition(el, rect) }
-                    } else {
-                        // Otherwise position first (if it changes), then size.
-                        if posChanged { setPosition(el, rect) }
-                        timedSetSize(el, rect)
-                    }
-                }
-                lastApplied[wid] = rect
-                let g = (generation[wid] ?? 0) + 1
-                generation[wid] = g
-                if final { finals.append((wid, rect, el, g, lastSeen[wid], crossingDisplays)); unverified.remove(wid) } else { unverified.insert(wid) }
-            } }
+            }
+            // Parking-only moves never animate under `AXEnhancedUserInterface`: skip the extra EUI AX round-trip.
+            if toRun.allSatisfy({ $0.5 }) { applyBody() } else { quietly(applyBody) }
             stepsSinceFinal += 1
         }
         let steps = stepsSinceFinal
@@ -689,7 +719,11 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     }
                 }
                 let axReadAt = nowNS()
-                guard var actual = frame(of: el) else { continue }
+                guard var actual = frame(of: el)
+                    ?? SkyLight.bounds(wid).map({ Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }) else {
+                    onSettled?(wid, nil)
+                    continue
+                }
                 // Cross-display async screen-change clamp (e.g. Chromium clamping height to source
                 // display until `NSWindowDidChangeScreenNotification` finishes): heal immediately
                 // at +25 ms instead of waiting 125 ms more for the +150 ms retry.
@@ -733,7 +767,11 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         queue.asyncAfter(deadline: .now() + 0.15) { [self] in
             for (wid, rect, el, g, _, _) in settled where generation[wid] == g && landedGen[wid] != g {
                 let readAt = nowNS()
-                guard let actual = frame(of: el) else { continue }
+                guard let actual = frame(of: el)
+                    ?? SkyLight.bounds(wid).map({ Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }) else {
+                    onSettled?(wid, nil)
+                    continue
+                }
                 lastSeen[wid] = actual
                 // 4 px slack: terminals snap to whole cells.
                 guard AppWorker.differ(actual, rect, by: 4) else { noteLanding(wid, rect, actual); onSettled?(wid, readAt); continue }
@@ -749,7 +787,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 let wider = actual.width > rect.width + AppWorker.minSizeSlack
                 let taller = actual.height > rect.height + AppWorker.minSizeSlack
                 queue.asyncAfter(deadline: .now() + 0.3) { [self] in
-                    guard generation[wid] == g, let now = frame(of: el) else { return }
+                    guard generation[wid] == g else { return }
+                    guard let now = frame(of: el)
+                        ?? SkyLight.bounds(wid).map({ Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }) else {
+                        onSettled?(wid, nil)
+                        return
+                    }
                     lastSeen[wid] = now
                     noteLanding(wid, rect, now)
                     // Still bigger after the second try: that's its minimum.
@@ -803,11 +846,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             onSettled?(wid, readAt)
             return
         }
-        guard let before else { return }
-        if abs(now.width - before.width) <= 0.5 && abs(now.height - before.height) <= 0.5 {
-            // Window sat motionless (`now == first`) at its exact pre-tile size (e.g. Electron
-            // overwrote our pre-show `prePlace` when calling `show()`): re-apply immediately at
-            // +55 ms instead of waiting another 95 ms for the +150 ms retry.
+        let wrongOrigin = abs(now.x - rect.x) > 4 || abs(now.y - rect.y) > 4
+        let sameAsBefore = before.map { abs(now.width - $0.width) <= 0.5 && abs(now.height - $0.height) <= 0.5 } ?? false
+        if sameAsBefore || (before == nil && wrongOrigin) {
+            // Window sat motionless (`now == first`) at its pre-tile size (e.g. Electron overwrote
+            // pre-show `prePlace`) or at a stale origin after unhide/wake: re-apply immediately at
+            // +55 ms instead of waiting for the +150 ms retry (or a 1 s self-resize fallback).
             if AppWorker.differ(now, rect, by: 4) {
                 quietly {
                     if rect.width <= now.width && rect.height <= now.height {
@@ -821,6 +865,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             }
             return
         }
+        guard before != nil else { return }
         noteLanding(wid, rect, now)
         guard onMinSize != nil else { return }
         var w = now.width > rect.width + 4 ? now.width : nil
@@ -1128,6 +1173,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             lastApplied[wid] = nil
             snappedSize[wid] = nil
             generation[wid] = (generation[wid] ?? 0) + 1
+            closeOrderNotified[wid] = nil
             landedGen[wid] = nil
             offTarget.remove(wid)
             lastSeen[wid] = nil
@@ -1144,11 +1190,21 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     // MARK: Focus / actions
 
     /// Make `wid` key (AXMain, then make-key; see CLAUDE.md). `afterFrames`: run
-    /// after the frames already queued, else ahead of them.
-    func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false, done: (@MainActor @Sendable () -> Void)? = nil) {
+    /// after the frames already queued, else ahead of them. `epoch`: when set, skips
+    /// superseded focus requests so rapid focus cycling or outgoing workspace hides
+    /// never execute stale `_SLPSSetFrontProcessWithOptions` / `makeKey` calls.
+    func focus(_ wid: WindowID, raise: Bool, afterFrames: Bool = false, epoch: UInt64? = nil, done: (@MainActor @Sendable () -> Void)? = nil) {
         let work = { [self] in
+            if let epoch, !WindowManager.appSwitch.isCurrentFocusEpoch(epoch) {
+                if let done { DispatchQueue.main.async { done() } }
+                return
+            }
             // AXMain first: make-key alone doesn't switch between one app's windows.
             if let el = elements[wid] { AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue) }
+            if let epoch, !WindowManager.appSwitch.isCurrentFocusEpoch(epoch) {
+                if let done { DispatchQueue.main.async { done() } }
+                return
+            }
             SkyLight.makeKeyWindow(pid: pid, wid: wid)
             if raise, let el = elements[wid] { AXUIElementPerformAction(el, kAXRaiseAction as CFString) }
             if let done { DispatchQueue.main.async { done() } }
@@ -1193,11 +1249,13 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 ok = AXUIElementPerformAction(cached, kAXPressAction as CFString) == .success
             }
             if !ok {
-                if let el = findMenuItem(menu: menu, item: item) {
+                let lookup = findMenuItem(menu: menu, item: item)
+                if let el = lookup.element {
                     menuItems[key] = el
                     lock.lock(); missingMenuItems.remove(key); lock.unlock()
                     ok = AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
-                } else {
+                } else if lookup.menuBarReady {
+                    // Only negative-cache when the app's menu bar is actually populated (never during cold launch).
                     lock.lock(); missingMenuItems.insert(key); lock.unlock()
                 }
             }
@@ -1207,7 +1265,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         if afterFrames { self.afterFrames(work) } else { urgent(work) }
     }
 
-    private func findMenuItem(menu: String, item: String) -> AXUIElement? {
+    private func findMenuItem(menu: String, item: String) -> (element: AXUIElement?, menuBarReady: Bool) {
         func children(_ el: AXUIElement) -> [AXUIElement] {
             var v: CFTypeRef?
             guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &v) == .success else { return [] }
@@ -1215,10 +1273,13 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
         var bar: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &bar) == .success,
-              let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
-        guard let barItem = children(bar as! AXUIElement).first(where: { string($0, kAXTitleAttribute) == menu }),
-              let menuEl = children(barItem).first else { return nil }
-        return children(menuEl).first { string($0, kAXTitleAttribute) == item }
+              let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return (nil, false) }
+        let topMenus = children(bar as! AXUIElement)
+        let ready = topMenus.count >= 2
+        guard let barItem = topMenus.first(where: { string($0, kAXTitleAttribute) == menu }),
+              let menuEl = children(barItem).first else { return (nil, ready) }
+        let found = children(menuEl).first { string($0, kAXTitleAttribute) == item }
+        return (found, ready)
     }
 
     private var parkedFrom: [WindowID: Rect] = [:]   // queue-owned: frames before parking
@@ -1327,6 +1388,17 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 onCloseInfo?(wid, "\(res.detail); fallback: \(menuDetail)")
                 return
             }
+            // Early `SLSWindowIsOrderedIn` (~17 µs, zero AX IPC) polls catch windows that order out
+            // before `kAXUIElementDestroyed` / `804` arrives, triggering an 8 ms rescan (safe for tabs).
+            for delay in [0.025, 0.055, 0.090] {
+                queue.asyncAfter(deadline: .now() + delay) { [self] in
+                    guard closeOrderNotified[wid] != closeGen, generation[wid] == closeGen, elements[wid] != nil else { return }
+                    if SkyLight.isOrderedIn(wid) == false {
+                        closeOrderNotified[wid] = closeGen
+                        onCloseOrderedOut?(wid)
+                    }
+                }
+            }
             // Verify via `SLSWindowIsOrderedIn` (17 µs) 120 ms later:
             // - If ordered out (`false`), notify WindowManager immediately so `orderOut:` / Mac Catalyst
             //   apps (e.g. Clock) that neither destroy the window nor emit `kAXUIElementDestroyed`
@@ -1357,7 +1429,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             ("File", "Close Window"), ("File", "Close"), ("Window", "Close Window"), ("Window", "Close"),
         ]
         for (menu, item) in candidates {
-            if let mel = findMenuItem(menu: menu, item: item),
+            if let mel = findMenuItem(menu: menu, item: item).element,
                bool(mel, kAXEnabledAttribute) != false,
                AXUIElementPerformAction(mel, kAXPressAction as CFString) == .success {
                 return "closed via \(menu) › \(item)"

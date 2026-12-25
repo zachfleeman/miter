@@ -1,9 +1,9 @@
 """Runs the end-to-end tests: one line per test, with its time.
 
-    python3 probes/suite.py [quick|full|<test> ...] [--mode global|per_display]
+    python3 probes/suite.py [quick|full|<test> ...]
 
-quick: the everyday set (layout, borders, focus, closing, floating, sleep, settings; shared
-workspaces too with two displays). full: every test (releases). Builds once; stops the user's
+quick: the everyday set (layout, borders, focus, closing, floating, sleep, settings; two-display
+check too with two displays). full: every test (releases). Builds once; stops the user's
 Miter once and puts it back once at the end (each test's own clean-up only stops its test copy);
 keeps the display awake while it runs; stops at a locked or sleeping screen; checks at the end
 that the user's windows are where they were. Tests that need two displays run only with two;
@@ -15,8 +15,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import daemon
 
-QUICK = ["regress", "bordercheck", "compositorcheck", "closecheck", "floatcheck", "sleepcheck", "settingscheck", "globalcheck"]
-TWO_DISPLAYS = {"globalcheck", "displaycheck"}
+QUICK = ["regress", "bordercheck", "compositorcheck", "closecheck", "floatcheck", "sleepcheck", "settingscheck", "displaycheck"]
+TWO_DISPLAYS = {"displaycheck"}
 BY_HAND = {"dropcheck"}
 
 def all_tests():
@@ -34,9 +34,6 @@ def hidden(r):
 
 def main():
     args = sys.argv[1:]
-    mode = None
-    if "--mode" in args:
-        i = args.index("--mode"); mode = args[i + 1]; del args[i:i + 2]
     tests = QUICK if not args or args == ["quick"] else all_tests() if args == ["full"] else args
     two = len(daemon.wmtool("displays").splitlines()) == 2
     skipped = [t for t in tests if t in TWO_DISPLAYS and not two]
@@ -49,7 +46,6 @@ def main():
     daemon.build()
     print(f"built in {time.time() - t0:.0f} s; {len(tests)} test(s)" + (f", skipped (one display): {', '.join(skipped)}" if skipped else ""), flush=True)
     env = dict(os.environ, MITER_PREBUILT="1", MITER_SUITE="1")
-    if mode: env["MITER_TEST_MODE"] = mode
     failed, passed = [], 0
     try:
         for t in tests:
