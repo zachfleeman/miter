@@ -70,14 +70,36 @@ try:
         split_ok = wait(lambda: b in onscreen() and a in onscreen() and onscreen()[a] != before[a], 2)
         check("split-workspace app: active window stays visible while sibling parks at corner",
               bool(split_ok), f"A={onscreen().get(a)} B={onscreen().get(b)}")
-        # Switching to empty WS 7 makes both A and B off-workspace -> entire app hides cleanly!
+        # Switching to empty WS 7 keeps split-workspace apps corner-parked (AppKit's unhide() runs
+        # constrainFrameRect: on overhanging corner-parked siblings, ripping them back onto screen).
+        # Switching 7 -> 8 must NEVER flash hidden sibling B full-screen on screen!
+        b_full = onscreen().get(b)
+        daemon.ctl("workspace", 7)
+        both_parked = wait(lambda: a in onscreen() and b in onscreen()
+                           and onscreen()[a] != before[a] and onscreen()[b] != b_full, 2)
+        check("split-workspace app stays corner-parked when all its workspaces hide (avoids AppKit unhide flash)",
+              bool(both_parked), f"A={onscreen().get(a)} B={onscreen().get(b)}")
+        # Return to WS 8 and sample rapidly to prove hidden sibling B NEVER flashes at its old full tile.
+        daemon.ctl("workspace", 8)
+        b_flashed = None
+        end_sample = time.time() + 0.35
+        while time.time() < end_sample:
+            bf = onscreen().get(b)
+            if bf is not None and b_full is not None and abs(bf[0] - b_full[0]) < 100 and abs(bf[1] - b_full[1]) < 100:
+                b_flashed = bf
+                break
+            time.sleep(0.005)
+        check("switch back to split app: hidden sibling stays parked (zero full-screen flash)",
+              b_flashed is None and wait(lambda: a in onscreen() and onscreen()[a][0] < 100, 2),
+              f"B_full={b_full} flashed={b_flashed} A={onscreen().get(a)} B={onscreen().get(b)}")
+        # Consolidating A and B back onto WS 9 re-enables clean zero-sliver app hiding!
+        daemon.ctl("focus", a); time.sleep(0.25); daemon.ctl("move", 9)
+        wait(lambda: a in onscreen() and b in onscreen() and onscreen()[a][0] < 2000 and onscreen()[b][0] < 2000, 2)
         daemon.ctl("workspace", 7)
         all_off = wait(lambda: a not in onscreen() and b not in onscreen(), 2)
-        check("all windows of split app now off-workspace: app hides cleanly with zero sliver",
+        check("consolidated back onto one workspace: app resumes zero-sliver app hiding",
               bool(all_off), f"onscreen: A={a in onscreen()} B={b in onscreen()}")
-        # Return A and B together on WS 9 before continuing.
-        daemon.ctl("workspace", 8); wait(lambda: a in onscreen(), 2)
-        daemon.ctl("focus", a); time.sleep(0.25); daemon.ctl("move", 9)
+        daemon.ctl("workspace", 9)
         wait(lambda: a in onscreen() and b in onscreen(), 2)
         time.sleep(0.5)
         before = onscreen()

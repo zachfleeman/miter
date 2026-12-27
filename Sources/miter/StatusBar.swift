@@ -78,8 +78,6 @@ final class StatusBar: NSObject {
     private var renderedByDisplay: [UInt32: RenderedGroup] = [:]
     private var renderedByUUID: [String: RenderedGroup] = [:]
     private var fallbackRendered: RenderedGroup?
-    /// Last-applied group per replicant button identity so unchanged displays skip backing-store flushes.
-    private var lastAppliedButton: [ObjectIdentifier: NSAttributedString] = [:]
     private var windowObservers: [NSObjectProtocol] = []
     private var observedStatusWindow: NSWindow?
     private var screenObserver: NSObjectProtocol?
@@ -191,6 +189,7 @@ final class StatusBar: NSObject {
         let menu = NSMenu()
         if on {
             menu.addItem(withTitle: "Settings…", action: #selector(settings), keyEquivalent: ",").target = self
+            menu.addItem(withTitle: "About & Updates…", action: #selector(about), keyEquivalent: "").target = self
             menu.addItem(withTitle: "Open Config File", action: #selector(openConfig), keyEquivalent: "").target = self
             menu.addItem(withTitle: "Reload Config", action: #selector(reload), keyEquivalent: "").target = self
             menu.addItem(withTitle: "Retile", action: #selector(retile), keyEquivalent: "").target = self
@@ -210,7 +209,6 @@ final class StatusBar: NSObject {
             renderedByDisplay.removeAll()
             renderedByUUID.removeAll()
             fallbackRendered = nil
-            lastAppliedButton.removeAll()
             syncReplicantViews()
         }
         menu.addItem(.separator())
@@ -312,9 +310,7 @@ final class StatusBar: NSObject {
     }
 
     private func applyTitle(_ title: NSAttributedString, to button: NSStatusBarButton) {
-        let key = ObjectIdentifier(button)
-        if let prev = lastAppliedButton[key], prev.isEqual(to: title), button.image == nil { return }
-        lastAppliedButton[key] = title
+        if button.image == nil, button.attributedTitle.isEqual(to: title) { return }
         button.image = nil
         button.imagePosition = .noImage
         button.attributedTitle = title
@@ -325,7 +321,6 @@ final class StatusBar: NSObject {
     private func syncReplicantViews() {
         observeStatusWindowIfNeeded()
         if !tiling {
-            lastAppliedButton.removeAll()
             for rep in StatusBar.replicants(of: item) {
                 guard let btn = StatusBar.replicantButton(of: rep) else { continue }
                 btn.image = StatusBar.glyph
@@ -378,6 +373,10 @@ final class StatusBar: NSObject {
 
     @objc private func reload() { manager.run(.reload) }
     @objc private func settings() { manager.run(.openSettings) }
+    @objc private func about() {
+        SettingsWindow.shared.show(config: manager.config, pane: .about)
+        SettingsWindow.shared.model.checkForUpdates()
+    }
     @objc private func openConfig() { SettingsWindow.openInEditor(manager.config.file) }
     @objc private func retile() { manager.run(.retile) }
 

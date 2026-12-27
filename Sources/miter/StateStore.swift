@@ -8,6 +8,8 @@ struct SavedState: Codable, Sendable {
     var boot: Int = SavedState.currentBoot
     var windows: [String: Place] = [:]
     var active: [String: Int] = [:]          // display id → active workspace
+    /// Display id → persistent display UUID at save time (remaps across port swaps / re-enumeration).
+    var displayUUIDs: [String: String]? = nil
     /// Each display's workspaces: split shapes, stacks, layout mode.
     var layouts: [String: [SavedWorkspace]]? = nil
     /// Learned minimum sizes (see WindowManager.learnMinSize).

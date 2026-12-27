@@ -63,6 +63,8 @@ def expect_focus(allowed, step):
 ds = displays()
 if len(ds) != 2: sys.exit(f"needs exactly two displays, found {ds}")
 d1, d2 = sorted(ds)
+d1_idx = 0 if d1 == ds[0] else 1
+d2_idx = 1 - d1_idx
 user_before = frames()
 
 daemon.stop()
@@ -79,7 +81,7 @@ def helper(n, at, tag):
     return ids
 
 def display2_to_test_ws():
-    ctl("display", 1); time.sleep(0.3); ctl("workspace", 8); time.sleep(0.4)
+    ctl("display", d2_idx); time.sleep(0.3); ctl("workspace", 8); time.sleep(0.4)
 
 ids = []
 try:
@@ -217,6 +219,17 @@ try:
     fr = frames()
     check("per_display replug: display 2's windows return to display 2",
           all(inside(fr[w], d2) for w in (a, b, c)), f"A {fr.get(a)} B {fr.get(b)}")
+    # Floating an exiled window before replug keeps it floating without corrupting display 2's tile tree.
+    ctl("simulate-display-off", two_id); time.sleep(3.5)
+    ctl("focus", a); time.sleep(0.3); ctl("float"); time.sleep(0.5)
+    ctl("simulate-display-on", two_id); time.sleep(3.5)
+    d_replug = dump()
+    a_floating_back = re.search(rf"floating:.*{a}\b.*on {two_id}", d_replug) is not None
+    a_not_in_tiles = re.search(rf"(?m)^  {a} helper ", d_replug) is None
+    check("exiled window floated before replug stays floating (not duplicated in tile tree)",
+          a_floating_back and a_not_in_tiles and inside(frames()[a], d2),
+          f"floating={a_floating_back} not_tiled={a_not_in_tiles} frame={frames().get(a)}")
+    ctl("focus", a); time.sleep(0.3); ctl("float"); time.sleep(0.5)
     ctl("display", "left"); time.sleep(0.3); ctl("workspace", 9); time.sleep(0.6)
 
     # Focus follows mouse across displays
@@ -236,9 +249,10 @@ finally:
     time.sleep(0.8)
     for cmd in helpers: open(cmd, "a").write("stop\n")
     time.sleep(0.8)
-    ctl("display", "main"); time.sleep(0.3)
+    ctl("display", d1_idx); time.sleep(0.3)
     ctl("workspace", globals().get("start1", "1")); time.sleep(0.5)
-    ctl("display", 1); time.sleep(0.3); ctl("workspace", globals().get("start2", "1")); time.sleep(0.5)
+    ctl("display", d2_idx); time.sleep(0.3)
+    ctl("workspace", globals().get("start2", "1")); time.sleep(0.5)
     ctl("display", "main"); time.sleep(0.3)
     ctl("ffm", "on")
     daemon.restore_user_daemon()

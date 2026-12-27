@@ -108,13 +108,18 @@ extension WindowManager {
 
     /// Live frame of `wid` for border placement, focus glide, and pointer warp:
     /// tiles use `restingFrame` / `shown`; floating windows prefer `BorderFollower.bounds`
-    /// (`cid2`, ~20 µs, always reflects external moves/resizes) over stale `shown`.
+    /// (`cid2`, ~20 µs, always reflects external moves/resizes) unless the window is still
+    /// landing from a corner-unpark / scratchpad move (avoids border/cursor corner flash).
     func liveBorderFrame(of wid: WindowID) -> CGRect? {
         if let rest = restingFrame(wid) { return rest.cg }
         if windows[wid]?.floating == true {
-            return BorderFollower.shared.bounds(wid)
-                ?? BorderFollower.shared.cachedFloatingFrame(wid)
-                ?? shown[wid]?.cg
+            if isLanding(wid), let s = shown[wid] { return s.cg }
+            if let b = BorderFollower.shared.bounds(wid) {
+                let parked = windows[wid].flatMap { m in displays.first(where: { $0.id == m.display }) }
+                    .map { WindowManager.isCornerParked(b, on: $0, all: displays) } ?? false
+                if !parked { return b }
+            }
+            return shown[wid]?.cg ?? BorderFollower.shared.cachedFloatingFrame(wid) ?? BorderFollower.shared.bounds(wid)
         }
         return shown[wid]?.cg ?? BorderFollower.shared.cachedFloatingFrame(wid) ?? BorderFollower.shared.bounds(wid)
     }
@@ -190,6 +195,7 @@ extension WindowManager {
     func focus(_ target: WindowID, afterFrames: Bool = false, afterSwitch: Bool = false, glideBorder: Bool = true) {
         let prev = focused
         let prevFrame = borderGlide?.rect.current.cg ?? border?.placedFrame ?? borderDrawnAt
+        if borderPendingUnhide != nil && borderPendingUnhide != target { borderPendingUnhide = nil }
         let epoch = WindowManager.appSwitch.nextFocusEpoch()
         focused = target
         if glideBorder {

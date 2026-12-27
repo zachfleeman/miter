@@ -190,23 +190,34 @@ extension WindowManager {
             : NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).first
         let isRunning = runningApp != nil
         reserveSlot(for: target.bundleID, timeout: isRunning ? 1.5 : 6)
+        if let running = runningApp {
+            appSuppressFollowUntil[running.processIdentifier] = max(appSuppressFollowUntil[running.processIdentifier] ?? 0, nowNS() + 800_000_000)
+        }
         if let running = runningApp, let worker = runningWorker ?? workers[running.processIdentifier] {
             let wasHidden = appHidden.contains(running.processIdentifier)
-            if wasHidden {
-                unhideApp(running.processIdentifier, parkHidden: true)
-            }
-            if worker.hasKnownMissingMenuItem(menu: menu, item: item) {
-                log("  \(menu) › \(item) not in \(worker.name) (cached); opening the app")
-                NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
-            } else {
-                worker.pressMenuItem(menu: menu, item: item, afterFrames: wasHidden) { [weak self] ok, ns in
-                    if ok {
-                        self?.log(String(format: "  pressed %@ › %@ in %@ (%.1f ms)", menu, item, worker.name, Double(ns) / 1e6))
-                    } else {
-                        self?.log("  \(menu) › \(item) not found in \(worker.name); opening the app")
-                        NSWorkspace.shared.openApplication(at: target.url, configuration: .init())
+            let url = target.url
+            let trigger: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                if worker.hasKnownMissingMenuItem(menu: menu, item: item) {
+                    self.log("  \(menu) › \(item) not in \(worker.name) (cached); opening the app")
+                    NSWorkspace.shared.openApplication(at: url, configuration: .init())
+                } else {
+                    worker.pressMenuItem(menu: menu, item: item, afterFrames: wasHidden) { [weak self] ok, ns in
+                        if ok {
+                            self?.log(String(format: "  pressed %@ › %@ in %@ (%.1f ms)", menu, item, worker.name, Double(ns) / 1e6))
+                        } else {
+                            self?.log("  \(menu) › \(item) not found in \(worker.name); opening the app")
+                            NSWorkspace.shared.openApplication(at: url, configuration: .init())
+                        }
                     }
                 }
+            }
+            if wasHidden {
+                WindowManager.appSwitch.beginBatch()
+                unhideApp(running.processIdentifier, parkHidden: true, onReady: trigger)
+                WindowManager.appSwitch.commitBatch()
+            } else {
+                trigger()
             }
             what = "new window: \(worker.name)"
         } else {
@@ -252,7 +263,8 @@ extension WindowManager {
     /// entry edge; otherwise its remembered window, or the display itself if empty (pointer warps
     /// there so commands and new windows go there).
     @discardableResult
-    func focusDisplayContent(_ d: CGDirectDisplayID, prefer: WindowID? = nil, edgeFrom dir: Direction? = nil) -> String {
+    func focusDisplayContent(_ d: CGDirectDisplayID, prefer: WindowID? = nil, edgeFrom dir: Direction? = nil,
+                             afterFrames: Bool = false, afterSwitch: Bool = false) -> String {
         guard let set = spaces[d], let disp = displays.first(where: { $0.id == d }) else { return "(gone)" }
         let here = { (w: WindowID) -> Bool in self.windows[w].map { $0.display == d && $0.workspace == set.active } ?? false }
         let floatingHere = windows.first { $0.value.display == d && $0.value.workspace == set.active && $0.value.floating }?.key
@@ -270,14 +282,13 @@ extension WindowManager {
             ?? edgePick
             ?? set.lastFocused[set.active].flatMap({ here($0) ? $0 : nil })
             ?? set.activeTree.windowIDs.first ?? floatingHere {
-            focus(w)
+            focus(w, afterFrames: afterFrames, afterSwitch: afterSwitch)
             return "→ \(w) \(name(w))"
         }
         focused = nil
         focusedDisplay = d
         suppressFollowUntil = nowNS() + 400_000_000
-        CGWarpMouseCursorPosition(CGPoint(x: disp.visible.midX, y: disp.visible.midY))
-        CGAssociateMouseAndMouseCursorPosition(1)
+        WindowManager.warpCursor(to: CGPoint(x: disp.visible.midX, y: disp.visible.midY))
         focusDesktop()
         refreshBar()
         return "(empty)"
@@ -313,8 +324,15 @@ extension WindowManager {
         guard let r = liveBorderFrame(of: f).map({ Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }) else { return }
         suppressFollowUntil = max(suppressFollowUntil, nowNS() + 250_000_000)
         mouseRejected = nil
-        CGWarpMouseCursorPosition(CGPoint(x: r.midX, y: r.midY))
-        CGAssociateMouseAndMouseCursorPosition(1)
+        WindowManager.warpCursor(to: CGPoint(x: r.midX, y: r.midY))
+    }
+
+    nonisolated private static let warpQueue = DispatchQueue(label: "miter.cursor-warp", qos: .userInteractive)
+    nonisolated static func warpCursor(to point: CGPoint) {
+        warpQueue.async {
+            CGWarpMouseCursorPosition(point)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
     }
 
 
@@ -401,9 +419,15 @@ extension WindowManager {
             return what
         }
         if scratchVisible {
+            WindowManager.appSwitch.beginBatch()
+            defer { WindowManager.appSwitch.commitBatch() }
             let now = nowNS()
+            var unhidScratch = Set<pid_t>()
             for wid in scratch {
-                if let m = windows[wid], appHidden.contains(m.pid) { unhideApp(m.pid, parkHidden: true) }
+                if let m = windows[wid], appHidden.contains(m.pid) || appHideLate.contains(m.pid) {
+                    unhideApp(m.pid, parkHidden: true)
+                    unhidScratch.insert(m.pid)
+                }
             }
             // Centred over the current workspace, cascading.
             for (i, wid) in scratch.enumerated() {
@@ -415,16 +439,40 @@ extension WindowManager {
                              width: w, height: h).rounded
                 revealFromSpace(wid)
                 shown[wid] = r
+                landingSince[wid] = now
+                BorderFollower.shared.seedFloatingFrame(wid, r.cg)
                 workers[m.pid]?.invalidate(wid)
                 workers[m.pid]?.submit([(wid, r)], final: true)
             }
             if hidesInSpace { flushSpaces() }
-            if let last = scratch.last { focus(last) }
+            if let last = scratch.last {
+                let wasUnhid = windows[last].map { unhidScratch.contains($0.pid) } ?? false
+                if usesAppHiding, let lm = windows[last] {
+                    WindowManager.appSwitch.activate(pid: lm.pid, wid: CGWindowID(last))
+                }
+                focus(last, afterFrames: true, afterSwitch: wasUnhid)
+            }
         } else {
+            WindowManager.appSwitch.beginBatch()
             focusBack()
             for wid in scratch { hide(wid) }
             if hidesInSpace { flushSpaces() }
-            updateCovers()
+            applyCovers(hideRemoved: false)
+            let hidingApps = scratch.contains { wid in windows[wid].map { appHidden.contains($0.pid) } == true }
+            if hidingApps {
+                coverClearGen &+= 1
+                let gen = coverClearGen
+                WindowManager.appSwitch.afterSwitch { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self, self.coverClearGen == gen else { return }
+                        self.coverClearGen = 0
+                        self.applyCovers(hideRemoved: true)
+                    }
+                }
+            } else {
+                updateCovers()
+            }
+            WindowManager.appSwitch.commitBatch()
         }
         syncCompositorSpaces()
         what = "scratchpad \(scratchVisible ? "shown" : "hidden")"
@@ -438,6 +486,8 @@ extension WindowManager {
         config = Config.load(path: config.file, fallbackMod: fallbackMod)
         configStamp = Config.stamp(config.file)
         resolvedApps = [:]
+        newWindowMenus = [:]
+        hasUnresolvedNewWindowSpec = false
         warmResolvedApps()
         if (old.border, old.borderWidth, old.borderRadius, old.borderAngle, old.borderGlowRadius, old.borderGlowOpacity)
             != (config.border, config.borderWidth, config.borderRadius, config.borderAngle, config.borderGlowRadius, config.borderGlowOpacity)
@@ -1017,15 +1067,24 @@ extension WindowManager {
     /// so the first press of any app-launch hotkey hits `resolvedApps` in 0 µs instead of stalling
     /// `@MainActor` for 7–10 ms.
     func warmResolvedApps() {
-        var specs = Set<String>()
+        var specs: [String: (menu: String, item: String)] = [:]
         for b in config.bindings {
-            if case .newWindow(let spec, _, _) = b.command,
-               !spec.contains("/"), !spec.contains(".."), resolvedApps[spec] == nil {
-                specs.insert(spec)
+            if case .newWindow(let spec, let menu, let item) = b.command,
+               !spec.contains("/"), !spec.contains("..") {
+                if spec.contains(".") {
+                    newWindowMenus[spec] = (menu, item)
+                }
+                if let hit = resolvedApps[spec] {
+                    newWindowMenus[hit.bundleID] = (menu, item)
+                } else {
+                    specs[spec] = (menu, item)
+                }
             }
         }
-        guard !specs.isEmpty else { return }
-        let list = Array(specs)
+        guard !specs.isEmpty else { hasUnresolvedNewWindowSpec = false; return }
+        hasUnresolvedNewWindowSpec = specs.keys.contains { !$0.contains(".") }
+        let list = Array(specs.keys)
+        let menuBySpec = specs
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let ws = NSWorkspace.shared
             var resolved: [String: (url: URL, bundleID: String)] = [:]
@@ -1043,11 +1102,14 @@ extension WindowManager {
                     resolved[spec] = (url, bid)
                 }
             }
-            guard !resolved.isEmpty else { return }
             let found = resolved
             DispatchQueue.main.async {
                 guard let self else { return }
-                for (k, v) in found where self.resolvedApps[k] == nil { self.resolvedApps[k] = v }
+                self.hasUnresolvedNewWindowSpec = false
+                for (k, v) in found {
+                    if self.resolvedApps[k] == nil { self.resolvedApps[k] = v }
+                    if let menu = menuBySpec[k] { self.newWindowMenus[v.bundleID] = menu }
+                }
             }
         }
     }

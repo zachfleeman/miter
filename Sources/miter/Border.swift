@@ -454,14 +454,18 @@ final class GPUBorderSurface: @unchecked Sendable {
         }
         placeToken &+= 1
         let prevSpace = currentSpace
-        if moveSpace != 0 { currentSpace = moveSpace }
         liveFrame = outer.insetBy(dx: outerPad, dy: outerPad)
         os_unfair_lock_unlock(&stateLock)
         currentOrigin = outer.origin
         currentSize = outer.size
         let id = self.wid, corner = currentCorner
         autoreleasepool {
-            if moveSpace != 0 { RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace) }
+            if moveSpace != 0 {
+                RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace)
+                os_unfair_lock_lock(&stateLock)
+                if !closed, currentSpace == prevSpace { currentSpace = moveSpace }
+                os_unfair_lock_unlock(&stateLock)
+            }
             if sizeChanged {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -531,14 +535,18 @@ final class GPUBorderSurface: @unchecked Sendable {
         placeToken &+= 1
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
         let prevSpace = currentSpace
-        if moveSpace != 0 { currentSpace = moveSpace }
         liveFrame = outer.insetBy(dx: outerPad, dy: outerPad)
         os_unfair_lock_unlock(&stateLock)
         currentOrigin = outer.origin
         currentSize = outer.size
         let id = wid, corner = currentCorner
         autoreleasepool {
-            if moveSpace != 0 { RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace) }
+            if moveSpace != 0 {
+                RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace)
+                os_unfair_lock_lock(&stateLock)
+                if !closed, currentSpace == prevSpace { currentSpace = moveSpace }
+                os_unfair_lock_unlock(&stateLock)
+            }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             let local = CGRect(origin: .zero, size: outer.size)
@@ -568,7 +576,6 @@ final class GPUBorderSurface: @unchecked Sendable {
         liveFrame = nil
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
         let prevSpace = currentSpace
-        if moveSpace != 0 { currentSpace = moveSpace }
         os_unfair_lock_unlock(&stateLock)
         let needShape = abs(outer.width - currentSize.width) > 0.05 || abs(outer.height - currentSize.height) > 0.05
         let needOrigin = abs(outer.origin.x - currentOrigin.x) > 0.05 || abs(outer.origin.y - currentOrigin.y) > 0.05
@@ -584,7 +591,12 @@ final class GPUBorderSurface: @unchecked Sendable {
         let id = wid
 
         autoreleasepool {
-            if moveSpace != 0 { RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace) }
+            if moveSpace != 0 {
+                RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace)
+                os_unfair_lock_lock(&stateLock)
+                if !closed, currentSpace == prevSpace { currentSpace = moveSpace }
+                os_unfair_lock_unlock(&stateLock)
+            }
             if needLayers {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -633,7 +645,6 @@ final class GPUBorderSurface: @unchecked Sendable {
         guard !closed else { os_unfair_lock_unlock(&stateLock); return }
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
         let prevSpace = currentSpace
-        if moveSpace != 0 { currentSpace = moveSpace }
         os_unfair_lock_unlock(&stateLock)
         let levelChanged = level != currentLevel
         currentLevel = level
@@ -641,7 +652,12 @@ final class GPUBorderSurface: @unchecked Sendable {
         let bw = bridgedWindow
 
         autoreleasepool {
-            if moveSpace != 0 { RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace) }
+            if moveSpace != 0 {
+                RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace)
+                os_unfair_lock_lock(&stateLock)
+                if !closed, currentSpace == prevSpace { currentSpace = moveSpace }
+                os_unfair_lock_unlock(&stateLock)
+            }
             if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
                 _ = RawWindowAPI.txnLevel?(txn, id, level)
                 _ = RawWindowAPI.txnOrder?(txn, id, 1, target)

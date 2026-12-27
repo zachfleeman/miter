@@ -88,7 +88,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 }
 
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case general, appearance, layout, workspaces, keys, rules, file
+    case general, appearance, layout, workspaces, keys, rules, file, about
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -99,6 +99,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .keys: "Keyboard Shortcuts"
         case .rules: "App Rules"
         case .file: "Config File"
+        case .about: "About"
         }
     }
     var symbol: String {
@@ -110,6 +111,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .keys: "command"
         case .rules: "list.bullet.rectangle.fill"
         case .file: "doc.text.fill"
+        case .about: "info.circle.fill"
         }
     }
     var tint: Color {
@@ -121,8 +123,25 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .keys: .indigo
         case .rules: .green
         case .file: .brown
+        case .about: .teal
         }
     }
+}
+
+struct ReleaseInfo: Sendable, Equatable {
+    let version: String
+    let tag: String
+    let url: URL
+    let notes: String?
+    let publishedAt: String?
+}
+
+enum UpdateState: Equatable {
+    case idle
+    case checking
+    case upToDate(latest: String, checkedAt: Date)
+    case updateAvailable(ReleaseInfo)
+    case failed(String)
 }
 
 @MainActor
@@ -140,7 +159,93 @@ final class SettingsModel: ObservableObject {
     @Published var editingRule: RuleDraft?
     /// Colors picked but not yet written.
     @Published var draftColors: [HexColor]?
+    @Published private(set) var updateState: UpdateState = .idle
+    private var updateTask: Task<Void, Never>?
     private var pending: DispatchWorkItem?
+
+    static let repoSlug = "zachfleeman/miter"
+    static let repoURL = URL(string: "https://github.com/zachfleeman/miter")!
+    static let releasesURL = URL(string: "https://github.com/zachfleeman/miter/releases")!
+    static let homebrewUpgradeCommand = "brew upgrade --cask zachfleeman/miter/miter"
+
+    static var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+    }
+    static var appBuild: String? {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+    }
+    static var bundleID: String {
+        Bundle.main.bundleIdentifier ?? "dev.miter"
+    }
+    static var isHomebrewInstall: Bool {
+        Bundle.main.bundlePath == "/Applications/Miter.app"
+            && (FileManager.default.fileExists(atPath: "/opt/homebrew/Caskroom/miter")
+                || FileManager.default.fileExists(atPath: "/usr/local/Caskroom/miter"))
+    }
+    static var architecture: String {
+        #if arch(arm64)
+        return "Apple Silicon (arm64)"
+        #elseif arch(x86_64)
+        return "Intel (x86_64)"
+        #else
+        return "Unknown"
+        #endif
+    }
+
+    private struct GitHubRelease: Decodable, Sendable {
+        let tag_name: String
+        let html_url: String
+        let body: String?
+        let published_at: String?
+    }
+
+    func checkForUpdates() {
+        updateTask?.cancel()
+        updateState = .checking
+        let current = Self.appVersion
+        updateTask = Task { [weak self] in
+            var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(Self.repoSlug)/releases/latest")!)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.timeoutInterval = 10
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("Miter/\(current)", forHTTPHeaderField: "User-Agent")
+            do {
+                let (data, response) = try await URLSession.shared.data(for: req)
+                guard !Task.isCancelled else { return }
+                if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                    let msg = http.statusCode == 403
+                        ? "GitHub API rate limit reached. Try again in a few minutes."
+                        : "Update server returned HTTP \(http.statusCode)."
+                    self?.updateState = .failed(msg)
+                    return
+                }
+                let rel = try JSONDecoder().decode(GitHubRelease.self, from: data)
+                let latest = AppVersion.normalized(rel.tag_name)
+                let url = URL(string: rel.html_url).flatMap {
+                    $0.scheme == "https" && $0.host == "github.com" && $0.path.hasPrefix("/\(Self.repoSlug)/") ? $0 : nil
+                } ?? Self.releasesURL
+                let published: String? = rel.published_at.flatMap { iso in
+                    let parser = ISO8601DateFormatter()
+                    guard let date = parser.date(from: iso) else { return nil }
+                    return date.formatted(date: .abbreviated, time: .omitted)
+                }
+                let trimmedNotes = rel.body?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let notes = trimmedNotes.flatMap { $0.isEmpty ? nil : $0 }
+                if AppVersion.isNewer(latest, than: current) {
+                    self?.updateState = .updateAvailable(ReleaseInfo(
+                        version: latest, tag: rel.tag_name, url: url, notes: notes, publishedAt: published
+                    ))
+                } else {
+                    self?.updateState = .upToDate(latest: latest, checkedAt: Date())
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.updateState = .failed("Couldn't reach GitHub Releases (\(error.localizedDescription)).")
+            }
+        }
+    }
 
     var activePreset: KeyPreset? { KeyPreset.detect(from: config.rawKeys) }
 
@@ -361,6 +466,7 @@ private struct SettingsView: View {
         case .keys: KeysPane(model: model)
         case .rules: RulesPane(model: model)
         case .file: FilePane(model: model)
+        case .about: AboutPane(model: model)
         }
     }
 }
@@ -1337,6 +1443,190 @@ private struct FilePane: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct AboutPane: View {
+    @ObservedObject var model: SettingsModel
+    @State private var copiedBrew = false
+    @State private var copiedDiag = false
+
+    private var versionLabel: String {
+        let v = SettingsModel.appVersion
+        if let b = SettingsModel.appBuild, !b.isEmpty { return "Version \(v) (build \(b))" }
+        return "Version \(v)"
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 14) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 56, height: 56)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("Miter").font(.title2.weight(.semibold))
+                            if SettingsModel.bundleID.hasSuffix(".dev") {
+                                Text("Dev")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Capsule().fill(.orange.opacity(0.2)))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        Text(versionLabel).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                        Text("Fast native tiling window manager for macOS").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section("Updates") {
+                switch model.updateState {
+                case .idle:
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Check GitHub Releases for a newer version.")
+                            Text("Miter only checks when you click the button; no background network requests.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Check for Updates") { model.checkForUpdates() }
+                    }
+                case .checking:
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("Checking GitHub Releases…").foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                case .upToDate(let latest, let checkedAt):
+                    HStack {
+                        if AppVersion(SettingsModel.appVersion) == nil {
+                            Label("Development build (latest release: v\(latest))", systemImage: "info.circle.fill")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Label("Miter \(SettingsModel.appVersion) is up to date", systemImage: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                                Text("Checked \(checkedAt.formatted(date: .omitted, time: .shortened))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button("Check Again") { model.checkForUpdates() }
+                    }
+                case .updateAvailable(let rel):
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Label("Miter \(rel.version) is available", systemImage: "arrow.down.circle.fill")
+                                    .foregroundStyle(.tint).font(.headline)
+                                if let pub = rel.publishedAt {
+                                    Text("Released \(pub) · currently running \(SettingsModel.appVersion)")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Button("Download Release…") { NSWorkspace.shared.open(rel.url) }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        if let notes = rel.notes {
+                            ScrollView {
+                                Text(notes)
+                                    .font(.caption.monospaced())
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                    .padding(8)
+                            }
+                            .frame(maxHeight: 130)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.quaternary.opacity(0.5)))
+                        }
+                        HStack {
+                            Button(copiedBrew ? "Copied!" : "Copy Homebrew Upgrade") {
+                                copy(SettingsModel.homebrewUpgradeCommand)
+                                copiedBrew = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedBrew = false }
+                            }
+                            Spacer()
+                            Button("Check Again") { model.checkForUpdates() }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                case .failed(let message):
+                    HStack {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange).font(.callout)
+                        Spacer()
+                        Button("Try Again") { model.checkForUpdates() }
+                    }
+                }
+
+                LabeledContent(SettingsModel.isHomebrewInstall ? "Homebrew upgrade" : "Homebrew") {
+                    HStack(spacing: 8) {
+                        Text(SettingsModel.homebrewUpgradeCommand)
+                            .font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                        Button(copiedBrew ? "Copied" : "Copy") {
+                            copy(SettingsModel.homebrewUpgradeCommand)
+                            copiedBrew = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedBrew = false }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Section("Installation & Diagnostics") {
+                LabeledContent("Application") {
+                    HStack(spacing: 8) {
+                        Text((Bundle.main.bundlePath as NSString).abbreviatingWithTildeInPath)
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Button("Reveal") {
+                            NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                LabeledContent("System") {
+                    Text("macOS \(ProcessInfo.processInfo.operatingSystemVersionString) · \(SettingsModel.architecture)")
+                        .foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                LabeledContent("Log file") {
+                    HStack(spacing: 8) {
+                        Text((Service.logPath as NSString).abbreviatingWithTildeInPath)
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Button("Open") {
+                            let url = URL(fileURLWithPath: Service.logPath)
+                            if FileManager.default.fileExists(atPath: Service.logPath) {
+                                NSWorkspace.shared.open(url)
+                            } else {
+                                NSWorkspace.shared.activateFileViewerSelecting([url.deletingLastPathComponent()])
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                HStack {
+                    Button(copiedDiag ? "Diagnostics Copied" : "Copy Diagnostics") {
+                        copy(manager.doctor())
+                        copiedDiag = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedDiag = false }
+                    }
+                    Spacer()
+                    Button("Release Notes…") { NSWorkspace.shared.open(SettingsModel.releasesURL) }
+                    Button("GitHub…") { NSWorkspace.shared.open(SettingsModel.repoURL) }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func copy(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
     }
 }
 

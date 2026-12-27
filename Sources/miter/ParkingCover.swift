@@ -7,111 +7,157 @@ import LayoutCore
 @MainActor
 final class ParkingCovers {
     nonisolated static let stripWidth: Double = 2
-    nonisolated static let stripHeight: Double = 34
+    /// Default height covers standard macOS titlebars (32 px), Chromium/Electron (40 px), and Finder (52 px)
+    /// without bouncing cover height across workspace switches.
+    nonisolated static let stripHeight: Double = 56
+    nonisolated static let maxStripHeight: Double = 120
 
     private var covers: [CGDirectDisplayID: NSWindow] = [:]
-    private var painted: [CGDirectDisplayID: String] = [:]   // url + corner per display
-    private var paintPending: Set<CGDirectDisplayID> = []
+    private var painted: [CGDirectDisplayID: String] = [:]   // url + corner + size per display
+    private var paintGen: [CGDirectDisplayID: UInt64] = [:]
+    private var heights: [CGDirectDisplayID: Double] = [:]
     /// What the last update saw; an unchanged one is skipped (workspace switches mostly).
     private var lastLayout: String?
-    private var lastParked: Set<CGDirectDisplayID> = []
+    private var lastParked: [CGDirectDisplayID: Double] = [:]
 
     /// Build each display's cover ahead of time and render its strip in the background.
-    func prepare(displays: [Display], leftCorner: @escaping (Display) -> Bool) {
+    func prepare(displays: [Display], heights: [CGDirectDisplayID: Double] = [:], leftCorner: @escaping (Display) -> Bool) {
         for d in displays {
             let left = leftCorner(d)
+            let h = min(Self.maxStripHeight, max(Self.stripHeight, heights[d.id] ?? self.heights[d.id] ?? Self.stripHeight))
+            self.heights[d.id] = h
             if covers[d.id] == nil {
                 let w = makeWindow()
                 w.alphaValue = 0
                 covers[d.id] = w
                 w.orderFrontRegardless()
             }
-            if let w = covers[d.id] { place(w, d, left: left) }
+            if let w = covers[d.id] { place(w, d, left: left, height: h) }
         }
     }
 
-    /// Fade covers in on displays in `parked`, out elsewhere (alpha only, no ordering).
+    /// Fade covers in on displays in `parked` (with per-display required heights), out elsewhere.
+    /// `hideRemoved = false` turns newly needed covers ON immediately before an unhide without
+    /// hiding outgoing covers prematurely (those clear in `afterSwitch` once app-hide finishes).
     /// Lazily skips wallpaper lookups completely when nothing is parked (zero startup/idle XPC).
-    func update(displays: [Display], parked: Set<CGDirectDisplayID>, leftCorner: @escaping (Display) -> Bool) {
-        if parked.isEmpty {
-            if !lastParked.isEmpty {
-                for id in lastParked { covers[id]?.alphaValue = 0 }
-                lastParked = []
+    func update(displays: [Display], parked: [CGDirectDisplayID: Double],
+                hideRemoved: Bool = true, leftCorner: @escaping (Display) -> Bool) {
+        let normalized: [CGDirectDisplayID: Double] = parked.mapValues {
+            min(Self.maxStripHeight, max(Self.stripHeight, ceil($0)))
+        }
+        if normalized.isEmpty {
+            if hideRemoved && !lastParked.isEmpty {
+                for id in lastParked.keys { covers[id]?.alphaValue = 0 }
+                lastParked = [:]
             }
             for (id, w) in covers where !displays.contains(where: { $0.id == id }) {
                 w.orderOut(nil)
                 covers[id] = nil
                 painted[id] = nil
+                paintGen[id] = nil
+                heights[id] = nil
             }
             return
         }
         let layout = displays.map { "\($0.id) \($0.frame)" }.joined(separator: ";")
-        let missingCover = parked.contains { covers[$0] == nil }
-        if layout != lastLayout || missingCover {
-            prepare(displays: displays, leftCorner: leftCorner)
-            lastLayout = layout
-            lastParked = []
-            for d in displays { covers[d.id]?.alphaValue = parked.contains(d.id) ? 1 : 0 }
-        } else {
-            for d in displays where parked.contains(d.id) != lastParked.contains(d.id) {
-                covers[d.id]?.alphaValue = parked.contains(d.id) ? 1 : 0
+        let layoutChanged = layout != lastLayout
+        if layoutChanged { heights.removeAll() }
+        let missingCover = normalized.keys.contains { covers[$0] == nil }
+        // Only grow cover height monotonically within a display layout so switching between
+        // taller/shorter titlebar clamps never triggers `NSWindow.setFrame` + wallpaper repaint stalls.
+        var effective = normalized
+        var heightGrew = false
+        for (id, h) in normalized {
+            let cur = heights[id] ?? Self.stripHeight
+            if h > cur + 0.5 {
+                heightGrew = true
+            } else {
+                effective[id] = cur
             }
         }
-        lastParked = parked
+        if layoutChanged || missingCover || heightGrew {
+            prepare(displays: displays, heights: effective, leftCorner: leftCorner)
+            lastLayout = layout
+            for d in displays {
+                if normalized[d.id] != nil {
+                    covers[d.id]?.alphaValue = 1
+                } else if hideRemoved {
+                    covers[d.id]?.alphaValue = 0
+                }
+            }
+        } else {
+            for d in displays {
+                let want = normalized[d.id] != nil
+                let had = lastParked[d.id] != nil
+                if want && !had {
+                    covers[d.id]?.alphaValue = 1
+                } else if !want && had && hideRemoved {
+                    covers[d.id]?.alphaValue = 0
+                }
+            }
+        }
+        if hideRemoved {
+            lastParked = normalized
+        } else {
+            for (id, h) in normalized { lastParked[id] = h }
+        }
         for (id, w) in covers where !displays.contains(where: { $0.id == id }) {
             w.orderOut(nil)
             covers[id] = nil
             painted[id] = nil
+            paintGen[id] = nil
+            heights[id] = nil
         }
     }
 
-    func hideAll() { covers.values.forEach { $0.alphaValue = 0 } }
-
-    private func stripRect(_ d: Display, left: Bool) -> Rect {
-        Rect(x: left ? d.frame.x : d.frame.maxX - Self.stripWidth, y: d.frame.maxY - Self.stripHeight,
-             width: Self.stripWidth, height: Self.stripHeight)
+    func hideAll() {
+        covers.values.forEach { $0.alphaValue = 0 }
+        lastParked = [:]
     }
 
-    private func place(_ w: NSWindow, _ d: Display, left: Bool) {
-        let frame = appKitRect(stripRect(d, left: left))
+    private func stripRect(_ d: Display, left: Bool, height: Double) -> Rect {
+        Rect(x: left ? d.frame.x : d.frame.maxX - Self.stripWidth, y: d.frame.maxY - height,
+             width: Self.stripWidth, height: height)
+    }
+
+    private func place(_ w: NSWindow, _ d: Display, left: Bool, height: Double) {
+        let frame = appKitRect(stripRect(d, left: left, height: height))
         if w.frame != frame { w.setFrame(frame, display: false) }
-        // Defer WallpaperAgent XPC (`desktopImageURL` / `desktopImageOptions`, 15-24 ms cold)
-        // off the hot path so unhiding or switching workspaces never stalls the main thread.
-        guard paintPending.insert(d.id).inserted else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self else { return }
-            self.paintPending.remove(d.id)
-            self.paintWallpaper(d, left: left)
-        }
+        // Paint immediately off `@MainActor` (zero main-thread stall, zero 120 ms solid-black bar flash).
+        paintWallpaper(d, left: left, height: height)
     }
 
     private struct SendableScreen: @unchecked Sendable { let value: NSScreen }
 
-    private func paintWallpaper(_ d: Display, left: Bool) {
+    private func paintWallpaper(_ d: Display, left: Bool, height: Double) {
         guard covers[d.id] != nil,
               let screen = NSScreen.screens.first(where: {
                   ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.id
               }) else { return }
         let scale = screen.backingScaleFactor
-        let strip = stripRect(d, left: left)
+        let strip = stripRect(d, left: left, height: height)
         let display = d.frame
         let id = d.id
         let previousKey = painted[id]
+        paintGen[id] = (paintGen[id] ?? 0) &+ 1
+        let gen = paintGen[id]!
         let box = SendableScreen(value: screen)
         // Run WallpaperAgent XPC (`desktopImageURL` / `desktopImageOptions`) and thumbnail decoding
         // completely off `@MainActor` so a cold WallpaperAgent wake never stalls input or switches.
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let url = NSWorkspace.shared.desktopImageURL(for: box.value) else { return }
             let opts = NSWorkspace.shared.desktopImageOptions(for: box.value) ?? [:]
+            let fillColor = (opts[.fillColor] as? NSColor)?.usingColorSpace(.sRGB)?.cgColor
+                ?? CGColor(gray: 0, alpha: 1)
             let layout = WallpaperLayout(
                 scaling: (opts[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) },
                 clip: (opts[.allowClipping] as? NSNumber)?.boolValue ?? true,
-                fill: (opts[.fillColor] as? NSColor)?.cgColor ?? NSColor.black.cgColor)
-            let key = "\(url.path)|\(left)|\(Int(display.width))x\(Int(display.height))@\(scale)|\(layout.scaling?.rawValue ?? 0)|\(layout.clip)"
+                fill: fillColor)
+            let key = "\(url.path)|\(left)|\(Int(display.width))x\(Int(display.height))x\(Int(height))@\(scale)|\(layout.scaling?.rawValue ?? 0)|\(layout.clip)"
             guard previousKey != key else { return }
             let image = ParkingCovers.renderStrip(url: url, layout: layout, display: display, strip: strip, scale: scale)
             DispatchQueue.main.async {
-                guard let self, let cover = self.covers[id] else { return }
+                guard let self, self.paintGen[id] == gen, let cover = self.covers[id] else { return }
                 self.painted[id] = key
                 cover.contentView?.layer?.contents = image
             }

@@ -230,3 +230,20 @@ private func value(_ text: String, _ section: String, _ key: String) throws -> T
     #expect(try value(added, "virtual_workspaces", "mode") == .string("per_display"))
     #expect(try value(added, "keys", "Meta + W") == .string("close_window"))
 }
+
+@Test func appVersionComparison() {
+    #expect(AppVersion.isNewer("0.3.3", than: "0.3.2"))
+    #expect(AppVersion.isNewer("v0.10.0", than: "0.9.9"))
+    #expect(AppVersion.isNewer("1.0.0", than: "v0.99.99"))
+    #expect(!AppVersion.isNewer("v0.3.2", than: "0.3.2"))
+    #expect(!AppVersion.isNewer("0.3.1", than: "0.3.2"))
+    #expect(AppVersion.isNewer("0.3.3", than: "0.3.3-rc1"))
+    #expect(!AppVersion.isNewer("0.3.3-rc1", than: "0.3.3"))
+    #expect(AppVersion.isNewer("0.3.3-rc2", than: "0.3.3-rc1"))
+    #expect(!AppVersion.isNewer("0.3.3", than: "dev"))
+    #expect(AppVersion("0.3.2") == AppVersion("v0.3.2+build42"))
+    #expect(AppVersion("0.3") == AppVersion("0.3.0"))
+    #expect(AppVersion("dev") == nil)
+    #expect(AppVersion("0.3.2-") == nil)
+    #expect(AppVersion.normalized("  v0.3.3 \n") == "0.3.3")
+}

@@ -103,7 +103,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// and (only when tracked windows went unlisted) the off-main existing-window set.
     /// `launching`: uses a short 40 ms AX timeout so cold-launching apps never wedge `worker.queue`
     /// for 250 ms right as their first window maps onto screen.
-    func discover(launching: Bool = false,
+    func discover(launching: Bool = false, preserveHidden: Bool = false,
                   _ done: @escaping @MainActor ([DiscoveredWindow]?, WindowID?, Bool, [WindowID: String], Set<WindowID>, [WindowID: pid_t], Set<WindowID>?) -> Void) {
         urgent { [self] in
             if launching { AXUIElementSetMessagingTimeout(axApp, 0.04) }
@@ -270,8 +270,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     }
                 }
                 // Keep `elements[gone]` when the element is still valid and not explicitly skipped
-                // (e.g. hidden workspace / transient AX glitch) so `rescan`'s `keep` preserves AX handles.
-                guard closed || skipped[gone] != nil else { hadUnlisted = true; continue }
+                // (or when the app is Miter-hidden/asleep and only transiently changed subrole —
+                // `rescan`'s `skippedKept` keeps those windows managed, so dropping their AX handle
+                // would leave zombie windows that cannot be parked, tiled, focused, or closed).
+                let transientHiddenSkip = preserveHidden && !closed
+                    && (skipped[gone].map { !$0.hasSuffix(" fullscreen") } ?? false)
+                guard closed || (skipped[gone] != nil && !transientHiddenSkip) else { hadUnlisted = true; continue }
                 if let el = elements.removeValue(forKey: gone) { elementToWid[el] = nil }
                 lastApplied[gone] = nil
                 snappedSize[gone] = nil
@@ -291,8 +295,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             let front = SkyLight.isFrontProcess(pid)
             let onScreenMap = WindowManager.onScreenWindows()
             // Only pay for `existingWindowIDs()` off-main when this app might have unlisted windows
-            // (including app-hidden windows whose AX list came back empty).
-            let needExisting = hadUnlisted || (found.isEmpty && !launching)
+            // (including app-hidden windows whose AX list came back empty or transiently skipped).
+            let needExisting = hadUnlisted || (preserveHidden && !skipped.isEmpty) || (found.isEmpty && !launching)
             let existingIDs: Set<WindowID>? = needExisting ? WindowManager.existingWindowIDs() : nil
             DispatchQueue.main.async { done(found, focused, front, skipped, stuck, onScreenMap, existingIDs) }
         }
@@ -459,6 +463,23 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         return displays.contains { $0.contains(r) }
     }
 
+    /// True when `b` is already tucked into the bottom corner near `targetY` with at most
+    /// `ParkingCovers.stripWidth` horizontally visible on ANY active display (handles both
+    /// cell-snapped left-corner clamping and refuses to skip exposed min-size windows).
+    private static func isAlreadyCornerParked(_ b: CGRect, targetY: Double) -> Bool {
+        guard b.minY >= targetY - ParkingCovers.maxStripHeight, b.minY <= targetY + 2 else { return false }
+        let displays = displayBounds()
+        guard !displays.isEmpty else { return false }
+        var maxVisW = 0.0
+        for d in displays {
+            let visH = min(b.maxY, d.maxY) - max(b.minY, d.minY)
+            guard visH > 0 else { continue }
+            let visW = max(0, min(b.maxX, d.maxX) - max(b.minX, d.minX))
+            if visW > maxVisW { maxVisW = visW }
+        }
+        return maxVisW > 0 && maxVisW <= ParkingCovers.stripWidth
+    }
+
     /// Request frames. Only `final` (resting) frames are verified and retried.
     /// `onDone(ns, steps)` runs on this queue after the drain that applies them.
     func submit(_ batch: [(WindowID, Rect)], final: Bool, moveOnly: Bool = false, isPark: Bool = false,
@@ -546,7 +567,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         for item in work {
             let (wid, rect, _, _, moveOnly, isPark, _) = item
             if moveOnly, isPark, let b = SkyLight.bounds(wid),
-               abs(b.minX - rect.x) <= 2 && abs(b.minY - rect.y) <= 2 {
+               AppWorker.isAlreadyCornerParked(b, targetY: rect.y) {
                 let prev = lastApplied[wid]
                 lastApplied[wid] = Rect(x: rect.x, y: rect.y,
                                         width: prev?.width ?? b.width,
@@ -1092,14 +1113,11 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     if !sizeChanged {
                         if posChanged { setPosition(el, target) }
                     } else if crossing {
-                        let shrinkingBoth = target.width <= frame.width + 0.5 && target.height <= frame.height + 0.5
-                        if shrinkingBoth {
-                            timedSetSize(el, target)
-                            if posChanged { setPosition(el, target) }
-                        } else {
-                            if posChanged { setPosition(el, target) }
-                            timedSetSize(el, target)
-                        }
+                        // A brand-new window that spawned on the wrong display leaves it FIRST
+                        // (`0.3 ms` move) instead of visibly shrinking on the wrong monitor for
+                        // 30–60 ms before jumping across displays.
+                        if posChanged { setPosition(el, target) }
+                        timedSetSize(el, target)
                         if let actual = self.frame(of: el) {
                             let posClamped = abs(actual.x - target.x) > 2 || abs(actual.y - target.y) > 2
                             let sizeClamped = abs(actual.width - target.width) > 4 || abs(actual.height - target.height) > 4
@@ -1266,19 +1284,24 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     }
 
     private func findMenuItem(menu: String, item: String) -> (element: AXUIElement?, menuBarReady: Bool) {
-        func children(_ el: AXUIElement) -> [AXUIElement] {
+        func children(_ el: AXUIElement) -> [AXUIElement]? {
             var v: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &v) == .success else { return [] }
+            let err = AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &v)
+            guard err == .success else { return nil }
             return v as? [AXUIElement] ?? []
         }
         var bar: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &bar) == .success,
               let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return (nil, false) }
-        let topMenus = children(bar as! AXUIElement)
-        let ready = topMenus.count >= 2
-        guard let barItem = topMenus.first(where: { string($0, kAXTitleAttribute) == menu }),
-              let menuEl = children(barItem).first else { return (nil, ready) }
-        let found = children(menuEl).first { string($0, kAXTitleAttribute) == item }
+        guard let topMenus = children(bar as! AXUIElement) else { return (nil, false) }
+        // Require >= 3 top-level menus (past the cold-launch `[Apple, AppName]` placeholder)
+        // AND error-free child reads before negative-caching `missingMenuItems`.
+        let ready = topMenus.count >= 3
+        guard let barItem = topMenus.first(where: { string($0, kAXTitleAttribute) == menu }) else { return (nil, ready) }
+        guard let barChildren = children(barItem) else { return (nil, false) }
+        guard let menuEl = barChildren.first else { return (nil, ready) }
+        guard let items = children(menuEl) else { return (nil, false) }
+        let found = items.first { string($0, kAXTitleAttribute) == item }
         return (found, ready)
     }
 
@@ -1305,8 +1328,9 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// `remembered` gets the frame it will come back to (for the parking journal).
     /// `carry` maps the frame it comes back to (its workspace moved to another display).
     func park(_ wid: WindowID, display: Rect, others: [Rect], carry: (@Sendable (Rect) -> Rect)? = nil,
+              urgentFirst: Bool = false,
               remembered: (@Sendable (Rect) -> Void)? = nil, done: (@Sendable () -> Void)? = nil) {
-        urgent { [self] in
+        let body: () -> Void = { [self] in
             defer { done?() }
             guard let el = elements[wid], let f = frame(of: el) else { return }
             if parkedFrom[wid] == nil { parkedFrom[wid] = f }
@@ -1317,6 +1341,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             lastApplied[wid] = nil
             generation[wid] = (generation[wid] ?? 0) + 1   // a pending recheck mustn't bring it back
         }
+        if urgentFirst { urgentFront(body) } else { urgent(body) }
     }
 
     /// Put a parked floating window back where it was; `done(nil)` if that isn't known.
