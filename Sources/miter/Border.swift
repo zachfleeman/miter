@@ -22,6 +22,7 @@ enum RawWindowAPI {
     typealias ReleaseWinFn = @convention(c) (Int32, UInt32) -> Int32
     typealias SetOpacityFn = @convention(c) (Int32, UInt32, Bool) -> Int32
     typealias SetResFn = @convention(c) (Int32, UInt32, Double) -> Int32
+    typealias SetSharingFn = @convention(c) (Int32, UInt32, Int32) -> Int32
     typealias TxnCreateFn = @convention(c) (Int32) -> Unmanaged<CFTypeRef>?
     typealias TxnCommitFn = @convention(c) (CFTypeRef, Int32) -> Int32
     typealias TxnCommitMethodFn = @convention(c) (CFTypeRef, Int32) -> Int32
@@ -58,6 +59,12 @@ enum RawWindowAPI {
     static let releaseWindow = sym("SLSReleaseWindow", ReleaseWinFn.self)
     static let setOpacity = sym("SLSSetWindowOpacity", SetOpacityFn.self)
     static let setResolution = sym("SLSSetWindowResolution", SetResFn.self)
+    static let setSharingState = sym("SLSSetWindowSharingState", SetSharingFn.self)
+    /// Overlay tags matching `NSWindow(collectionBehavior: [.transient, .ignoresCycle], hasShadow: false, ignoresMouseEvents: true)`
+    /// plus bit 36 (`1 << 36`), excluding raw `CAContext` overlays from `+[NSWindow windowNumbersWithOptions:]`
+    /// (Zoom's window picker), Exposé, Mission Control, and Stage Manager while preserving exact level-0
+    /// `SLSWMBridgedWindow` z-ordering and `CGWindowListCopyWindowInfo` visibility for Miter's own ordering.
+    static let overlayTags: UInt64 = (1 << 1) | (1 << 9) | (1 << 13) | (1 << 18) | (1 << 19) | (1 << 36) | (1 << 37)
     static let txnCreate = sym("SLSTransactionCreate", TxnCreateFn.self)
     static let txnCommit = sym("SLSTransactionCommit", TxnCommitFn.self)
     static let txnCommitMethod = sym("SLSTransactionCommitUsingMethod", TxnCommitMethodFn.self)
@@ -331,13 +338,17 @@ final class GPUBorderSurface: @unchecked Sendable {
 
         // Bit 32 (`1 << 32`) marks the window WM-managed (matching `SLSNewWindow` and `NSWindow`),
         // paired with `SLSWMBridgedWindow` so `WindowManager.app` honors exact relative z-ordering.
+        // Combine with `overlayTags` (including bit 36) + `kCGWindowSharingNone` (0) so Zoom's
+        // `NSWindow.windowNumbersWithOptions:` picker, `SCContentSharingPicker`/`SCShareableContent`,
+        // and Exposé exclude the border (legacy `CGWindowListCopyWindowInfo` callers may still see it).
         let useBridged = NSClassFromString("SLSWMBridgedWindow") != nil
-        var tags: UInt64 = useBridged ? (1 << 32) : 0
+        var tags: UInt64 = RawWindowAPI.overlayTags | (useBridged ? (1 << 32) : 0)
         var outWid: UInt32 = 0
         guard newWin(RawWindowAPI.cid, 5, 0, 0, shape, empty, 0xd, &tags, 64, &outWid, ctx) == 0, outWid != 0 else {
             RawWindowAPI.invalidateCAContext(ctx)
             return nil
         }
+        _ = RawWindowAPI.setSharingState?(RawWindowAPI.cid, outWid, 0)
         _ = RawWindowAPI.setOpacity?(RawWindowAPI.cid, outWid, false)
         _ = RawWindowAPI.setResolution?(RawWindowAPI.cid, outWid, scale)
         let bw = useBridged ? RawWindowAPI.createBridgedWindow(outWid) : nil
@@ -906,12 +917,13 @@ final class GPUDimSurface: @unchecked Sendable {
         CATransaction.flush()
 
         let useBridged = NSClassFromString("SLSWMBridgedWindow") != nil
-        var tags: UInt64 = useBridged ? (1 << 32) : 0
+        var tags: UInt64 = RawWindowAPI.overlayTags | (useBridged ? (1 << 32) : 0)
         var outWid: UInt32 = 0
         guard newWin(RawWindowAPI.cid, 5, 0, 0, shape, empty, 0xd, &tags, 64, &outWid, ctx) == 0, outWid != 0 else {
             RawWindowAPI.invalidateCAContext(ctx)
             return nil
         }
+        _ = RawWindowAPI.setSharingState?(RawWindowAPI.cid, outWid, 0)
         _ = RawWindowAPI.setOpacity?(RawWindowAPI.cid, outWid, false)
         _ = RawWindowAPI.setResolution?(RawWindowAPI.cid, outWid, scale)
         let bw = useBridged ? RawWindowAPI.createBridgedWindow(outWid) : nil

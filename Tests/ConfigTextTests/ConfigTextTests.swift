@@ -253,13 +253,27 @@ private func value(_ text: String, _ section: String, _ key: String) throws -> T
     [settings]
     animate = true
     dim_inactive = 0.12
+
+    [settings.border]
+    enabled = true
+    native_dim = false
     """
     text = TOMLEdit.set(text, section: "settings", key: "native_dim", to: .bool(true))
+    text = TOMLEdit.remove(text, section: "settings.border", key: "native_dim")
+    text = TOMLEdit.set(text, section: "settings", key: "hide_apps", to: .bool(false))
+    text = TOMLEdit.set(text, section: "settings", key: "workspace_transition", to: .string("slidefade"))
     text = TOMLEdit.set(text, section: "settings", key: "trackpad_gestures", to: .bool(true))
     text = TOMLEdit.set(text, section: "settings", key: "trackpad_gesture_fingers", to: .number(4))
+    text = TOMLEdit.set(text, section: "settings.border", key: "glow_radius", to: .number(8))
+    text = TOMLEdit.set(text, section: "settings.border", key: "glow_opacity", to: .number(0.55))
 
     #expect(try value(text, "settings", "native_dim") == .bool(true))
+    #expect(try value(text, "settings.border", "native_dim") == nil)
+    #expect(try value(text, "settings", "hide_apps") == .bool(false))
+    #expect(try value(text, "settings", "workspace_transition") == .string("slidefade"))
     #expect(try value(text, "settings", "trackpad_gestures") == .bool(true))
     #expect(try value(text, "settings", "trackpad_gesture_fingers") == .number(4))
     #expect(try value(text, "settings", "dim_inactive") == .number(0.12))
+    #expect(try value(text, "settings.border", "glow_radius") == .number(8))
+    #expect(try value(text, "settings.border", "glow_opacity") == .number(0.55))
 }

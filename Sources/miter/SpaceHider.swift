@@ -135,9 +135,10 @@ final class SpaceHider {
             && NSClassFromString("SLSBridgedSpaceAddWindowsAndRemoveFromSpacesOperation") != nil
     }
 
-    /// Probes once on an invisible 1×1 window of Miter's own whether `WindowManager` permits
-    /// bridged Space operations on this OS (~4 ms when permitted on macOS 26–27.2, ~40 ms when
-    /// rejected on macOS 27.3+). Avoids OS-version hardcoding and prevents rejected XPC spam.
+    /// Probes once on an invisible 1×1 raw SkyLight window of Miter's own whether `WindowManager`
+    /// permits bridged Space operations on this OS (~4 ms when permitted on macOS 26–27.2, ~40 ms
+    /// when rejected on macOS 27.3+). Uses a raw `SLSNewWindowWithOpaqueShapeAndContext` released via
+    /// `SLSReleaseWindow` so no `NSWindow` is ever created or lingers in screen-share pickers.
     func probeBridgedPermission() -> Bool {
         if let cached = bridgedPermitted { return cached }
         guard symbolsPresent, let create, let destroy, let perform, let initOp,
@@ -145,23 +146,36 @@ final class SpaceHider {
             bridgedPermitted = false
             return false
         }
-        let w = NSWindow(contentRect: NSRect(x: -100, y: -100, width: 1, height: 1),
-                         styleMask: .borderless, backing: .buffered, defer: false)
-        w.alphaValue = 0
-        w.ignoresMouseEvents = true
-        w.isReleasedWhenClosed = false
-        w.orderFront(nil)
-        let wid = CGWindowID(w.windowNumber)
-        var before: [UInt64] = []
-        if wid != 0 {
-            for _ in 0..<5 {
-                before = spaces(of: wid)
-                if !before.isEmpty { break }
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
-            }
+        guard let newWin = RawWindowAPI.newWindowWithContext,
+              let ctx = RawWindowAPI.createCAContext(),
+              let shape = RawWindowAPI.makeRegion(CGRect(x: -100, y: -100, width: 1, height: 1)),
+              let empty = RawWindowAPI.makeRegion(.zero) else {
+            return true   // defer decision to runtime verifyHidden
         }
-        guard wid != 0, !before.isEmpty else {
-            w.orderOut(nil); w.close()
+        var tags: UInt64 = RawWindowAPI.overlayTags | (1 << 32)
+        var wid: UInt32 = 0
+        guard newWin(cid, 5, 0, 0, shape, empty, 0xd, &tags, 64, &wid, ctx) == 0, wid != 0 else {
+            RawWindowAPI.invalidateCAContext(ctx)
+            return true
+        }
+        defer {
+            _ = RawWindowAPI.releaseWindow?(cid, wid)
+            RawWindowAPI.invalidateCAContext(ctx)
+        }
+        _ = RawWindowAPI.setSharingState?(cid, wid, 0)
+        if let txn = RawWindowAPI.txnCreate?(cid)?.takeRetainedValue() {
+            _ = RawWindowAPI.txnEventShape?(txn, wid, empty)
+            _ = RawWindowAPI.txnAlpha?(txn, wid, 0)
+            _ = RawWindowAPI.txnOrder?(txn, wid, 1, 0)
+            _ = RawWindowAPI.txnCommit?(txn, 0)
+        }
+        var before: [UInt64] = []
+        for _ in 0..<5 {
+            before = spaces(of: wid)
+            if !before.isEmpty { break }
+            usleep(10_000)
+        }
+        guard !before.isEmpty else {
             return true   // e.g. lock screen: defer decision to runtime verifyHidden
         }
         let sid = create(cid, 1, 0)
@@ -176,8 +190,6 @@ final class SpaceHider {
                 if spaces(of: wid).contains(sid) { ok = true; break }
             }
         }
-        w.orderOut(nil)
-        w.close()
         if sid != 0 { _ = destroy(cid, sid) }
         bridgedPermitted = ok
         return ok

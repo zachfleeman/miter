@@ -105,10 +105,12 @@ struct Config {
     /// Hidden workspaces' windows go to a Space of Miter's own instead of a display corner
     /// (SpaceHider; macOS 26–27.2). Read at start.
     var hideInSpace = true
-    /// When private-Space hiding is unavailable (macOS 27.3+, macOS < 26, or `hide_in_space = false`),
-    /// hide off-workspace apps via `NSRunningApplication.hide()` (zero AX moves, zero corner sliver)
-    /// and use corner parking only for apps split across visible and hidden workspaces.
-    var hideApps = true
+    /// Opt-in: when private-Space hiding is unavailable (macOS 27.3+, macOS < 26, or `hide_in_space = false`),
+    /// hide off-workspace apps via `NSRunningApplication.hide()` instead of corner parking.
+    /// Off by default so off-workspace windows stay available in screen-share pickers (Zoom, etc.)
+    /// and avoid AppKit `hide()`/`unhide()` flashes; apps that refuse to corner-park cleanly still
+    /// fall back to app hiding automatically.
+    var hideApps = false
     /// Pin showing floating windows above all tiles (and strictly below the menu bar) using a
     /// level-1 private Space (macOS 26+). Zero focus-hopping.
     var floatingOnTop = true

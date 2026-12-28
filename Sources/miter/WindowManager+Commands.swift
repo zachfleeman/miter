@@ -353,7 +353,7 @@ extension WindowManager {
                     $0.value.display == d.id && $0.value.workspace == active && $0.value.floating
                 }?.key
                 if let back = remembered ?? set.activeTree.windowIDs.first ?? floatingHere {
-                    if self.usesAppHiding, let bm = self.windows[back] {
+                    if self.mayHideApps, let bm = self.windows[back] {
                         WindowManager.appSwitch.activate(pid: bm.pid, wid: CGWindowID(back))
                     }
                     self.focus(back)
@@ -447,7 +447,7 @@ extension WindowManager {
             if hidesInSpace { flushSpaces() }
             if let last = scratch.last {
                 let wasUnhid = windows[last].map { unhidScratch.contains($0.pid) } ?? false
-                if usesAppHiding, let lm = windows[last] {
+                if mayHideApps, let lm = windows[last] {
                     WindowManager.appSwitch.activate(pid: lm.pid, wid: CGWindowID(last))
                 }
                 focus(last, afterFrames: true, afterSwitch: wasUnhid)
@@ -566,8 +566,11 @@ extension WindowManager {
             if hidesInSpace { flushSpaces() }
         }
         if !usesAppHiding, !appHidden.isEmpty || !appHideLate.isEmpty {
-            for pid in Array(appHidden.union(appHideLate)) { unhideApp(pid, parkHidden: true) }
-            updateCovers()
+            let toUnhide = Array(appHidden.union(appHideLate)).filter { hidesInSpace || !unparkablePIDs.contains($0) }
+            if !toUnhide.isEmpty {
+                for pid in toUnhide { unhideApp(pid, parkHidden: true) }
+                updateCovers()
+            }
         }
         if old.trackpadGestures != config.trackpadGestures || old.trackpadGestureFingers != config.trackpadGestureFingers {
             syncTrackpadGestures()
@@ -965,7 +968,7 @@ extension WindowManager {
                     $0.key != f && $0.value.display == m.display && $0.value.workspace == active && $0.value.floating
                 }?.key
                 if let back = remembered ?? set.activeTree.windowIDs.first ?? floatingHere {
-                    if self.usesAppHiding, let bm = self.windows[back] {
+                    if self.mayHideApps, let bm = self.windows[back] {
                         WindowManager.appSwitch.activate(pid: bm.pid, wid: CGWindowID(back))
                     }
                     self.focus(back)
@@ -1213,7 +1216,8 @@ extension WindowManager {
         if let statusBar { p("menu bar: \(statusBar.summary)") }
         p("hiding: " + (hidesInSpace ? "in a Space of ours (\(spaceHidden.count) window(s) there)"
             : usesAppHiding ? "hiding off-workspace apps (\(appHidden.count) hidden) + corner parking for split apps"
-            : "parked at a display corner")
+            : appHidden.isEmpty ? "parked at a display corner"
+            : "parked at a display corner (\(appHidden.count) unparkable app-hidden)")
           + "; floating_on_top=\(floatingOnTop) (\(SpaceHider.shared.pinnedFloatingIDs.count) pinned)"
           + "; clipped=\(SpaceHider.shared.clippedIDs)"
           + (usesWorkspaceSpaces ? "; workspace_spaces=true (\(workspaceTransition.rawValue))" : "")

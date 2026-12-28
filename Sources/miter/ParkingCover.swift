@@ -80,7 +80,10 @@ final class ParkingCovers {
             lastLayout = layout
             for d in displays {
                 if normalized[d.id] != nil {
-                    covers[d.id]?.alphaValue = 1
+                    if let w = covers[d.id] {
+                        if !w.isVisible { w.orderFrontRegardless() }
+                        w.alphaValue = 1
+                    }
                 } else if hideRemoved {
                     covers[d.id]?.alphaValue = 0
                 }
@@ -89,9 +92,12 @@ final class ParkingCovers {
             for d in displays {
                 let want = normalized[d.id] != nil
                 let had = lastParked[d.id] != nil
-                if want && !had {
-                    covers[d.id]?.alphaValue = 1
-                } else if !want && had && hideRemoved {
+                if want {
+                    if let w = covers[d.id] {
+                        if !w.isVisible { w.orderFrontRegardless() }
+                        if !had || w.alphaValue < 0.99 { w.alphaValue = 1 }
+                    }
+                } else if had && hideRemoved {
                     covers[d.id]?.alphaValue = 0
                 }
             }
@@ -231,6 +237,7 @@ final class ParkingCovers {
     private func makeWindow() -> NSWindow {
         let w = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
         w.level = .floating                  // above parked (normal-level) windows
+        w.canHide = false                    // keep covers ordered in when `NSApp.hide(nil)` closes Settings
         w.isOpaque = true
         w.hasShadow = false
         w.ignoresMouseEvents = true

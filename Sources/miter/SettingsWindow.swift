@@ -159,6 +159,9 @@ final class SettingsModel: ObservableObject {
     @Published var editingRule: RuleDraft?
     /// Colors picked but not yet written.
     @Published var draftColors: [HexColor]?
+    /// Last non-zero glow radius and dim strength so toggling off/on restores the user's values.
+    var lastBorderGlow: Double = 6
+    var lastDimInactive: Double = 0.12
     @Published private(set) var updateState: UpdateState = .idle
     private var updateTask: Task<Void, Never>?
     private var pending: DispatchWorkItem?
@@ -251,6 +254,8 @@ final class SettingsModel: ObservableObject {
 
     func refresh(_ c: Config) {
         config = c
+        if c.borderGlowRadius > 0.1 { lastBorderGlow = c.borderGlowRadius }
+        if c.dimInactive > 0.005 { lastDimInactive = c.dimInactive }
         startAtLogin = Service.installed
         refreshSystemStatus()
     }
@@ -308,6 +313,20 @@ final class SettingsModel: ObservableObject {
         }
     }
     func set(_ section: String, _ key: String, _ value: TOMLEdit.Value) { set([(section, key, value)]) }
+
+    /// Writes `[settings] native_dim` and removes any legacy `[settings.border] native_dim` so it can't shadow the setting.
+    func setNativeDim(_ on: Bool) {
+        pending?.cancel(); pending = nil
+        let dc = draftColors, di = draftInactive
+        draftColors = nil; draftInactive = nil
+        let ok = ConfigFile.edit(config.file) { text in
+            if let dc { text = TOMLEdit.set(text, section: "settings.border", key: "active_colors", to: .strings(dc.map(\.hex))) }
+            if let di { text = TOMLEdit.set(text, section: "settings.border", key: "inactive_colors", to: .strings(di.map(\.hex))) }
+            text = TOMLEdit.remove(text, section: "settings.border", key: "native_dim")
+            text = TOMLEdit.set(text, section: "settings", key: "native_dim", to: .bool(on))
+        }
+        if ok { error = nil; manager.run(.reload) } else { error = "Couldn't write \(config.file)" }
+    }
 
     /// Debounced write, for continuous controls like color wells.
     func setSoon(_ changes: [(section: String, key: String, value: TOMLEdit.Value)], after: Double = 0.35) {
@@ -600,6 +619,9 @@ private struct AppearancePane: View {
                 DesktopPreview(config: c, colors: model.colors, inactive: c.inactiveBorder ? model.inactiveColors : nil)
                     .frame(height: 210)
                     .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
+            } footer: {
+                Text("Live borders and dimming step aside while Settings is active.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Border") {
                 Toggle("Border around the focused window", isOn: model.bool("settings.border", "enabled", \.border))
@@ -636,6 +658,19 @@ private struct AppearancePane: View {
                     NumberRow(label: "Gradient angle", value: c.borderAngle, range: 0...360, step: 15, unit: "°") {
                         model.set("settings.border", "angle", .number($0))
                     }
+                    Toggle("Outer glow", isOn: Binding(
+                        get: { c.borderGlowRadius > 0.1 },
+                        set: { model.set("settings.border", "glow_radius", .number($0 ? max(1, model.lastBorderGlow) : 0)) }
+                    ))
+                    if c.borderGlowRadius > 0.1 {
+                        NumberRow(label: "Glow radius", value: c.borderGlowRadius, range: 1...20, step: 1, unit: "px") {
+                            model.lastBorderGlow = $0
+                            model.set("settings.border", "glow_radius", .number($0))
+                        }
+                        NumberRow(label: "Glow opacity", value: (c.borderGlowOpacity * 100).rounded(), range: 5...100, step: 5, unit: "%") {
+                            model.set("settings.border", "glow_opacity", .number(($0 / 100 * 100).rounded() / 100))
+                        }
+                    }
                     Toggle("Border around the other windows", isOn: model.bool("settings.border", "inactive_enabled", \.inactiveBorder))
                     LabeledContent("Other windows' color") {
                         ColorPicker("", selection: Binding(get: { model.inactiveColors[0].swiftUI },
@@ -657,6 +692,26 @@ private struct AppearancePane: View {
                     }
                 }
                 .disabled(!c.border)
+            }
+            Section("Inactive Window Dimming") {
+                Toggle(isOn: Binding(
+                    get: { c.dimInactive > 0.005 },
+                    set: { model.set("settings", "dim_inactive", .number($0 ? max(0.01, model.lastDimInactive) : 0)) }
+                )) {
+                    Text("Dim unfocused windows")
+                    Text("Subtly darkens other visible tiles so the focused window stands out.")
+                }
+                if c.dimInactive > 0.005 {
+                    NumberRow(label: "Dimming strength", value: (c.dimInactive * 100).rounded(), range: 1...60, step: 1, unit: "%") {
+                        let v = ($0 / 100 * 100).rounded() / 100
+                        model.lastDimInactive = v
+                        model.set("settings", "dim_inactive", .number(v))
+                    }
+                    Toggle(isOn: Binding(get: { c.nativeDim }, set: { model.setNativeDim($0) })) {
+                        Text("Native WindowServer dimming")
+                        Text("Uses WindowServer per-window brightness with crash recovery instead of overlay windows.")
+                    }
+                }
             }
             Section("Gaps") {
                 NumberRow(label: "Between windows", value: c.innerGap, range: 0...40, step: 1, unit: "px") { v in
@@ -686,15 +741,20 @@ private struct LayoutPane: View {
                         Text("Animate window resizes")
                         Text("Off snaps resizes in one step while keeping smooth window moves.")
                     }
-                    if c.workspaceTransition != .none {
-                        Picker("Workspace transition", selection: Binding(
-                            get: { c.workspaceTransition.rawValue },
-                            set: { model.set("settings", "workspace_transition", .string($0)) }
-                        )) {
-                            Text("Slide & fade").tag("slidefade")
-                            Text("Fade").tag("fade")
-                            Text("Slide").tag("slide")
-                            Text("Off").tag("none")
+                    Picker(selection: Binding(
+                        get: { c.workspaceTransition.rawValue },
+                        set: { model.set("settings", "workspace_transition", .string($0)) }
+                    )) {
+                        Text("Off").tag("none")
+                        Text("Slide & fade").tag("slidefade")
+                        Text("Fade").tag("fade")
+                        Text("Slide").tag("slide")
+                    } label: {
+                        Text("Workspace transition")
+                        if SpaceHider.shared.transformAvailable {
+                            Text("Any transition also enables per-workspace private Spaces (note: Chromium menus/popups expect Desktop Space 1).")
+                        } else {
+                            Text("Requires private compositor Spaces (restricted on this macOS version); on macOS 26–27.2 it also enables per-workspace Spaces.")
                         }
                     }
                     NumberRow(label: "Duration", value: c.animationDuration, range: 0.05...1.0, step: 0.01, unit: "s", decimals: 2) {
@@ -729,6 +789,18 @@ private struct LayoutPane: View {
                         }
                     }
                     .padding(.vertical, 4)
+                    Toggle(isOn: model.bool("settings", "gpu_translations", \.gpuTranslations)) {
+                        Text("GPU swap translations")
+                        Text("Hardware-composited equal-size swaps when private Spaces are available.")
+                    }
+                    Toggle(isOn: model.bool("settings", "scratchpad_animation", \.scratchpadAnimation)) {
+                        Text("Scratchpad slide animation")
+                        Text("Smooth GPU slide and fade for the scratchpad when private Spaces are available.")
+                    }
+                    Toggle(isOn: model.bool("settings", "close_animation", \.closeAnimation)) {
+                        Text("Close pop-out animation")
+                        Text("Brief shrink and fade before closing a window (requires private Spaces).")
+                    }
                 }
                 .disabled(!c.animate)
             }
@@ -738,6 +810,23 @@ private struct LayoutPane: View {
                 }
                 NumberRow(label: "Stack offset", value: c.stackOffset, range: 0...80, step: 1, unit: "px") {
                     model.set("settings.layout.stack", "stack_offset", .number($0))
+                }
+            }
+            Section {
+                Toggle(isOn: model.bool("settings", "floating_on_top", \.floatingOnTop)) {
+                    Text("Keep floating windows on top")
+                    Text("Pins showing floating windows above tiles in a level-1 private Space.")
+                }
+                Toggle(isOn: model.bool("settings", "clip_self_resizing", \.clipSelfResizing)) {
+                    Text("Clip self-resizing tiles")
+                    Text("Hard-clips tiles that resize themselves to their exact tile bounds.")
+                }
+            } header: {
+                Text("Compositor Effects")
+            } footer: {
+                if !SpaceHider.shared.compositorAvailable {
+                    Text("This macOS version restricts private compositor Spaces, so Space-based effects are saved to your config file and activate automatically on macOS versions that allow them.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -753,19 +842,35 @@ private struct WorkspacesPane: View {
         Form {
             Section {
                 Stepper(value: Binding(get: { c.workspaceCount },
-                                       set: { model.set("virtual_workspaces", "default_workspace_count", .number(Double($0))) }), in: 1...10) {
+                                       set: { model.set("virtual_workspaces", "default_workspace_count", .number(Double($0))) }), in: 1...20) {
                     Text("Workspaces: \(c.workspaceCount)")
-                    Text("Takes effect when Miter restarts.")
+                    Text(c.workspaceCount > 10
+                         ? "Takes effect when Miter restarts. Workspaces 11–\(c.workspaceCount) have no default number shortcuts — bind them in Keyboard Shortcuts."
+                         : "Takes effect when Miter restarts.")
                 }
                 Toggle(isOn: model.bool("virtual_workspaces", "workspace_auto_back_and_forth", \.backAndForth)) {
                     Text("Back and forth")
                     Text("Switching to the workspace that's showing goes back to the previous one.")
                 }
                 Toggle("Next and previous wrap around", isOn: model.bool("virtual_workspaces", "prevent_wrapping", \.wrapWorkspaces, inverted: true))
-                Stepper(value: Binding(get: { c.menuBarPersistent },
-                                       set: { model.set("settings.ui.menu_bar", "persistent_workspaces", .number(Double($0))) }), in: 0...10) {
-                    Text(c.menuBarPersistent == 0 ? "Menu bar: workspaces with windows" : "Menu bar: always show 1–\(c.menuBarPersistent)")
+                Stepper(value: Binding(get: { min(c.menuBarPersistent, c.workspaceCount) },
+                                       set: { model.set("settings.ui.menu_bar", "persistent_workspaces", .number(Double($0))) }), in: 0...c.workspaceCount) {
+                    Text(c.menuBarPersistent == 0 ? "Menu bar: workspaces with windows" : "Menu bar: always show 1–\(min(c.menuBarPersistent, c.workspaceCount))")
                     Text("Plus any other workspace with windows. Empty ones are dimmed.")
+                }
+            }
+            Section("Window Hiding") {
+                Toggle(isOn: model.bool("settings", "hide_apps", \.hideApps)) {
+                    Text("Hide off-workspace apps")
+                    Text("Applies only when private Spaces are unavailable or disabled. Off keeps off-workspace windows available in Zoom and screen-share pickers (apps that refuse to park cleanly still hide automatically).")
+                }
+                Toggle(isOn: model.bool("settings", "hide_in_space", \.hideInSpace)) {
+                    Text("Hide in a private compositor Space")
+                    Text("Takes effect when Miter restarts (macOS 26–27.2; falls back automatically when restricted by macOS).")
+                }
+                Toggle(isOn: model.bool("settings", "workspace_spaces", \.workspaceSpaces)) {
+                    Text("Dedicated Space per workspace")
+                    Text("Opt-in: keeps each workspace in its own private Space (note: Chromium popups expect Desktop Space 1).")
                 }
             }
             Section {
@@ -1647,7 +1752,7 @@ private struct DesktopPreview: View {
             ZStack(alignment: .topLeading) {
                 LinearGradient(colors: [Color(white: 0.13), Color(red: 0.12, green: 0.14, blue: 0.22)], startPoint: .top, endPoint: .bottom)
                 ForEach(Array([left, top, bottom].enumerated()), id: \.offset) { i, r in
-                    tile(i == 0 ? "Focused" : "", corner: corner)
+                    tile(i == 0 ? "Focused" : "", corner: corner, dim: i == 0 ? 0 : config.dimInactive)
                         .frame(width: r.width, height: r.height)
                         .offset(x: r.minX, y: r.minY)
                 }
@@ -1664,10 +1769,12 @@ private struct DesktopPreview: View {
                 if config.border {
                     let w = max(1, config.borderWidth * k)
                     let (s, e) = Border.gradientPoints(angle: config.borderAngle)
+                    let glowColor = (colors.first?.swiftUI ?? .clear).opacity(config.borderGlowRadius > 0.1 ? config.borderGlowOpacity : 0)
                     RoundedRectangle(cornerRadius: (config.borderRadius ?? 16) * k + w, style: .continuous)
                         .strokeBorder(LinearGradient(colors: colors.map(\.swiftUI),
                                                      startPoint: UnitPoint(x: s.x, y: 1 - s.y), endPoint: UnitPoint(x: e.x, y: 1 - e.y)),
                                       lineWidth: w)
+                        .shadow(color: glowColor, radius: config.borderGlowRadius * k)
                         .frame(width: left.width + 2 * w, height: left.height + 2 * w)
                         .offset(x: left.minX - w, y: left.minY - w)
                 }
@@ -1677,7 +1784,7 @@ private struct DesktopPreview: View {
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.primary.opacity(0.1)))
     }
 
-    private func tile(_ label: String, corner: Double) -> some View {
+    private func tile(_ label: String, corner: Double, dim: Double = 0) -> some View {
         RoundedRectangle(cornerRadius: corner, style: .continuous)
             .fill(Color(white: 0.22))
             .overlay(alignment: .topLeading) {
@@ -1687,6 +1794,12 @@ private struct DesktopPreview: View {
                 .padding(7)
             }
             .overlay { Text(label).font(.caption2).foregroundStyle(.white.opacity(0.5)) }
+            .overlay {
+                if dim > 0.005 {
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .fill(Color.black.opacity(dim))
+                }
+            }
     }
 }
 

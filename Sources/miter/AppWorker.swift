@@ -351,7 +351,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     // Mailbox: callers overwrite each window's desired frame; the queue applies the newest,
     // so a slow app gets fewer, larger steps and the final frame always lands.
     private let lock = NSLock()
-    private var pending: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool, isPark: Bool)] = [:]
+    private var pending: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool, isPark: Bool, parkDisplay: CGDirectDisplayID?)] = [:]
     private var pendingDone: [@Sendable (UInt64, Int) -> Void] = []
     private var drainScheduled = false
     private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
@@ -469,15 +469,27 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         return displays.contains { $0.contains(r) }
     }
 
-    /// True when `b` is already tucked into the bottom corner near `targetY` with at most
-    /// `ParkingCovers.stripWidth` horizontally visible on ANY active display (handles both
-    /// cell-snapped left-corner clamping and refuses to skip exposed min-size windows).
-    private static func isAlreadyCornerParked(_ b: CGRect, targetY: Double) -> Bool {
+    /// True when `b` is already tucked into the bottom corner of its own target display `displayID`
+    /// with at most `ParkingCovers.stripWidth` horizontally visible on EVERY connected display
+    /// (matching `WindowManager.isCornerParked` so a window parked on the wrong display is never skipped).
+    private static func isAlreadyCornerParked(_ b: CGRect, targetY: Double, on displayID: CGDirectDisplayID?) -> Bool {
+        let entries = displayEntries()
+        guard !entries.isEmpty else { return false }
+        if let displayID, let own = entries.first(where: { $0.id == displayID })?.bounds {
+            guard b.minY >= own.maxY - ParkingCovers.maxStripHeight, b.minY <= own.maxY + 2 else { return false }
+            let ownVisW = max(0, min(b.maxX, own.maxX) - max(b.minX, own.minX))
+            guard ownVisW > 0 && ownVisW <= ParkingCovers.stripWidth else { return false }
+            for (id, other) in entries where id != displayID {
+                let visH = min(b.maxY, other.maxY) - max(b.minY, other.minY)
+                guard visH > 0 else { continue }
+                let visW = max(0, min(b.maxX, other.maxX) - max(b.minX, other.minX))
+                if visW > ParkingCovers.stripWidth { return false }
+            }
+            return true
+        }
         guard b.minY >= targetY - ParkingCovers.maxStripHeight, b.minY <= targetY + 2 else { return false }
-        let displays = displayBounds()
-        guard !displays.isEmpty else { return false }
         var maxVisW = 0.0
-        for d in displays {
+        for (_, d) in entries {
             let visH = min(b.maxY, d.maxY) - max(b.minY, d.minY)
             guard visH > 0 else { continue }
             let visW = max(0, min(b.maxX, d.maxX) - max(b.minX, d.minX))
@@ -489,6 +501,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// Request frames. Only `final` (resting) frames are verified and retried.
     /// `onDone(ns, steps)` runs on this queue after the drain that applies them.
     func submit(_ batch: [(WindowID, Rect)], final: Bool, moveOnly: Bool = false, isPark: Bool = false,
+                parkDisplay: CGDirectDisplayID? = nil,
                 onDone: (@Sendable (UInt64, Int) -> Void)? = nil) {
         guard !batch.isEmpty else { return }
         lock.lock()
@@ -496,7 +509,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             // Never let a subsequent non-park `moveOnly` step overwrite an un-drained single-shot size write.
             let hadPendingSize = pending[wid].map { !$0.moveOnly && !$0.isPark } ?? false
             let effMoveOnly = isPark ? true : (moveOnly && !hadPendingSize)
-            pending[wid] = (rect, final, effMoveOnly, isPark)
+            pending[wid] = (rect, final, effMoveOnly, isPark, isPark ? parkDisplay : nil)
         }
         if let onDone { pendingDone.append(onDone) }
         let schedule = !drainScheduled
@@ -566,7 +579,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
     }
 
-    private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool, isPark: Bool)],
+    private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool, isPark: Bool, parkDisplay: CGDirectDisplayID?)],
                              _ dones: [@Sendable (UInt64, Int) -> Void]) {
         let t0 = nowNS()
         // Fast WindowServer hung-app guard (~11 µs): if WindowServer already flagged this app
@@ -605,7 +618,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
         var finals: [(WindowID, Rect, AXUIElement, Int, Rect?, Bool)] = []   // …, frame before, crossed displays
         // Strict 3-tier order: 0 = non-park moveOnly, 1 = non-park resize, 2 = park (incoming unparks ALWAYS precede outgoing parks).
-        let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool, Bool, Bool, Int)? in
+        let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool, Bool, Bool, CGDirectDisplayID?, Int)? in
             guard let el = elements[wid] else {
                 if req.final { onSettled?(wid, nil) }
                 return nil
@@ -622,9 +635,9 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 }
                 return nil
             }
-            return (wid, req.rect, el, req.final, req.moveOnly, req.isPark, generation[wid] ?? 0)
+            return (wid, req.rect, el, req.final, req.moveOnly, req.isPark, req.parkDisplay, generation[wid] ?? 0)
         }.sorted { a, b in
-            func rank(_ w: (WindowID, Rect, AXUIElement, Bool, Bool, Bool, Int)) -> Int {
+            func rank(_ w: (WindowID, Rect, AXUIElement, Bool, Bool, Bool, CGDirectDisplayID?, Int)) -> Int {
                 if w.5 { return 2 }
                 let isMove = w.4 || (lastApplied[w.0].map { $0.width == w.1.width && $0.height == w.1.height } ?? false)
                 return isMove ? 0 : 1
@@ -633,12 +646,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
         // Pre-filter already-parked `isPark` windows via SkyLight (~12 µs) BEFORE entering `quietly`
         // so we never wake an App-Napped app with an `AXEnhancedUserInterface` read when nothing needs moving.
-        var toRun: [(WindowID, Rect, AXUIElement, Bool, Bool, Bool, Int)] = []
+        var toRun: [(WindowID, Rect, AXUIElement, Bool, Bool, Bool, CGDirectDisplayID?, Int)] = []
         toRun.reserveCapacity(work.count)
         for item in work {
-            let (wid, rect, _, _, moveOnly, isPark, _) = item
+            let (wid, rect, _, _, moveOnly, isPark, parkDisplay, _) = item
             if moveOnly, isPark, let b = SkyLight.bounds(wid),
-               AppWorker.isAlreadyCornerParked(b, targetY: rect.y) {
+               AppWorker.isAlreadyCornerParked(b, targetY: rect.y, on: parkDisplay) {
                 let prev = lastApplied[wid]
                 lastApplied[wid] = Rect(x: rect.x, y: rect.y,
                                         width: prev?.width ?? b.width,
@@ -651,7 +664,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
         if !toRun.isEmpty {
             func applyBody() {
-                for (wid, rect, el, final, moveOnly, isPark, startGen) in toRun {
+                for (wid, rect, el, final, moveOnly, isPark, _, startGen) in toRun {
                     runPriority()
                     // Skip if urgent work (`park`/`unpark`/`close`/`forget`/`discover`) mutated or removed `wid`.
                     guard elements[wid] != nil, (generation[wid] ?? 0) == startGen else { continue }

@@ -385,17 +385,17 @@ final class WindowManager {
     func start() {
         // Always recover any windows left natively dimmed by a prior crashed process.
         NativeDimmer.shared.recoverFromPreviousRun()
-        if hidesInSpace || SpaceHider.shared.compositorAvailable || usesAppHiding {
-            // 10 s (tests: scaled with the grace periods).
-            let counter = hiddenCount
-            let activeSpaces = SpaceHider.shared.activeSpaceCount
-            let hiddenApps = hiddenAppPIDs
-            SpaceHider.shared.startWatchdog(seconds: 10 * WindowManager.graceScale, armed: {
-                counter.load() > 0 || activeSpaces.load() > 0 || !hiddenApps.isEmpty
-            }, onHang: {
-                for pid in hiddenApps.snapshot() { NSRunningApplication(processIdentifier: pid)?.unhide() }
-            })
-        }
+        // Always start the hang watchdog (10 s; tests scale with grace periods). It only fires
+        // when Space-hidden windows, private Spaces, or app-hidden PIDs are active (including
+        // dynamic unparkable-app fallbacks or live `hide_apps` toggles).
+        let counter = hiddenCount
+        let activeSpaces = SpaceHider.shared.activeSpaceCount
+        let hiddenApps = hiddenAppPIDs
+        SpaceHider.shared.startWatchdog(seconds: 10 * WindowManager.graceScale, armed: {
+            counter.load() > 0 || activeSpaces.load() > 0 || !hiddenApps.isEmpty
+        }, onHang: {
+            for pid in hiddenApps.snapshot() { NSRunningApplication(processIdentifier: pid)?.unhide() }
+        })
         if let prevHidden = restored.hiddenApps, !prevHidden.isEmpty {
             // Unhide any apps a previous Miter hid before crashing so discovery sees all their windows.
             for pid in prevHidden {
@@ -644,22 +644,9 @@ final class WindowManager {
         syncTrackpadGestures()
         for d in displays where homeless.contains(d.id) { adoptHome(d.id) }
         if trustedAt == nil, !noDesktop { trustedAt = settleUntil }      // (else: when a desktop shows)
-        // Rescan once things settle.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) { [weak self] in
-            guard let self else { return }
-            WindowEventMonitor.shared.setScreenUnreliable(self.screenUnreliable)
-            guard !self.screenUnreliable else { return }
-            self.desktopMayBeBack()
-            self.syncTrackpadGestures()
-            self.log("screen back: rescanning all apps")
-            for pid in self.workers.keys { self.scheduleRescan(pid) }
-            // Re-park any corner-parked windows macOS pushed back on screen during lock-screen wake.
-            let parkedWids = self.windows.filter {
-                !self.spaceHidden.contains($0.key) && !self.appHidden.contains($0.value.pid)
-                    && !self.isShowing($0.value) && $0.value.workspace != WindowManager.scratchpad
-            }.map(\.key)
-            if !parkedWids.isEmpty { self.reparkExposed(parkedWids) }
-        }
+        parkCheckGen &+= 1
+        // Rescan and re-park any exposed corner-parked windows once displays finish settling.
+        scheduleDisplaySettle(logRescan: true)
     }
 
     func syncTrackpadGestures() {
@@ -682,6 +669,7 @@ final class WindowManager {
         if cachedFinderPID == pid { cachedFinderPID = 0 }
         appHidden.remove(pid)
         hiddenAppPIDs.set(appHidden)
+        unparkablePIDs.remove(pid)
         appHideExpected[pid] = nil
         appHideLate.remove(pid)
         hideGen[pid] = nil
@@ -1303,9 +1291,23 @@ final class WindowManager {
     nonisolated static let appSwitch = AppSwitchMailbox()
 
     var usesAppHiding: Bool { !hidesInSpace && config.hideApps }
+    /// True when Miter may app-hide either because `hide_apps = true` or because at least one
+    /// running app refused to corner-park cleanly and fell back to app hiding.
+    var mayHideApps: Bool { !hidesInSpace && (config.hideApps || !unparkablePIDs.isEmpty) }
     /// Apps currently hidden via `NSRunningApplication.hide()` because all their windows are off-workspace.
     var appHidden = Set<pid_t>()
     let hiddenAppPIDs = LockedPIDSet()
+    /// Apps that clamped past `ParkingCovers.stripWidth` on two verified corner-park attempts while
+    /// responsive (e.g. Bambu Studio leaving 40 px): automatically fall back to app hiding.
+    var unparkablePIDs = Set<pid_t>()
+    /// Pre-park on-screen origin per window, used by `checkParkedExposure` to prove a window actually
+    /// moved and clamped rather than sitting motionless at its tile while busy/frozen.
+    var preParkOrigin: [WindowID: CGPoint] = [:]
+    /// Monotonic generation bumped on workspace switches, wakes, and display changes so stale
+    /// `checkParkedExposure` timers never mark an app unparkable across a switch or wake.
+    var parkCheckGen: UInt64 = 0
+    /// Monotonic generation for coalescing post-wake / post-display-change settle routines.
+    var displaySettleGen: UInt64 = 0
     /// Suppresses treating Miter's own `hide()`/`unhide()` notifications as external user actions.
     var appHideExpected: [pid_t: UInt64] = [:]
     /// Apps we asked to hide that didn't respond within 300 ms (frozen): if they hide late on thaw,
@@ -1313,7 +1315,8 @@ final class WindowManager {
     var appHideLate = Set<pid_t>()
 
     func canAppHide(_ pid: pid_t) -> Bool {
-        guard usesAppHiding else { return false }
+        let isUnparkableFallback = unparkablePIDs.contains(pid)
+        guard !hidesInSpace, (config.hideApps || isUnparkableFallback) else { return false }
         guard let worker = workers[pid], worker.bundleID != "com.apple.finder", worker.isRegular else { return false }
         let mine = windows.filter { $0.value.pid == pid }
         guard !mine.isEmpty, mine.values.allSatisfy({ !isShowing($0) }) else { return false }
@@ -1328,11 +1331,11 @@ final class WindowManager {
         guard !fullscreenHome.values.contains(where: { $0.pid == pid }) else { return false }
         if let bid = workers[pid]?.bundleID, let s = slots[bid], !s.isEmpty { return false }
         guard !mine.keys.contains(where: { dragging.contains($0) }) else { return false }
-        // On multi-display setups, keep multi-window launcher apps (e.g. default browser, terminal)
-        // corner-parked rather than app-hidden: `NSRunningApplication.hide()` is process-wide, so
-        // opening a new window on another display would forcibly unhide the hidden window full-screen
-        // on its original monitor. Single-window apps (no `File › New Window`) still use app-hiding.
-        if displays.count > 1 {
+        // Keep multi-window `new_window` launcher apps (e.g. default browser, terminal) corner-parked
+        // even on single-display setups when `hide_apps = true`: `NSRunningApplication.hide()` is
+        // process-wide, so opening a new window on another workspace would otherwise unhide and
+        // flash the old window full-screen before `File › New Window` runs.
+        if !isUnparkableFallback {
             if hasUnresolvedNewWindowSpec { return false }
             if let bid = worker.bundleID, let menu = newWindowMenus[bid],
                !worker.hasKnownMissingMenuItem(menu: menu.menu, item: menu.item) {
@@ -1628,6 +1631,7 @@ final class WindowManager {
     func forgetSpaceState(_ wid: WindowID, display: CGDirectDisplayID? = nil) {
         let wasTransforming = SpaceHider.shared.isTransforming(CGWindowID(wid))
         lastPutBack[wid] = nil; lastSelfSize[wid] = nil; quickReturns[wid] = nil; putBackPaused[wid] = nil; selfChangeGen[wid] = nil
+        preParkOrigin[wid] = nil
         landingSince[wid] = nil; pendingSelfCheck.remove(wid); mouseDeferredSelfCheck.remove(wid)
         clippedTiles.remove(wid)
         closePopouts[wid] = nil
@@ -2568,10 +2572,10 @@ final class WindowManager {
         }
         // If closing a split-workspace app's last showing window leaves only hidden-workspace
         // windows of that app, immediately re-hide it cleanly instead of leaving corner slivers.
-        if usesAppHiding, !removedShowingPids.isEmpty {
+        if mayHideApps, !removedShowingPids.isEmpty {
             let pids = removedShowingPids
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.usesAppHiding else { return }
+                guard let self, self.mayHideApps else { return }
                 var hidAny = false
                 for pid in pids where self.canAppHide(pid) {
                     if let f = self.focused, let fm = self.windows[f], fm.pid != pid {
