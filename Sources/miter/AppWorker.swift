@@ -55,8 +55,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         name = app.localizedName ?? "pid \(app.processIdentifier)"
         bundleID = app.bundleIdentifier
         isRegular = app.activationPolicy == .regular
-        queue = DispatchQueue(label: "ax.\(name)", qos: .userInteractive)
-        focusQueue = DispatchQueue(label: "ax.\(name).focus", qos: .userInteractive)
+        queue = Workgroup.shared.makeWorkloop(label: "ax.\(name)")
+        focusQueue = Workgroup.shared.makeWorkloop(label: "ax.\(name).focus")
         axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, AppWorker.messagingTimeout)
         // Do NOT set `AXManualAccessibility = true` eagerly: Electron/Chromium apps expose top-level
@@ -392,52 +392,58 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// Per-window verified cell-snapped size (`asked` tile size → `actual` cell-rounded size).
     private var snappedSize: [WindowID: (asked: CGSize, actual: CGSize)] = [:]
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
+    private var unresponsiveRetries = 0     // queue-owned backoff counter when app is beachballing
+    private var unresponsiveRetryWork: DispatchWorkItem?
 
-    /// Cached display bounds (updated on startup and `displaysChanged()`, never queries WindowServer inside AX loops).
+    /// Cached display IDs + bounds (updated on startup and `displaysChanged()`, never touches `NSScreen` off-main).
     nonisolated(unsafe) private static var displayBoundsLock = os_unfair_lock()
-    nonisolated(unsafe) private static var cachedDisplayBounds: [CGRect] = []
+    nonisolated(unsafe) private static var cachedDisplays: [(id: CGDirectDisplayID, bounds: CGRect)] = []
 
-    static func setDisplayBounds(_ bounds: [CGRect]) {
+    static func setDisplayBounds(_ displays: [(id: CGDirectDisplayID, frame: CGRect)]) {
         os_unfair_lock_lock(&displayBoundsLock)
-        cachedDisplayBounds = bounds
+        cachedDisplays = displays.map { ($0.id, $0.frame) }
         os_unfair_lock_unlock(&displayBoundsLock)
     }
 
-    private static func displayBounds() -> [CGRect] {
+    private static func displayEntries() -> [(id: CGDirectDisplayID, bounds: CGRect)] {
         os_unfair_lock_lock(&displayBoundsLock)
-        let cached = cachedDisplayBounds
+        let cached = cachedDisplays
         os_unfair_lock_unlock(&displayBoundsLock)
         if !cached.isEmpty { return cached }
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
-        return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+        return ids.prefix(Int(count)).map { ($0, CGDisplayBounds($0)) }
     }
 
-    /// Display index owning `r` by maximum intersection area (fallback: nearest center). Safe for
-    /// corner-parked windows whose midpoint lies past the display edge.
-    private static func displayInfo(for r: Rect) -> (index: Int, bounds: CGRect)? {
-        let displays = displayBounds()
+    private static func displayBounds() -> [CGRect] {
+        displayEntries().map(\.bounds)
+    }
+
+    /// Display index + ID + bounds owning `r` by maximum intersection area (fallback: nearest center).
+    /// Safe for corner-parked windows whose midpoint lies past the display edge.
+    private static func displayInfo(for r: Rect) -> (index: Int, id: CGDirectDisplayID, bounds: CGRect)? {
+        let displays = displayEntries()
         guard !displays.isEmpty else { return nil }
         let cr = CGRect(x: r.x, y: r.y, width: max(1, r.width), height: max(1, r.height))
         var bestIdx = 0
         var bestArea: CGFloat = -1
         for (i, d) in displays.enumerated() {
-            let inter = d.intersection(cr)
+            let inter = d.bounds.intersection(cr)
             let area = inter.isNull ? 0 : inter.width * inter.height
             if area > bestArea { bestArea = area; bestIdx = i }
         }
-        if bestArea > 0 { return (bestIdx, displays[bestIdx]) }
+        if bestArea > 0 { return (bestIdx, displays[bestIdx].id, displays[bestIdx].bounds) }
         let cx = r.midX, cy = r.midY
         var nearestIdx = 0
         var bestDist = Double.greatestFiniteMagnitude
         for (i, d) in displays.enumerated() {
-            let dx = min(max(cx, d.minX), d.maxX) - cx
-            let dy = min(max(cy, d.minY), d.maxY) - cy
+            let dx = min(max(cx, d.bounds.minX), d.bounds.maxX) - cx
+            let dy = min(max(cy, d.bounds.minY), d.bounds.maxY) - cy
             let dist = dx * dx + dy * dy
             if dist < bestDist { bestDist = dist; nearestIdx = i }
         }
-        return (nearestIdx, displays[nearestIdx])
+        return (nearestIdx, displays[nearestIdx].id, displays[nearestIdx].bounds)
     }
 
     /// Moving average of this app's resize time (ms).
@@ -529,9 +535,74 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
     }
 
+    /// Applies a combined same-display move+resize on an SDK 26+ AppKit window (`UpdateCycle`)
+    /// using a 1 px prime nudge so position and size coalesce into ONE compositor refresh
+    /// (landprobe A: 84% → 0% half-done frames). Shrinks before moving (`moveFirst == false`)
+    /// whenever the old size would overhang or spill onto an adjacent display at `target.origin`.
+    private func applyUpdateCycleMoveResize(_ el: AXUIElement, cur: Rect, target: Rect,
+                                            displayID: CGDirectDisplayID?, moveFirst: Bool) {
+        // Avoid sending the 1 px prime right on top of a vblank boundary: if we're within 1.5 ms
+        // of `vblank + 1.0 ms`, wait out that tiny slice so prime lands cleanly inside the new interval.
+        if let displayID,
+           let delayNS = SkyLight.delayToNextPhaseNS(displayID: displayID, phaseNS: 1_000_000),
+           delayNS > 100_000, delayNS <= 1_500_000 {
+            usleep(UInt32(delayNS / 1000))
+        }
+        // Pick a 1 px prime origin distinct from BOTH `cur` and `target` so AppKit's `_setFrameCommon`
+        // equal-rect early exit doesn't skip priming the interval.
+        var px = cur.x + 1
+        if abs(px - target.x) < 0.5 || !AppWorker.fitsOnScreen(x: px, y: cur.y, width: cur.width, height: cur.height) {
+            px = cur.x - 1
+        }
+        if abs(px - cur.x) >= 0.5 && abs(px - target.x) >= 0.5 {
+            setPosition(el, Rect(x: px, y: cur.y, width: cur.width, height: cur.height))
+        }
+        if moveFirst {
+            setPosition(el, target)
+            timedSetSize(el, target)
+        } else {
+            timedSetSize(el, target)
+            setPosition(el, target)
+        }
+    }
+
     private func applyFrames(_ batch: [WindowID: (rect: Rect, final: Bool, moveOnly: Bool, isPark: Bool)],
                              _ dones: [@Sendable (UInt64, Int) -> Void]) {
         let t0 = nowNS()
+        // Fast WindowServer hung-app guard (~11 µs): if WindowServer already flagged this app
+        // unresponsive (beachballing), defer non-park / park writes back into `pending` with backoff
+        // instead of stalling `queue` for 250 ms OR losing the frames (especially parks) on thaw!
+        if !batch.isEmpty, SkyLight.isAppUnresponsive(pid: pid) {
+            lock.lock()
+            for (wid, req) in batch where pending[wid] == nil {
+                pending[wid] = req
+            }
+            if !dones.isEmpty {
+                pendingDone.insert(contentsOf: dones, at: 0)
+            }
+            lock.unlock()
+            let delaySec = min(1.0, 0.25 * Double(1 << min(unresponsiveRetries, 2)))
+            unresponsiveRetries = min(unresponsiveRetries + 1, 4)
+            unresponsiveRetryWork?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.unresponsiveRetryWork = nil
+                self.lock.lock()
+                let hasWork = !self.pending.isEmpty || !self.pendingDone.isEmpty || !self.deferred.isEmpty || !self.priority.isEmpty
+                let schedule = hasWork && !self.drainScheduled
+                if schedule { self.drainScheduled = true }
+                self.lock.unlock()
+                if schedule { self.drain() }
+            }
+            unresponsiveRetryWork = item
+            queue.asyncAfter(deadline: .now() + delaySec, execute: item)
+            return
+        }
+        if unresponsiveRetries > 0 {
+            unresponsiveRetries = 0
+            unresponsiveRetryWork?.cancel()
+            unresponsiveRetryWork = nil
+        }
         var finals: [(WindowID, Rect, AXUIElement, Int, Rect?, Bool)] = []   // …, frame before, crossed displays
         // Strict 3-tier order: 0 = non-park moveOnly, 1 = non-park resize, 2 = park (incoming unparks ALWAYS precede outgoing parks).
         let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool, Bool, Bool, Int)? in
@@ -664,17 +735,24 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                             setPosition(el, rect)
                         }
                     } else {
-                        let shrinking = cur.map { rect.width <= $0.width && rect.height <= $0.height } ?? false
-                        let fitsHere = cur.map { AppWorker.fitsOnScreen(x: $0.x, y: $0.y, width: rect.width, height: rect.height) } ?? false
-                        if shrinking || fitsHere {
-                            // Size before move: keeps edge-overhanging shrinks from clamping and leaves
-                            // only a 0.36 ms gap between size and origin commits.
-                            timedSetSize(el, rect)
-                            if posChanged { setPosition(el, rect) }
+                        let usesUpdateCycle = final && sizeChanged && posChanged && cur != nil
+                            && Workgroup.shared.sdkMajorVersion(for: pid) >= 26
+                        let fitsAtTarget = AppWorker.fitsOnScreen(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+                        if usesUpdateCycle, let cur, fitsAtTarget {
+                            let oldFitsAtTarget = AppWorker.fitsOnScreen(x: rect.x, y: rect.y, width: cur.width, height: cur.height)
+                            applyUpdateCycleMoveResize(el, cur: cur, target: rect, displayID: dstDisp?.id, moveFirst: oldFitsAtTarget)
                         } else {
-                            // Otherwise position first (if it changes), then size.
-                            if posChanged { setPosition(el, rect) }
-                            timedSetSize(el, rect)
+                            let shrinking = cur.map { rect.width <= $0.width && rect.height <= $0.height } ?? false
+                            let fitsHere = cur.map { AppWorker.fitsOnScreen(x: $0.x, y: $0.y, width: rect.width, height: rect.height) } ?? false
+                            if shrinking || fitsHere {
+                                // Size before move: keeps edge-overhanging shrinks from clamping.
+                                timedSetSize(el, rect)
+                                if posChanged { setPosition(el, rect) }
+                            } else {
+                                // Otherwise position first (if it changes), then size.
+                                if posChanged { setPosition(el, rect) }
+                                timedSetSize(el, rect)
+                            }
                         }
                     }
                     lastApplied[wid] = rect
@@ -1006,8 +1084,10 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// (zero extra `@MainActor` → `worker.queue` hop, zero premature neighbor hole).
     struct PrePlaceSpec: Sendable {
         let rect: Rect
-        let existingTileFrames: [Rect]
+        let existingTiles: [(wid: WindowID, frame: Rect)]
         let titleSkipRules: [AppRule]
+        let displayID: CGDirectDisplayID
+        let otherAppNeighbors: [(pid: pid_t, wid: WindowID, rect: Rect)]
     }
 
     /// Phase 1 of synchronized new-window arrival: batched AX inspection of a just-created element
@@ -1073,9 +1153,11 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
             var prePlaceTarget: Rect? = nil
             if let pre = prePlace, !dialog, resizable {
-                let isNativeTab = pre.existingTileFrames.contains {
-                    abs($0.x - frame.x) <= 6 && abs($0.y - frame.y) <= 6
-                        && abs($0.width - frame.width) <= 6 && abs($0.height - frame.height) <= 6
+                // Defer any same-app, same-frame arrival to `rescanNow` so `sync()` can tell
+                // cleanly whether the old tab left `AXWindows` (native tab) or stayed (new window).
+                let isNativeTab = pre.existingTiles.contains { existing in
+                    abs(existing.frame.x - frame.x) <= 6 && abs(existing.frame.y - frame.y) <= 6
+                        && abs(existing.frame.width - frame.width) <= 6 && abs(existing.frame.height - frame.height) <= 6
                 }
                 let matchesSkipRule = pre.titleSkipRules.contains {
                     $0.matches(bundleID: bundleID, appName: name, title: title)

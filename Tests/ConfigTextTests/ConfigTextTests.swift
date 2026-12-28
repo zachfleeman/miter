@@ -247,3 +247,19 @@ private func value(_ text: String, _ section: String, _ key: String) throws -> T
     #expect(AppVersion("0.3.2-") == nil)
     #expect(AppVersion.normalized("  v0.3.3 \n") == "0.3.3")
 }
+
+@Test func phase3OptionalConfigKeysRoundTrip() throws {
+    var text = """
+    [settings]
+    animate = true
+    dim_inactive = 0.12
+    """
+    text = TOMLEdit.set(text, section: "settings", key: "native_dim", to: .bool(true))
+    text = TOMLEdit.set(text, section: "settings", key: "trackpad_gestures", to: .bool(true))
+    text = TOMLEdit.set(text, section: "settings", key: "trackpad_gesture_fingers", to: .number(4))
+
+    #expect(try value(text, "settings", "native_dim") == .bool(true))
+    #expect(try value(text, "settings", "trackpad_gestures") == .bool(true))
+    #expect(try value(text, "settings", "trackpad_gesture_fingers") == .number(4))
+    #expect(try value(text, "settings", "dim_inactive") == .number(0.12))
+}

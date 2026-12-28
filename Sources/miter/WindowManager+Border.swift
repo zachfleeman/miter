@@ -124,72 +124,86 @@ extension WindowManager {
         return shown[wid]?.cg ?? BorderFollower.shared.cachedFloatingFrame(wid) ?? BorderFollower.shared.bounds(wid)
     }
 
-    /// Starts (or retargets) a 120 Hz pure-GPU spring glide for the active focus border when moving
-    /// focus between two visible windows on the same display (~145 ms settle, 0 AX IPC).
+    /// Starts (or retargets) a one-commit render-server `CASpringAnimation` focus-border glide
+    /// between two visible windows on the same display (~145 ms settle, native display Hz, 0 AX IPC,
+    /// zero `CADisplayLink` wakeups).
     func startBorderGlideIfEligible(from prev: WindowID?, prevFrame: CGRect?, to target: WindowID) {
         guard config.animate, let border, border.surface != nil, !NSApp.isActive,
-              let prev, prev != target, let from = prevFrame,
+              let prev, prev != target, let initialFrom = prevFrame,
               let pm = windows[prev], let tm = windows[target],
               pm.display == tm.display, isShowing(pm), isShowing(tm),
               anims[target] == nil, borderDragHold == nil, wsTransitions[tm.display] == nil,
               borderPendingUnhide == nil, borderPendingLanding == nil, !isLanding(target),
-              let to = liveBorderFrame(of: target),
-              abs(from.minX - to.minX) > 2 || abs(from.minY - to.minY) > 2
-                || abs(from.width - to.width) > 2 || abs(from.height - to.height) > 2 else { return }
-        let startRect: SpringRect
-        if var existing = borderGlide?.rect {
-            existing.retarget(to: Rect(x: to.minX, y: to.minY, width: to.width, height: to.height))
-            startRect = existing
+              let to = liveBorderFrame(of: target) else { return }
+
+        let now = nowNS()
+        let from: CGRect
+        let fromCorner: CGFloat
+        var springRect: SpringRect
+        let carryVel: GPUBorderSurface.GlideVelocity
+        if var existing = borderGlide {
+            existing.settleWork?.cancel()
+            let elapsed = min(0.25, max(0.001, Double(now &- existing.startNS) / 1e9))
+            _ = existing.rect.step(dt: elapsed, spring: .focusGlide, epsilon: 0.5, velocityEpsilon: 12.0)
+            from = existing.rect.current.cg
+            fromCorner = existing.corner
+            carryVel = GPUBorderSurface.GlideVelocity(
+                vx: existing.rect.x.velocity, vy: existing.rect.y.velocity,
+                vw: existing.rect.width.velocity, vh: existing.rect.height.velocity)
+            existing.rect.retarget(to: Rect(x: to.minX, y: to.minY, width: to.width, height: to.height))
+            springRect = existing.rect
         } else {
-            startRect = SpringRect(
+            from = initialFrom
+            fromCorner = corner(of: prev) ?? 16
+            carryVel = .zero
+            springRect = SpringRect(
                 from: Rect(x: from.minX, y: from.minY, width: from.width, height: from.height),
                 to: Rect(x: to.minX, y: to.minY, width: to.width, height: to.height))
         }
+
+        guard abs(from.minX - to.minX) > 2 || abs(from.minY - to.minY) > 2
+                || abs(from.width - to.width) > 2 || abs(from.height - to.height) > 2 else { return }
+
+        if let disp = displays.first(where: { $0.id == tm.display }) {
+            let union = from.union(to)
+            guard union.width <= disp.frame.width + 64 && union.height <= disp.frame.height + 64 else { return }
+        }
+
         let sp = borderSpace(for: target)
         let c = corner(of: target) ?? 16
-        let now = nowNS()
-        borderGlide = BorderGlideAnim(display: tm.display, target: target, corner: c, space: sp, rect: startRect, lastStepNS: now)
+        borderGlideGen &+= 1
+        let gen = borderGlideGen
+
+        let settleDelay = GPUBorderSurface.focusGlideSettlingDuration + 0.02
+        let settleWork = DispatchWorkItem { [weak self] in
+            guard let self, let bg = self.borderGlide, bg.gen == gen else { return }
+            self.borderGlide = nil
+            BorderFollower.shared.setGlideActive(false)
+            let finalRect = bg.rect.target.cg
+            self.borderDrawnAt = finalRect
+            self.followBorder(bg.target, around: finalRect)
+            self.border?.show(around: finalRect, corner: bg.corner, space: bg.space)
+            self.refreshBorderOrder()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: settleWork)
+
+        borderGlide = BorderGlideAnim(display: tm.display, target: target, corner: c, space: sp,
+                                      rect: springRect, startNS: now, gen: gen, settleWork: settleWork)
         borderDrawnAt = to
         // Keep `BorderFollower` aware of `target` + `glideActive = true` so if `target` moves or
         // resizes mid-glide, `cid2` cancels the glide immediately and takes over at 0.17 ms!
         followBorder(target, around: to)
         BorderFollower.shared.setGlideActive(true)
         border.order(above: target, level: level(of: target), space: sp)
-        tickBorderGlide(dt: 1.0 / 120.0, initialStep: true)
-        ensureTickerRunning()
+        border.glideServer(from: from, fromCorner: fromCorner, to: to, toCorner: c,
+                           velocity: carryVel, space: sp, displayID: tm.display)
     }
 
     func cancelBorderGlide() {
-        guard borderGlide != nil else { return }
+        guard let bg = borderGlide else { return }
+        bg.settleWork?.cancel()
         borderGlide = nil
         BorderFollower.shared.setGlideActive(false)
-    }
-
-    func tickBorderGlide(dt: Double, initialStep: Bool = false) {
-        guard var bg = borderGlide, let border else { return }
-        let now = nowNS()
-        let stepDt: Double
-        if initialStep {
-            stepDt = dt
-        } else {
-            let elapsedNS = now &- bg.lastStepNS
-            if elapsedNS < 1_000_000 { return }
-            stepDt = min(0.05, Double(elapsedNS) / 1e9)
-        }
-        bg.lastStepNS = now
-        let settled = bg.rect.step(dt: stepDt, spring: .focusGlide, epsilon: 0.5, velocityEpsilon: 12.0)
-        if settled {
-            let finalRect = bg.rect.target.cg
-            borderGlide = nil
-            BorderFollower.shared.setGlideActive(false)
-            borderDrawnAt = finalRect
-            followBorder(bg.target, around: finalRect)
-            border.show(around: finalRect, corner: bg.corner, space: bg.space)
-            refreshBorderOrder()
-        } else {
-            borderGlide = bg
-            border.glideStep(to: bg.rect.current.cg, corner: bg.corner, space: bg.space)
-        }
     }
 
     func focus(_ target: WindowID, afterFrames: Bool = false, afterSwitch: Bool = false, glideBorder: Bool = true) {
@@ -528,7 +542,7 @@ extension WindowManager {
     func updateDimOverlays() {
         let strength = effectiveDimInactive
         guard strength > 0.005 else {
-            dimFades.removeAll()
+            if NativeDimmer.shared.hasDimmedWindows { NativeDimmer.shared.restoreAll() }
             if !dimOverlays.isEmpty {
                 for d in dimOverlays.values { WindowManager.dimQueue.async { d.close() } }
                 dimOverlays = [:]
@@ -536,7 +550,7 @@ extension WindowManager {
             return
         }
         if NSApp.isActive || !anims.isEmpty || borderDragHold != nil || !wsTransitions.isEmpty {
-            dimFades.removeAll()
+            if NativeDimmer.shared.hasDimmedWindows { NativeDimmer.shared.restoreAll() }
             for d in dimOverlays.values { WindowManager.dimQueue.async { d.hide() } }
             return
         }
@@ -544,17 +558,29 @@ extension WindowManager {
         for (wid, m) in windows where wid != focused && !m.floating && isShowing(m) && !isClosing(wid) {
             if let r = shownFrame(wid, m) { frames[wid] = r }
         }
-        let now = nowNS()
+        // Optional crash-journaled native WindowServer per-window brightness dimming (`native_dim = true`).
+        if config.nativeDim {
+            if !dimOverlays.isEmpty {
+                for d in dimOverlays.values { WindowManager.dimQueue.async { d.close() } }
+                dimOverlays = [:]
+            }
+            NativeDimmer.shared.sync(targets: Set(frames.keys.map { CGWindowID($0) }), strength: strength)
+            return
+        }
+        if NativeDimmer.shared.hasDimmedWindows { NativeDimmer.shared.restoreAll() }
+
         let smoothFade = config.animate
-        // Fade out (or immediately close) overlays no longer dimming an unfocused visible tile.
+        let dimQ = WindowManager.dimQueue
+        // One-commit render-server fade-out (or immediate close) for overlays no longer dimming a tile.
         for (wid, d) in dimOverlays where frames[wid] == nil {
             dimOverlays[wid] = nil
             if smoothFade && windows[wid].map(isShowing) == true && wid == focused {
-                let startAlpha = dimFades[wid]?.alpha ?? 1.0
-                dimFades[wid] = DimFadeAnim(surface: d, alpha: startAlpha, target: 0.0, speed: 8.5, lastStepNS: now, closeOnZero: true)
+                let range = windows[wid].map { DisplayLinkTicker.frameRateRange(for: $0.display) }
+                dimQ.async {
+                    d.fadeOut(duration: 0.14, frameRateRange: range, close: true, queue: dimQ)
+                }
             } else {
-                dimFades[wid] = nil
-                WindowManager.dimQueue.async { d.close() }
+                dimQ.async { d.close() }
             }
         }
         let scale = cachedMaxScale > 0 ? cachedMaxScale : Double(NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0)
@@ -563,10 +589,6 @@ extension WindowManager {
             let isNew: Bool
             if let existing = dimOverlays[wid] {
                 overlay = existing
-                isNew = false
-            } else if let fading = dimFades.removeValue(forKey: wid) {
-                dimOverlays[wid] = fading.surface
-                overlay = fading.surface
                 isNew = false
             } else if let created = GPUDimSurface(strength: strength, scale: scale) {
                 dimOverlays[wid] = created
@@ -578,54 +600,11 @@ extension WindowManager {
             let c = corner(of: wid) ?? 16
             let lvl = Int32(level(of: wid))
             let sp = borderSpace(for: wid)
-            if smoothFade && isNew {
-                dimFades[wid] = DimFadeAnim(surface: overlay, alpha: 0.08, target: 1.0, speed: 8.5, lastStepNS: now, closeOnZero: false)
-                WindowManager.dimQueue.async {
-                    overlay.show(over: CGWindowID(wid), frame: frame, corner: c, level: lvl, space: sp, alpha: 0.08)
-                }
-            } else {
-                let targetAlpha: Float = dimFades[wid].map { Float($0.alpha) } ?? 1.0
-                if dimFades[wid] != nil {
-                    dimFades[wid]?.target = 1.0
-                }
-                WindowManager.dimQueue.async {
-                    overlay.show(over: CGWindowID(wid), frame: frame, corner: c, level: lvl, space: sp, alpha: targetAlpha)
-                }
-            }
-        }
-        if !dimFades.isEmpty { ensureTickerRunning() }
-    }
-
-    func tickDimFades(dt: Double) {
-        let now = nowNS()
-        for wid in Array(dimFades.keys) {
-            guard var f = dimFades[wid] else { continue }
-            let elapsedNS = now &- f.lastStepNS
-            if elapsedNS < 1_000_000 { continue }
-            let stepDt = min(0.05, Double(elapsedNS) / 1e9)
-            f.lastStepNS = now
-            let delta = f.speed * stepDt
-            if f.alpha < f.target {
-                f.alpha = min(f.target, f.alpha + delta)
-            } else {
-                f.alpha = max(f.target, f.alpha - delta)
-            }
-            let surf = f.surface
-            let a = Float(f.alpha)
-            if abs(f.alpha - f.target) <= 0.005 {
-                dimFades[wid] = nil
-                if f.target <= 0.005 {
-                    let closeIt = f.closeOnZero
-                    WindowManager.dimQueue.async {
-                        if closeIt { surf.close() } else { surf.setAlpha(0) }
-                    }
-                } else {
-                    let targetAlpha = Float(f.target)
-                    WindowManager.dimQueue.async { surf.setAlpha(targetAlpha) }
-                }
-            } else {
-                dimFades[wid] = f
-                WindowManager.dimQueue.async { surf.setAlpha(a) }
+            let range = windows[wid].map { DisplayLinkTicker.frameRateRange(for: $0.display) }
+            let fadeDur: CFTimeInterval = (smoothFade && isNew) ? 0.14 : 0
+            WindowManager.dimQueue.async {
+                overlay.show(over: CGWindowID(wid), frame: frame, corner: c, level: lvl, space: sp,
+                             fadeDuration: fadeDur, frameRateRange: range)
             }
         }
     }

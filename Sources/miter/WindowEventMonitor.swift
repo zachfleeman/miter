@@ -61,7 +61,15 @@ final class WindowEventMonitor: @unchecked Sendable {
     private var fastPIDs: Set<pid_t> = []
     private var coalescedFastWids: Set<UInt32> = []
     private var coalescedRemovedWids: Set<UInt32> = []
+    private var mappedWids: Set<UInt32> = []
+    private var _secureInputActive = false
     private let coalesceQueue = DispatchQueue(label: "miter.window-events-coalesce", qos: .utility)
+
+    /// True while macOS Secure Text Input is active (`752`/`753`), during which `CGEventTap` cannot see keys.
+    var secureInputActive: Bool {
+        os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
+        return _secureInputActive
+    }
 
     /// Fired on `@MainActor` when a managed window is destroyed (`804`).
     nonisolated(unsafe) var onWindowTerminated: ((UInt32) -> Void)?
@@ -73,6 +81,8 @@ final class WindowEventMonitor: @unchecked Sendable {
     /// Fired directly on `cid3` (fast, lock-free safe) when any window maps onto a Space (`1325`)
     /// so `AppSwitchMailbox` can wake immediately from its show-before-hide readiness wait.
     nonisolated(unsafe) var onWindowMappedOffMain: ((UInt32) -> Void)?
+    /// Fired on `@MainActor` when Secure Text Input toggles (`752` on, `753` off).
+    nonisolated(unsafe) var onSecureInputChanged: ((Bool) -> Void)?
 
     func start() {
         os_unfair_lock_lock(&lock); let first = !started; started = true; os_unfair_lock_unlock(&lock)
@@ -89,8 +99,10 @@ final class WindowEventMonitor: @unchecked Sendable {
             api.portOptions(mp, 0x40)
             let rl = CFRunLoopGetCurrent()
             CFRunLoopAddSource(rl, CFMachPortCreateRunLoopSource(nil, mp, 0), .defaultMode)
-            // 1325: Space window added; 1326: Space window removed; 804: per-window terminated.
-            for ev: UInt32 in [1325, 1326, 804] {
+            // 1325: Space window added; 1326: Space window removed; 804: per-window terminated;
+            // 1329: current Space changed (invalidates Space cache immediately);
+            // 752/753: Secure Text Input on/off (key-tap visibility).
+            for ev: UInt32 in [1325, 1326, 804, 1329, 752, 753] {
                 _ = api.register(c, { ev, data, len, _ in WindowEventMonitor.shared.event(ev, data, len) }, ev, nil)
             }
             os_unfair_lock_lock(&lock); cid3 = c; runLoop = rl; os_unfair_lock_unlock(&lock)
@@ -110,13 +122,23 @@ final class WindowEventMonitor: @unchecked Sendable {
         while let e = api.nextEvent(c) { e.release() }
     }
 
-    /// Keep all managed windows registered on `cid3` so `804` (`kCGSWindowIsTerminated`) fires immediately on close.
+    /// Keep all managed windows registered on `cid3` so `804` (`kCGSWindowIsTerminated`) fires immediately on close,
+    /// and prime SkyLight's in-process window mapping (`SLSWindowIsOrderedIn`, off-main) so later
+    /// `SLSGetWindowBounds` calls drop from 25–58 µs RPC to ~0.7 µs shared-memory reads.
     func setManaged(_ windows: Set<UInt32>) {
         guard let api else { return }
         os_unfair_lock_lock(&lock)
         let same = windows == managed
+        let newlyAdded = windows.subtracting(mappedWids)
+        mappedWids.formIntersection(windows)
+        mappedWids.formUnion(newlyAdded)
         managed = windows
         os_unfair_lock_unlock(&lock)
+        if !newlyAdded.isEmpty {
+            coalesceQueue.async {
+                for wid in newlyAdded { SkyLight.primeWindowMapping(wid) }
+            }
+        }
         if !same { rerequest(api) }
     }
 
@@ -162,6 +184,18 @@ final class WindowEventMonitor: @unchecked Sendable {
     }
 
     private func event(_ ev: UInt32, _ data: UnsafeMutableRawPointer?, _ len: Int) {
+        if ev == 1329 {
+            SkyLight.invalidateSpacesCache()
+            return
+        }
+        if ev == 752 || ev == 753 {
+            let on = (ev == 752)
+            os_unfair_lock_lock(&lock)
+            _secureInputActive = on
+            os_unfair_lock_unlock(&lock)
+            DispatchQueue.main.async { WindowEventMonitor.shared.onSecureInputChanged?(on) }
+            return
+        }
         guard let api, let data else { return }
         if ev == 804 {
             guard len >= 4 else { return }

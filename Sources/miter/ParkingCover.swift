@@ -145,6 +145,17 @@ final class ParkingCovers {
         // Run WallpaperAgent XPC (`desktopImageURL` / `desktopImageOptions`) and thumbnail decoding
         // completely off `@MainActor` so a cold WallpaperAgent wake never stalls input or switches.
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            if ParkingCovers.usesDynamicWallpaperProvider() {
+                let key = "dynamic|\(left)|\(Int(display.width))x\(Int(display.height))x\(Int(height))@\(scale)"
+                guard previousKey != key else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.paintGen[id] == gen, let cover = self.covers[id] else { return }
+                    self.painted[id] = key
+                    cover.contentView?.layer?.contents = nil
+                    cover.contentView?.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1).cgColor
+                }
+                return
+            }
             guard let url = NSWorkspace.shared.desktopImageURL(for: box.value) else { return }
             let opts = NSWorkspace.shared.desktopImageOptions(for: box.value) ?? [:]
             let fillColor = (opts[.fillColor] as? NSColor)?.usingColorSpace(.sRGB)?.cgColor
@@ -162,6 +173,20 @@ final class ParkingCovers {
                 cover.contentView?.layer?.contents = image
             }
         }
+    }
+
+    /// Inspects macOS's `com.apple.wallpaper/Store/Index.plist` off-main to detect aerial/video/dynamic
+    /// wallpaper providers where `NSWorkspace.desktopImageURL` returns a stale static image.
+    nonisolated static func usesDynamicWallpaperProvider() -> Bool {
+        let path = NSString(string: "~/Library/Application Support/com.apple.wallpaper/Store/Index.plist").expandingTildeInPath
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let allSpaces = root["AllSpacesAndDisplays"] as? [String: Any],
+              let desktop = allSpaces["Desktop"] as? [String: Any],
+              let content = desktop["Content"] as? [String: Any],
+              let choices = content["Choices"] as? [[String: Any]],
+              let provider = choices.first?["Provider"] as? String else { return false }
+        return provider.contains("aerials") || provider.contains("video") || provider.contains("macintosh")
     }
 
     /// Render the wallpaper strip as macOS lays it out on `display`.

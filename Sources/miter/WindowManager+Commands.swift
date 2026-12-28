@@ -501,7 +501,10 @@ extension WindowManager {
             if border != nil { BorderFollower.shared.start() }
             updateBorder()
         }
-        if abs(old.dimInactive - config.dimInactive) > 0.001 {
+        if abs(old.dimInactive - config.dimInactive) > 0.001 || old.nativeDim != config.nativeDim {
+            if !config.nativeDim || config.dimInactive <= 0.005 {
+                NativeDimmer.shared.restoreAll()
+            }
             let dims = Array(dimOverlays.values)
             dimOverlays = [:]
             if !dims.isEmpty { WindowManager.dimQueue.async { for d in dims { d.close() } } }
@@ -566,11 +569,8 @@ extension WindowManager {
             for pid in Array(appHidden.union(appHideLate)) { unhideApp(pid, parkHidden: true) }
             updateCovers()
         }
-        if config.screenCaptureTransitions && !hidesInSpace {
-            WorkspaceCurtain.shared.warmDisplays()
-        } else {
-            cancelAllCurtains()
-            WorkspaceCurtain.shared.clearCache()
+        if old.trackpadGestures != config.trackpadGestures || old.trackpadGestureFingers != config.trackpadGestureFingers {
+            syncTrackpadGestures()
         }
         if old.masterRatio != config.masterRatio {
             // Workspaces still at the old default master width follow the new one.
@@ -590,6 +590,7 @@ extension WindowManager {
     /// Runs a command; returns what it did (one line), as logged.
     @discardableResult
     func run(_ command: Command, from source: String = "") -> String {
+        Workgroup.shared.beginBurst()
         floatingCache = nil
         recoverStuckDrag()
         // Still holding the saved layout from the start, and the screen is in use (an unlock,

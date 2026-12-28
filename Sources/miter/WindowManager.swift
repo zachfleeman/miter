@@ -208,24 +208,9 @@ final class WindowManager {
         let corner: CGFloat
         let space: UInt64
         var rect: SpringRect
-        var lastStepNS: UInt64
-    }
-    struct DimFadeAnim {
-        let surface: GPUDimSurface
-        var alpha: Double
-        var target: Double
-        let speed: Double      // alpha units per second (~8.3 -> 120 ms)
-        var lastStepNS: UInt64
-        let closeOnZero: Bool
-    }
-    struct CurtainAnim {
-        let display: CGDirectDisplayID
-        let surface: WorkspaceCurtainSurface
-        let direction: Double
-        let style: Config.WorkspaceTransition
-        let clipRect: CGRect
-        var progress: SpringValue
-        var lastStepNS: UInt64
+        var startNS: UInt64
+        let gen: UInt64
+        var settleWork: DispatchWorkItem?
     }
     struct WorkspaceTransitionAnim {
         let display: CGDirectDisplayID
@@ -250,8 +235,7 @@ final class WindowManager {
     }
     var anims: [WindowID: Anim] = [:]
     var borderGlide: BorderGlideAnim?
-    var dimFades: [WindowID: DimFadeAnim] = [:]
-    var curtainAnims: [CGDirectDisplayID: CurtainAnim] = [:]
+    var borderGlideGen: UInt64 = 0
     var wsTransitions: [CGDirectDisplayID: WorkspaceTransitionAnim] = [:]
     var scratchAnim: ScratchpadAnim?
     var closePopouts: [WindowID: ClosePopoutAnim] = [:]
@@ -259,8 +243,7 @@ final class WindowManager {
     var openedAt: [WindowID: Rect] = [:]   // first frame of a new window
     let displayLink = DisplayLinkTicker()
     var hasActiveAnimations: Bool {
-        !anims.isEmpty || !wsTransitions.isEmpty || borderGlide != nil || !dimFades.isEmpty
-            || scratchAnim != nil || !closePopouts.isEmpty || !curtainAnims.isEmpty
+        !anims.isEmpty || !wsTransitions.isEmpty || scratchAnim != nil || !closePopouts.isEmpty
     }
     var curve: CubicBezier { config.animationCurve }
 
@@ -357,8 +340,6 @@ final class WindowManager {
     var borderPendingLandingGen: UInt64 = 0
     /// Last time `refreshBorderOrder()` scheduled a check (coalesces 5–6× bursts within 15 ms).
     var lastBorderOrderAt: UInt64 = 0
-    /// Monotonic counter invalidating in-flight ScreenCaptureKit workspace curtains on rapid switches.
-    var curtainGen: [CGDirectDisplayID: UInt64] = [:]
     /// Cached primary display height and max backing scale (updated only in `start()` / `displaysChanged()`).
     var cachedPrimaryHeight: CGFloat = 0
     var cachedMaxScale: Double = 2.0
@@ -391,6 +372,10 @@ final class WindowManager {
     var dimOverlays: [WindowID: GPUDimSurface] = [:]
     var levels: [WindowID: Int] = [:]
     var pendingMetaFetch: Set<WindowID> = []
+    /// Windows recently destroyed via `804` (`kCGSWindowIsTerminated`), filtered out of in-flight `discover()`.
+    var terminatedAt: [WindowID: UInt64] = [:]
+    /// PIDs observed using native AppKit tabs (routes `804` closes through full `sync()` tab promotion).
+    var tabbedPIDs: Set<pid_t> = []
     var orderWatch: Timer?
     /// For focus follows mouse; cleared when miter acts or a window moves.
     var floatingCache: (at: UInt64, frames: [WindowID: Rect])?
@@ -398,6 +383,8 @@ final class WindowManager {
     // MARK: Startup
 
     func start() {
+        // Always recover any windows left natively dimmed by a prior crashed process.
+        NativeDimmer.shared.recoverFromPreviousRun()
         if hidesInSpace || SpaceHider.shared.compositorAvailable || usesAppHiding {
             // 10 s (tests: scaled with the grace periods).
             let counter = hiddenCount
@@ -462,9 +449,7 @@ final class WindowManager {
         // Covers are created lazily when a split-workspace app actually parks (zero startup WallpaperAgent XPC).
         log("displays: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
         for d in displays { adoptHome(d.id) }
-        if config.screenCaptureTransitions && !hidesInSpace {
-            WorkspaceCurtain.shared.warmDisplays()
-        }
+        syncTrackpadGestures()
         warmResolvedApps()
 
         let nc = NSWorkspace.shared.notificationCenter
@@ -637,6 +622,8 @@ final class WindowManager {
         if asleep {
             screenAsleep = true
             WindowEventMonitor.shared.setScreenUnreliable(true)
+            TrackpadGestures.shared.stop()
+            NativeDimmer.shared.restoreAll()
             return
         }
         // Any wake while the lock screen is up (DidWake and ScreensDidWake both come then):
@@ -644,6 +631,8 @@ final class WindowManager {
         if sessionLocked {
             locked = true; screenAsleep = true
             WindowEventMonitor.shared.setScreenUnreliable(true)
+            TrackpadGestures.shared.stop()
+            NativeDimmer.shared.restoreAll()
             return
         }
         locked = false
@@ -652,6 +641,7 @@ final class WindowManager {
         keptAsleep = []
         settleUntil = nowNS() + 3_000_000_000
         WindowEventMonitor.shared.setScreenUnreliable(true)
+        syncTrackpadGestures()
         for d in displays where homeless.contains(d.id) { adoptHome(d.id) }
         if trustedAt == nil, !noDesktop { trustedAt = settleUntil }      // (else: when a desktop shows)
         // Rescan once things settle.
@@ -660,6 +650,7 @@ final class WindowManager {
             WindowEventMonitor.shared.setScreenUnreliable(self.screenUnreliable)
             guard !self.screenUnreliable else { return }
             self.desktopMayBeBack()
+            self.syncTrackpadGestures()
             self.log("screen back: rescanning all apps")
             for pid in self.workers.keys { self.scheduleRescan(pid) }
             // Re-park any corner-parked windows macOS pushed back on screen during lock-screen wake.
@@ -671,7 +662,23 @@ final class WindowManager {
         }
     }
 
+    func syncTrackpadGestures() {
+        guard config.trackpadGestures, !screenAsleep, !locked else {
+            TrackpadGestures.shared.stop()
+            return
+        }
+        _ = TrackpadGestures.shared.start(fingers: config.trackpadGestureFingers) { [weak self] forward in
+            DispatchQueue.main.async {
+                guard let self, self.config.trackpadGestures, !self.screenAsleep, !self.locked else { return }
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                self.run(.stepWorkspace(forward: forward, skipEmpty: false, onDisplay: true), from: "trackpad")
+            }
+        }
+    }
+
     func removeApp(_ pid: pid_t) {
+        Workgroup.shared.forgetSDK(for: pid)
+        tabbedPIDs.remove(pid)
         if cachedFinderPID == pid { cachedFinderPID = 0 }
         appHidden.remove(pid)
         hiddenAppPIDs.set(appHidden)
@@ -1096,7 +1103,7 @@ final class WindowManager {
     /// while preserving un-overwritten hides on mid-wait abort so rapid mashing never strands apps.
     final class AppSwitchMailbox: @unchecked Sendable {
         private let cond = NSCondition()
-        private let queue = DispatchQueue(label: "miter.app-switch", qos: .userInteractive)
+        private let queue = Workgroup.shared.makeWorkloop(label: "miter.app-switch")
         private var batchDepth = 0
         private var desired: [pid_t: Bool] = [:]        // true = unhide, false = hide
         private var front: (pid: pid_t, wid: CGWindowID)? = nil
@@ -1202,7 +1209,7 @@ final class WindowManager {
             cond.unlock()
         }
 
-        func flushSync() { queue.sync {} }
+        func flushSync() { Workgroup.syncWorkloop(queue) {} }
 
         private func drain() {
             while true {
@@ -1233,7 +1240,10 @@ final class WindowManager {
                     }
                 }
                 if let act {
-                    if !SkyLight.activateProcess(pid: act.pid, wid: act.wid) {
+                    // Use `dontUnhide` (0x800) only if this PID wasn't requested to unhide and is currently hidden,
+                    // preventing stale activations from accidentally flashing an outgoing hidden app.
+                    let keepHidden = ops[act.pid] == false
+                    if !SkyLight.activateProcess(pid: act.pid, wid: act.wid, dontUnhide: keepHidden) {
                         let p = act.pid
                         DispatchQueue.main.async { _ = NSRunningApplication(processIdentifier: p)?.activate() }
                     }
@@ -1621,7 +1631,6 @@ final class WindowManager {
         landingSince[wid] = nil; pendingSelfCheck.remove(wid); mouseDeferredSelfCheck.remove(wid)
         clippedTiles.remove(wid)
         closePopouts[wid] = nil
-        dimFades[wid] = nil
         if let dim = dimOverlays.removeValue(forKey: wid) { WindowManager.dimQueue.async { dim.close() } }
         BorderFollower.shared.forgetWindow(wid)
         let home = (display ?? windows[wid]?.display).map { homeSpace($0) } ?? 0
@@ -1919,8 +1928,14 @@ final class WindowManager {
     /// show dialogs at the modal panel level).
     nonisolated static let appLayers: Set<Int> = [0, 3, 8]
 
-    func sync(worker: AppWorker, found: [DiscoveredWindow], keep: Set<WindowID> = [], isFront: Bool? = nil, appFocused: WindowID? = nil) {
+    func sync(worker: AppWorker, found rawFound: [DiscoveredWindow], keep: Set<WindowID> = [], isFront: Bool? = nil, appFocused: WindowID? = nil) {
         let pid = worker.pid
+        let syncNow = nowNS()
+        terminatedAt = terminatedAt.filter { syncNow &- $0.value < 5_000_000_000 }
+        let found = rawFound.filter { w in
+            guard let t = terminatedAt[w.wid] else { return true }
+            return syncNow &- t >= 2_000_000_000
+        }
         let current = Set(windows.filter { $0.value.pid == pid }.map(\.key))
         var touched = Set<CGDirectDisplayID>()
         let appIsFront = isFront ?? (activeAppPID == pid)
@@ -2143,18 +2158,26 @@ final class WindowManager {
     /// inspected window using exact `sync()` rules (tabs, `app_rules`, `fullscreenHome`, `minSizes`,
     /// `slots`), then inserts and lays out BOTH the new window AND its existing neighbors in the
     /// exact same turn — zero premature shrink hole, zero 50–250 ms post-show resize lag.
-    func adoptCreated(_ w: DiscoveredWindow?, onScreen: Bool, inspectNS: UInt64, doneAt: UInt64, inspectDetail: String, eventAt: UInt64, worker: AppWorker) {
+    func adoptCreated(_ w: DiscoveredWindow?, onScreen: Bool, inspectNS: UInt64, doneAt: UInt64, inspectDetail: String, eventAt: UInt64, worker: AppWorker, speculativeDisplay: CGDirectDisplayID? = nil) {
         let pid = worker.pid
-        guard let w else { rescanNow(pid); return }
-        if windows[w.wid] != nil { return }
-        if w.dialog && !onScreen { return }
-        // Native tabs (`sameFrame` matches an existing showing tile of this app) and start-up/sleep/restore
-        // windows defer cleanly to `rescanNow` so `sync()` handles tab swaps & layout restore.
-        if !w.dialog, windows.contains(where: { $0.value.pid == pid && !$0.value.floating && isShowing($0.value) && sameFrame($0.key, w.frame) }) {
+        func rollbackSpeculative() {
+            if let sd = speculativeDisplay { layout([sd], animated: false) }
+        }
+        guard let w else { rollbackSpeculative(); rescanNow(pid); return }
+        if windows[w.wid] != nil { rollbackSpeculative(); return }
+        if w.dialog && !onScreen { rollbackSpeculative(); return }
+        // Native tabs (same-app, same-frame arrival) and start-up/sleep/restore windows defer
+        // cleanly to `rescanNow` so `sync()` decides whether the old window left `AXWindows`.
+        if !w.dialog, windows.contains(where: {
+            $0.value.pid == pid && !$0.value.floating && isShowing($0.value) && sameFrame($0.key, w.frame)
+        }) {
+            rollbackSpeculative()
             rescanNow(pid)
             return
         }
-        if starting || screenUnreliable || away || savedPlace(w.wid, pid: pid) != nil || placeInTrees(w.wid) != nil {
+        let hasSlot = worker.bundleID.flatMap { slots[$0]?.isEmpty == false } == true
+        if (starting && !hasSlot) || screenUnreliable || away || savedPlace(w.wid, pid: pid) != nil || placeInTrees(w.wid) != nil {
+            rollbackSpeculative()
             rescanNow(pid)
             return
         }
@@ -2204,6 +2227,7 @@ final class WindowManager {
         }
         openedAt[w.wid] = w.frame
         if let set = spaces[home.id], workspace != set.active {
+            if let sd = speculativeDisplay { layout([sd], animated: false) }
             if !floating, !(spot.map { set.trees[workspace].insert(w.wid, at: $0) } ?? false) {
                 set.trees[workspace].insert(w.wid, splitting: set.lastFocused[workspace])
             }
@@ -2271,6 +2295,7 @@ final class WindowManager {
             // focus border box over the wallpaper while resizing into their new tile.
             deferBorderLanding(for: wid)
         }
+        if let sd = speculativeDisplay { touched.insert(sd) }
         // Synchronized arrival: both the new window AND existing neighbors receive their new tiles together.
         layout(touched)
         if let wid = willFocusNew {
@@ -2287,7 +2312,8 @@ final class WindowManager {
     /// dry-run copy of the active workspace layout (zero premature neighbor shrink), so
     /// `inspectCreated` can size & position the window on the very first AX turn.
     func predictNewWindowTile(for worker: AppWorker) -> AppWorker.PrePlaceSpec? {
-        guard !stillRestoring(worker.pid), !screenUnreliable, !away else { return nil }
+        let hasSlot = worker.bundleID.flatMap { slots[$0]?.isEmpty == false } == true
+        guard (!stillRestoring(worker.pid) || hasSlot), !screenUnreliable, !away else { return nil }
         guard !fullscreenHome.values.contains(where: { $0.pid == worker.pid }) else { return nil }
         let d: Display
         let set: WorkspaceSet
@@ -2324,26 +2350,37 @@ final class WindowManager {
         }()
         let existingLookup = minSizeLookup
         let dryLookup: (WindowID) -> MinSize? = { w in w == dummy ? seedMin : existingLookup(w) }
-        let rect: Rect?
+        let allFrames: [WindowID: Rect]
         if set.modes[ws] == .master {
-            let frames = MasterStack.frames(set.trees[ws].windowIDs + [dummy], in: d.visible,
-                                            gap: config.innerGap, outer: config.outerGap,
-                                            ratio: set.masterRatio[ws], minSize: dryLookup)
-            rect = frames[dummy]
+            allFrames = MasterStack.frames(set.trees[ws].windowIDs + [dummy], in: d.visible,
+                                           gap: config.innerGap, outer: config.outerGap,
+                                           ratio: set.masterRatio[ws], minSize: dryLookup)
         } else {
             let dry = Dwindle()
             dry.restore(set.trees[ws].saved)
             dry.minSize = dryLookup
             dry.insert(dummy, splitting: splitBy, in: d.visible, gap: config.innerGap)
-            rect = dry.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap,
-                              stackOffset: config.stackOffset)[dummy]
+            allFrames = dry.frames(in: d.visible, gap: config.innerGap, outer: config.outerGap,
+                                   stackOffset: config.stackOffset)
         }
-        guard let target = rect else { return nil }
-        let existingFrames: [Rect] = windows.compactMap { wid, m in
-            guard m.pid == worker.pid, !m.floating, isShowing(m) else { return nil }
-            return restingFrame(wid) ?? shown[wid]
+        guard let target = allFrames[dummy] else { return nil }
+        let existingTiles: [(wid: WindowID, frame: Rect)] = windows.compactMap { wid, m in
+            guard m.pid == worker.pid, !m.floating, isShowing(m),
+                  let f = restingFrame(wid) ?? shown[wid] else { return nil }
+            return (wid, f)
         }
-        return AppWorker.PrePlaceSpec(rect: target, existingTileFrames: existingFrames, titleSkipRules: titleSkipRules)
+        // Only pre-move OTHER-app neighbors when a reserved slot exists (high confidence a real tile
+        // is arriving); same-app neighbors stay behind `inspectCreated` on that app's serial queue.
+        var otherNeighbors: [(pid: pid_t, wid: WindowID, rect: Rect)] = []
+        if let bid = worker.bundleID, slots[bid]?.isEmpty == false {
+            for (wid, rect) in allFrames where wid != dummy {
+                guard let m = windows[wid], m.pid != worker.pid, !m.floating,
+                      !dragging.contains(wid), shown[wid] != rect else { continue }
+                otherNeighbors.append((m.pid, wid, rect))
+            }
+        }
+        return AppWorker.PrePlaceSpec(rect: target, existingTiles: existingTiles, titleSkipRules: titleSkipRules,
+                                      displayID: d.id, otherAppNeighbors: otherNeighbors)
     }
 
     /// Whether `wid` was last at `frame` (a new tab window takes its tab group's frame).
@@ -2399,9 +2436,11 @@ final class WindowManager {
         let hKey = "\(m.display):\(m.workspace)"
         if let idx = focusHistory[hKey]?.firstIndex(of: old) { focusHistory[hKey]?[idx] = new }
         if focused == old { focused = new }
+        NativeDimmer.shared.clear(windowIDs: [CGWindowID(old)])
         syncCompositorSpaces()
         updateWatched()
         updateBorder()
+        tabbedPIDs.insert(worker.pid)
         log("~ window \(old) → \(new) \(worker.name) (tab)")
     }
 
@@ -2497,6 +2536,8 @@ final class WindowManager {
             }
         }
         if !wids.isEmpty {
+            let cgWids = wids.map { CGWindowID($0) }
+            NativeDimmer.shared.clear(windowIDs: cgWids)
             WindowEventMonitor.shared.setManaged(Set(windows.keys))
             BorderFollower.shared.setAnimating(Set(anims.keys))
             updateWatched()
@@ -2612,17 +2653,39 @@ final class WindowManager {
     }
 
     /// Synchronous WindowServer termination (`804` on `cid3`): immediately hides the border on close
-    /// (`0 ms` lag) and schedules a 12 ms rescan (preserving AppKit native tab promotion while
-    /// cutting close-to-reflow latency on both external and Miter-initiated closes).
+    /// (`0 ms` lag), records `terminatedAt` so in-flight `discover()` can't revive the dead ID, and
+    /// after a 12 ms native-tab check removes and reflows directly if no unmanaged same-PID window
+    /// took its place (apps observed using native tabs always route through full `sync()`).
     func handleWindowTerminated(_ wid: WindowID) {
+        let at = nowNS()
+        terminatedAt[wid] = at
         guard let m = windows[wid] else { return }
         if !isClosing(wid) {
-            let at = nowNS()
             lastCloseAt = at
             closing[wid] = at
             if wid == focused { updateBorder(); applyBorder() }
         }
-        scheduleRescan(m.pid, delay: 0.012)
+        let pid = m.pid
+        let disp = m.display
+        if tabbedPIDs.contains(pid) || screenUnreliable || awayOn(disp) {
+            scheduleRescan(pid, delay: 0.015)
+            return
+        }
+        let knownManaged = Set(windows.keys)
+        // Check off-main after 12 ms whether an unmanaged same-PID window ordered in (native tab promotion).
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.012) { [weak self] in
+            let onScreen = WindowManager.onScreenWindows(fresh: true)
+            let possibleTab = onScreen.contains { $0.value == pid && !knownManaged.contains($0.key) }
+            DispatchQueue.main.async {
+                guard let self, let live = self.windows[wid] else { return }
+                if possibleTab || self.tabbedPIDs.contains(pid) || self.screenUnreliable || self.awayOn(live.display) {
+                    self.rescanNow(pid)
+                } else {
+                    self.removeWindows([wid], why: "closed (804)")
+                    self.scheduleRescan(pid, delay: 0.04)
+                }
+            }
+        }
     }
 
     /// WindowServer Space-membership map (`1325` on `cid3`, instant 0 ms for launching/retrying PIDs,
@@ -2656,7 +2719,7 @@ final class WindowManager {
             rescanNow(pid, for: wid)
         } else {
             let hasSlot = workers[pid]?.bundleID.flatMap { slots[$0]?.isEmpty == false } == true
-            scheduleRescan(pid, delay: hasSlot ? 0.06 : 0.035)
+            scheduleRescan(pid, delay: hasSlot ? 0.15 : 0.035)
         }
     }
 
@@ -2894,11 +2957,34 @@ final class WindowManager {
             let eventAt = nowNS()
             inspectInFlight.insert(worker.pid)
             let prePlace = predictNewWindowTile(for: worker)
+            var specDisplay: CGDirectDisplayID? = nil
+            // Early parallel neighbor placement (~60 ms sooner): when a reserved slot exists,
+            // dispatch OTHER-app neighbors right now in parallel with `inspectCreated` (rolled
+            // back cleanly in `adoptCreated` if the arriving window is a dialog/tab/routed away).
+            if let pre = prePlace, !pre.otherAppNeighbors.isEmpty {
+                specDisplay = pre.displayID
+                var byPid: [pid_t: [(WindowID, Rect)]] = [:]
+                for n in pre.otherAppNeighbors {
+                    if let existingAnim = anims.removeValue(forKey: n.wid), existingAnim.isCompositor {
+                        finishCompositorTransform(n.wid)
+                    }
+                    lastFrames[n.wid] = n.rect
+                    shown[n.wid] = n.rect
+                    actualFrames[n.wid] = nil
+                    framedAt[n.wid] = eventAt
+                    landingSince[n.wid] = eventAt
+                    byPid[n.pid, default: []].append((n.wid, n.rect))
+                }
+                BorderFollower.shared.setAnimating(Set(anims.keys))
+                for (npid, batch) in byPid {
+                    workers[npid]?.submit(batch, final: true)
+                }
+            }
             // Zero-hop synchronized arrival for EVERY new window: batched AX inspection plus
             // immediate pre-placement to the dry-run predicted tile on the very first AX turn.
             worker.inspectCreated(element, eventAt: eventAt, prePlace: prePlace) { [weak self] win, onScreen, ns, doneAt, detail in
                 self?.inspectInFlight.remove(worker.pid)
-                self?.adoptCreated(win, onScreen: onScreen, inspectNS: ns, doneAt: doneAt, inspectDetail: detail, eventAt: eventAt, worker: worker)
+                self?.adoptCreated(win, onScreen: onScreen, inspectNS: ns, doneAt: doneAt, inspectDetail: detail, eventAt: eventAt, worker: worker, speculativeDisplay: specDisplay)
             }
         case kAXUIElementDestroyedNotification:
             let at = nowNS()

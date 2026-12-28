@@ -569,6 +569,20 @@ private struct GeneralPane: View {
                     Text("Move pointer when focus changes")
                     Text("Keeps scrolling and context menus on the display you switch to.")
                 }
+                Toggle(isOn: model.bool("settings", "trackpad_gestures", \.trackpadGestures)) {
+                    Text("Trackpad workspace swipes (opt-in)")
+                    Text("Swipe horizontally on the trackpad to switch Miter workspaces.")
+                }
+                if c.trackpadGestures {
+                    Picker("Swipe finger count", selection: Binding(
+                        get: { c.trackpadGestureFingers },
+                        set: { model.set("settings", "trackpad_gesture_fingers", .number(Double($0))) }
+                    )) {
+                        Text("3 fingers").tag(3)
+                        Text("4 fingers").tag(4)
+                        Text("5 fingers").tag(5)
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -672,27 +686,7 @@ private struct LayoutPane: View {
                         Text("Animate window resizes")
                         Text("Off snaps resizes in one step while keeping smooth window moves.")
                     }
-                    Toggle(isOn: Binding(
-                        get: { c.screenCaptureTransitions },
-                        set: { on in
-                            if on {
-                                if !WorkspaceCurtain.shared.hasPermission {
-                                    _ = WorkspaceCurtain.shared.requestPermission()
-                                }
-                                var edits: [(String, String, TOMLEdit.Value)] = [("settings", "screen_capture_transitions", .bool(true))]
-                                if c.workspaceTransition == .none {
-                                    edits.append(("settings", "workspace_transition", .string("slidefade")))
-                                }
-                                model.set(edits)
-                            } else {
-                                model.set("settings", "screen_capture_transitions", .bool(false))
-                            }
-                        }
-                    )) {
-                        Text("Smooth workspace transitions (opt-in)")
-                        Text("Uses Screen Recording permission to crossfade or slide workspaces cleanly on macOS 27.3+.")
-                    }
-                    if c.screenCaptureTransitions || c.workspaceTransition != .none {
+                    if c.workspaceTransition != .none {
                         Picker("Workspace transition", selection: Binding(
                             get: { c.workspaceTransition.rawValue },
                             set: { model.set("settings", "workspace_transition", .string($0)) }

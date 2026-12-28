@@ -24,10 +24,12 @@ scratchpad_animation = true        # GPU slide+fade for the scratchpad
 # close_animation = true             # uniform GPU pop-out on close (enabled by --compositor-effects)
 # clip_self_resizing = true          # hard-clip self-resizing tiles in a private Space (enabled by --compositor-effects)
 # workspace_spaces = true            # per-workspace private Spaces (note: Chromium popups expect Desktop Space 1)
-# workspace_transition = "slidefade" # GPU workspace transitions: "none", "fade", "slide", "slidefade"
-# screen_capture_transitions = true  # opt-in ScreenCaptureKit GPU workspace transitions on macOS 27.3+ (requires Screen Recording)
+# workspace_transition = "slidefade" # GPU workspace transitions (when private Spaces are available): "none", "fade", "slide", "slidefade"
 # animation_curve = "spring"         # interruptible spring ("spring", "spring_smooth", "spring_bouncy")
 # dim_inactive = 0.12                # subtle dark overlay on unfocused tiles (0.0-0.6)
+# native_dim = true                  # opt-in: native WindowServer brightness dimming (with crash-recovery journal)
+# trackpad_gestures = true           # opt-in: multi-finger horizontal trackpad workspace swipes
+# trackpad_gesture_fingers = 3       # finger count for trackpad_gestures (3-5)
 
 [settings.border]
 # Active-window border (cyan → green).

@@ -1,5 +1,6 @@
 import AppKit
 @preconcurrency import ApplicationServices
+import CMiterRuntime
 import Darwin
 
 // Private APIs. SkyLight calls are resolved at runtime (the linker can't see that framework).
@@ -134,10 +135,143 @@ enum SkyLight {
     private static let connectionGetPID = sym("SLSConnectionGetPID", ConnPIDFn.self)
 
     /// True when WindowServer has `wid` ordered into the on-screen scene (~17 µs, zero app IPC).
+    /// Also maps `wid` into this process's SkyLight client table (`create = 1`) so subsequent
+    /// `SLSGetWindowBounds` reads hit shared memory (~0.7 µs instead of 25–58 µs Mach RPC).
     static func isOrderedIn(_ wid: CGWindowID) -> Bool? {
         guard let windowIsOrderedIn, cid != 0 else { return nil }
         var ordered = false
         return windowIsOrderedIn(cid, wid, &ordered) == 0 ? ordered : nil
+    }
+
+    /// Maps `wid` into this process's SkyLight shared-memory table once off-main so subsequent
+    /// `SLSGetWindowBounds` calls drop from 25–58 µs RPC to ~0.7 µs shared-memory reads.
+    static func primeWindowMapping(_ wid: CGWindowID) {
+        _ = isOrderedIn(wid)
+    }
+
+    struct RefreshTiming: Sendable {
+        let priorVBLNS: UInt64
+        let intervalNS: UInt64
+    }
+
+    typealias GetRefreshTimingFn = @convention(c) (CGDirectDisplayID) -> miter_refresh_timing_t
+    private static let getRefreshTiming = sym("SLSDisplayGetRefreshTiming", GetRefreshTimingFn.self)
+
+    private static let machTimebase: mach_timebase_info_data_t = {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        return tb
+    }()
+
+    /// Live per-display vblank clock (`SLSDisplayGetRefreshTiming`, ~0.17 µs, no display link needed).
+    /// Extrapolates `priorVBL` forward by `intervalNS` when idle so phase math stays accurate to ~11 µs
+    /// on 60 / 120 / 240 Hz displays.
+    static func refreshTiming(_ displayID: CGDirectDisplayID) -> RefreshTiming? {
+        guard let getRefreshTiming else { return nil }
+        let raw = getRefreshTiming(displayID)
+        guard raw.delta > 0, machTimebase.denom > 0 else { return nil }
+        let numer = UInt64(machTimebase.numer)
+        let denom = UInt64(machTimebase.denom)
+        let intervalNS = raw.delta &* numer / denom
+        let priorNS = raw.priorVBL &* numer / denom
+        guard intervalNS >= 1_000_000, intervalNS <= 100_000_000 else { return nil }
+        return RefreshTiming(priorVBLNS: priorNS, intervalNS: intervalNS)
+    }
+
+    /// Optimal send phase offset after vblank (in nanoseconds) for a display's live refresh interval.
+    /// Keeps AX writes out of the bad near-vblank zone (0/160 missed refreshes at +1.3–2.3 ms on 120 Hz;
+    /// scales proportionally for 60 Hz and 240 Hz displays).
+    static func optimalSendPhaseNS(for intervalNS: UInt64) -> UInt64 {
+        let scaled = UInt64(Double(intervalNS) * 0.20)
+        return min(2_300_000, max(1_000_000, scaled))
+    }
+
+    /// Nanoseconds from `now` until the next `vblank + phaseNS` window on `displayID`.
+    static func delayToNextPhaseNS(displayID: CGDirectDisplayID, phaseNS: UInt64? = nil) -> UInt64? {
+        guard let timing = refreshTiming(displayID) else { return nil }
+        let interval = timing.intervalNS
+        let targetPhase = phaseNS ?? optimalSendPhaseNS(for: interval)
+        let now = nowNS()
+        let anchor = timing.priorVBLNS
+        let elapsed = now >= anchor ? (now - anchor) : 0
+        let posInFrame = elapsed % interval
+        if posInFrame <= targetPhase {
+            return targetPhase - posInFrame
+        }
+        return (interval - posInFrame) + targetPhase
+    }
+
+    typealias IsUnresponsiveFn = @convention(c) (Int32, UnsafePointer<ProcessSerialNumber>) -> Bool
+    private static let isAppUnresponsiveFn = sym("SLSEventIsAppUnresponsive", IsUnresponsiveFn.self)
+
+    /// Fast (~11 µs) WindowServer hung-app check (`SLSEventIsAppUnresponsive`).
+    static func isAppUnresponsive(pid: pid_t) -> Bool {
+        guard let isAppUnresponsiveFn, cid != 0 else { return false }
+        var psn = ProcessSerialNumber()
+        guard GetProcessForPID(pid, &psn) == 0 else { return false }
+        return isAppUnresponsiveFn(cid, &psn)
+    }
+
+    typealias GetConnForPSNFn = @convention(c) (Int32, UnsafePointer<ProcessSerialNumber>, UnsafeMutablePointer<Int32>) -> Int32
+    typealias CopyConnPropFn = @convention(c) (Int32, Int32, CFString, UnsafeMutablePointer<Unmanaged<CFTypeRef>?>) -> Int32
+    private static let getConnForPSN = sym("SLSGetConnectionIDForPSN", GetConnForPSNFn.self)
+    private static let copyConnProperty = sym("SLSCopyConnectionProperty", CopyConnPropFn.self)
+
+    /// True when `pid` currently has a menu bar menu open (~13 µs, stops `focus_follows_mouse` from closing menus).
+    static func isMenuBarTracking(pid: pid_t) -> Bool {
+        guard let getConnForPSN, let copyConnProperty, cid != 0 else { return false }
+        var psn = ProcessSerialNumber()
+        guard GetProcessForPID(pid, &psn) == 0 else { return false }
+        var ownerCid: Int32 = 0
+        guard getConnForPSN(cid, &psn, &ownerCid) == 0, ownerCid != 0 else { return false }
+        var out: Unmanaged<CFTypeRef>?
+        guard copyConnProperty(cid, ownerCid, "kSLMenuBarTrackingIsActive" as CFString, &out) == 0,
+              let val = out?.takeRetainedValue() else { return false }
+        if let s = val as? String { return !s.isEmpty }
+        if let b = val as? Bool { return b }
+        return true
+    }
+
+    typealias RoutingRecordsFn = @convention(c) (Int32, CGPoint) -> Unmanaged<CFArray>?
+    private static let routingRecords = sym("SLSCopyWindowRoutingRecordsForScreenLocation", RoutingRecordsFn.self)
+
+    /// WindowServer's true hit-test window ID stack under `point`, seeing right through click-through
+    /// overlays (~48–141 µs; call off-main or avoid hot-path loops due to occasional ms tails).
+    static func routingWindowIDs(at point: CGPoint) -> [CGWindowID]? {
+        guard let routingRecords, cid != 0,
+              let arr = routingRecords(cid, point)?.takeRetainedValue() as? [[String: Any]] else { return nil }
+        return arr.compactMap { ($0["WindowID"] as? NSNumber)?.uint32Value }
+    }
+
+    typealias SetBrightnessFn = @convention(c) (Int32, UnsafePointer<UInt32>, UnsafePointer<Float>, Int) -> Int32
+    private static let setBrightnessFn = sym("SLSSetWindowListBrightness", SetBrightnessFn.self)
+
+    /// Native WindowServer per-window brightness (`-1.0` black, `0.0` normal, `1.0` bright).
+    /// NOTE: Persists across caller crashes (`SIGKILL`), so callers MUST journal dimmed IDs for crash recovery.
+    @discardableResult
+    static func setWindowListBrightness(_ entries: [(CGWindowID, Float)]) -> Bool {
+        guard let setBrightnessFn, cid != 0, !entries.isEmpty else { return false }
+        var wids = entries.map(\.0)
+        var levels = entries.map(\.1)
+        return setBrightnessFn(cid, &wids, &levels, entries.count) == 0
+    }
+
+    typealias UpdateInfoBlock = @convention(block) (CFDictionary) -> Void
+    typealias RegisterUpdateInfoFn = @convention(c) (UpdateInfoBlock) -> Void
+    typealias UnregisterUpdateInfoFn = @convention(c) () -> Void
+    private static let registerUpdateInfoFn = sym("SLSRegisterUpdateInformationHandler", RegisterUpdateInfoFn.self)
+    private static let unregisterUpdateInfoFn = sym("SLSUnregisterUpdateInformationHandler", UnregisterUpdateInfoFn.self)
+
+    /// Registers WindowServer's per-display-update telemetry handler (`ExpectedVBLTime`, `FrameDropped`, etc.).
+    /// Use only for benchmarks/diagnostics because WindowServer does extra per-frame work while registered.
+    static func registerUpdateInfoHandler(_ handler: @escaping UpdateInfoBlock) -> Bool {
+        guard let registerUpdateInfoFn else { return false }
+        registerUpdateInfoFn(handler)
+        return true
+    }
+
+    static func unregisterUpdateInfoHandler() {
+        unregisterUpdateInfoFn?()
     }
 
     /// Owning PID of `wid` directly from WindowServer (~20 µs, no `CGWindowListCopyWindowInfo`).
@@ -233,12 +367,16 @@ enum SkyLight {
     }
 
     /// Fast (~0.4 ms) user-generated process activation without `NSRunningApplication.activate()`'s 3-18 ms main-thread block.
+    /// Flags (disassembled 27.3): `0x200` user-generated, `0x400` no windows, `0x800` don't unhide.
     @discardableResult
-    static func activateProcess(pid: pid_t, wid: CGWindowID = 0) -> Bool {
+    static func activateProcess(pid: pid_t, wid: CGWindowID = 0, dontUnhide: Bool = false, noWindows: Bool = false) -> Bool {
         guard let setFrontProcess else { return false }
         var psn = ProcessSerialNumber()
         guard GetProcessForPID(pid, &psn) == 0 else { return false }
-        return setFrontProcess(&psn, wid, 0x200) == 0
+        var opts: UInt32 = 0x200
+        if noWindows { opts |= 0x400 }
+        if dontUnhide { opts |= 0x800 }
+        return setFrontProcess(&psn, wid, opts) == 0
     }
     typealias GetFrontFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>) -> Int32
     private static let getFrontProcess = sym("_SLPSGetFrontProcess", GetFrontFn.self)

@@ -117,6 +117,8 @@ let wmActivity = ProcessInfo.processInfo.beginActivity(
     reason: "Latency-sensitive tiling window manager"
 )
 _ = wmActivity
+// Join the shared XNU os_workgroup interval on main so short bursts promote directly to P-cores.
+Workgroup.shared.joinMainThread()
 
 /// A Quit request (Homebrew upgrading, logout, `osascript … quit`) brings parked windows back first.
 final class AppDelegate: NSObject, NSApplicationDelegate {

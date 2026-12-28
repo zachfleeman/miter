@@ -28,7 +28,7 @@ extension WindowManager {
     func syncDisplayCaches() {
         cachedPrimaryHeight = NSScreen.screens.first?.frame.height ?? 0
         cachedMaxScale = Double(NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0)
-        AppWorker.setDisplayBounds(displays.map(\.frame.cg))
+        AppWorker.setDisplayBounds(displays.map { ($0.id, $0.frame.cg) })
     }
 
     /// Snapshots persistent display UUIDs (`CGDisplayCreateUUIDFromDisplayID`) for currently connected
@@ -83,7 +83,6 @@ extension WindowManager {
             SpaceHider.shared.finishWorkspaceTransition(outSid: t.outSid, inSid: t.inSid, hideOutgoing: true)
         }
         wsTransitions.removeAll()
-        cancelAllCurtains()
         displayLink.rebindIfRunning()
         let before = snapshot(), old = displays
         // Windows shuffle between displays briefly: don't treat missing ones as closed.
@@ -94,6 +93,7 @@ extension WindowManager {
             WindowEventMonitor.shared.setScreenUnreliable(self.screenUnreliable)
             guard !self.screenUnreliable else { return }
             self.desktopMayBeBack()
+            self.syncTrackpadGestures()
             for pid in self.workers.keys { self.scheduleRescan(pid) }
         }
         let newIDs = Set(new.map(\.id))
@@ -226,9 +226,6 @@ extension WindowManager {
         }
         displays = new
         syncDisplayCaches()
-        if config.screenCaptureTransitions && !hidesInSpace {
-            WorkspaceCurtain.shared.warmDisplays()
-        }
         log("displays changed: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
         settle(before, old: old)
         // Windows on workspaces that aren't showing stay parked.
@@ -282,6 +279,11 @@ extension WindowManager {
             return
         }
         if let r = mouseRejected, r.wid == hit, nowNS() - r.at < 150_000_000 { return }
+        // Don't steal focus while the currently focused app has a menu bar menu open (~13 µs).
+        if let f = focused, let fpid = windows[f]?.pid, SkyLight.isMenuBarTracking(pid: fpid) {
+            mouseRejected = (hit, nowNS())
+            return
+        }
         // The guess comes from known frames; the WindowServer says what's really on top
         // (another managed window, or a menu/popover/Dock that should keep focus put).
         let top = topWindow(at: p)
@@ -742,34 +744,6 @@ extension WindowManager {
         suppressFollowUntil = nowNS() + 400_000_000
         cancelBorderGlide()
         if zoomed[d] != nil { zoomed[d] = nil }
-
-        // Optional ScreenCaptureKit GPU curtain (strictly opt-in, off by default, macOS 27.3 fallback).
-        if !usesWorkspaceSpaces && config.animate && config.screenCaptureTransitions && config.workspaceTransition != .none,
-           let disp = displays.first(where: { $0.id == d }) {
-            let dir: Double = new >= old ? 1.0 : -1.0
-            let gen = (curtainGen[d] ?? 0) &+ 1
-            curtainGen[d] = gen
-            let hadOutgoing = windows.values.contains { $0.display == d && $0.workspace == old }
-            if hadOutgoing {
-                let clipRect = disp.visible.cg
-                WorkspaceCurtain.shared.captureDisplay(d, visibleRect: clipRect, displayFrame: disp.frame.cg, timeoutMs: 25) { [weak self] surface in
-                    DispatchQueue.main.async {
-                        guard let self, let liveSet = self.spaces[d] else { surface?.close(); return }
-                        if self.curtainGen[d] == gen, let surface {
-                            self.beginCurtainOverlay(display: d, surface: surface, direction: dir,
-                                                     style: self.config.workspaceTransition, clipRect: clipRect)
-                        } else {
-                            surface?.close()
-                        }
-                        self.performSwitchWorkspace(d, old: old, new: new, set: liveSet, focus: target)
-                        if self.curtainGen[d] == gen, self.curtainAnims[d] != nil {
-                            self.startCurtainPeel(display: d)
-                        }
-                    }
-                }
-                return "workspace \(old + 1) → \(new + 1) on \(d)"
-            }
-        }
         return performSwitchWorkspace(d, old: old, new: new, set: set, focus: target)
     }
 
@@ -1443,9 +1417,9 @@ extension WindowManager {
     func restoreAndExit() -> Never {
         displayLink.stop()
         wsTransitions.removeAll()
-        borderGlide = nil
-        dimFades.removeAll()
-        cancelAllCurtains()
+        cancelBorderGlide()
+        TrackpadGestures.shared.stop()
+        NativeDimmer.shared.restoreAll(sync: true)
         scratchAnim = nil
         closePopouts.removeAll()
         // Synchronously release any active `AXEnhancedUserInterface = false` lease before exiting.

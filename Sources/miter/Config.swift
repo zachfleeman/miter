@@ -57,6 +57,13 @@ struct Config {
     var inactiveColors = [HexColor(r: 0x59 / 255.0, g: 0x59 / 255.0, b: 0x59 / 255.0, a: 0xaa / 255.0)]
     /// Subtle dark squircle overlay dimming unfocused visible tiles (0.0 = off, e.g. 0.12).
     var dimInactive = 0.0
+    /// Opt-in: use native WindowServer per-window brightness (`SLSSetWindowListBrightness`)
+    /// with crash-recovery journaling instead of GPU overlay windows for `dim_inactive`.
+    var nativeDim = false
+    /// Opt-in: raw multi-finger horizontal trackpad workspace swipes via `MultitouchSupport`.
+    var trackpadGestures = false
+    /// Finger count for `trackpad_gestures` (3–5, default 3).
+    var trackpadGestureFingers = 3
     /// The window animation's curve: a preset name, `"spring"`, `"spring_smooth"`, `"spring_bouncy"`,
     /// or `[x1, y1, x2, y2]`.
     var animationCurveName = "ease_out_quint"
@@ -116,10 +123,6 @@ struct Config {
     /// GPU workspace transition style (`none`, `fade`, `slide`, `slidefade`).
     enum WorkspaceTransition: String, CaseIterable { case none, fade, slide, slidefade }
     var workspaceTransition: WorkspaceTransition = .none
-    /// Opt-in: uses `ScreenCaptureKit` zero-copy `IOSurface` curtains for GPU workspace transitions
-    /// when private Spaces are unavailable (macOS 27.3+). Strictly OFF by default (zero Screen
-    /// Recording calls or prompts unless explicitly enabled).
-    var screenCaptureTransitions = false
     /// Translation-only GPU moves (`sx = sy = 1`, zero text stretch) for swaps and equal-size moves,
     /// with the focused border in the same Space (0.000 ms hardware lockstep).
     var gpuTranslations = true
@@ -202,8 +205,6 @@ struct Config {
             case ("settings", "workspace_transition"):
                 if let t = value.string.flatMap(WorkspaceTransition.init) { c.workspaceTransition = t }
                 else { c.unsupported.append("workspace_transition = \(describe(value))") }
-            case ("settings", "screen_capture_transitions"):
-                c.screenCaptureTransitions = value.bool ?? c.screenCaptureTransitions
             case ("settings", "gpu_translations"):
                 c.gpuTranslations = value.bool ?? c.gpuTranslations
             case ("settings", "scratchpad_animation"):
@@ -212,6 +213,12 @@ struct Config {
                 c.closeAnimation = value.bool ?? c.closeAnimation
             case ("settings", "dim_inactive"):
                 if let n = value.number { c.dimInactive = min(0.6, max(0.0, n)) }
+            case ("settings", "native_dim"), ("settings.border", "native_dim"):
+                c.nativeDim = value.bool ?? c.nativeDim
+            case ("settings", "trackpad_gestures"):
+                c.trackpadGestures = value.bool ?? c.trackpadGestures
+            case ("settings", "trackpad_gesture_fingers"):
+                c.trackpadGestureFingers = clamp(value.number, 3...5) ?? c.trackpadGestureFingers
             case ("settings", "hot_reload"):
                 c.hotReload = value.bool ?? c.hotReload
             case ("virtual_workspaces", "default_workspace_count"):

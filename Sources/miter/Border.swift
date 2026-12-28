@@ -1,6 +1,7 @@
 import AppKit
 import ConfigText
 import Darwin
+import LayoutCore
 import QuartzCore
 
 /// Low-level SkyLight and QuartzCore window/transaction helpers shared by `Border`,
@@ -74,7 +75,9 @@ enum RawWindowAPI {
     /// Commits a `CATransaction` (already begun by the caller) and `SLSTransaction` atomically in
     /// the exact same compositor vsync frame using Apple's `CAFenceHandle` entanglement protocol
     /// (`WindowManager.app`): entangle both `SLSTransactionGetFencingContext(txn)` and `caContext`
-    /// with the same `CAFenceHandle`, commit `CATransaction` BEFORE `SLSTransactionCommitUsingMethod(3)`,
+    /// with the same `CAFenceHandle`, commit `CATransaction` BEFORE `SLSTransactionCommitUsingMethod(4)`
+    /// (method 4 piggybacks inside the CA commit like method 3 without recording itself as the main
+    /// connection's last transaction, avoiding 3x `SLSWindowIsOrderedIn` stalls on subsequent reads),
     /// then flush `CATransaction` and invalidate the handle.
     static func commitFenced(_ txn: CFTypeRef, caContext: AnyObject) {
         let fence = createFence()
@@ -83,7 +86,7 @@ enum RawWindowAPI {
             addFence(fence, to: caContext)
             CATransaction.commit()
             if let method = txnCommitMethod {
-                _ = method(txn, 3)
+                _ = method(txn, 4)
             } else {
                 _ = txnCommit?(txn, 0)
             }
@@ -257,6 +260,7 @@ final class GPUBorderSurface: @unchecked Sendable {
     private var liveFrame: CGRect?
     private var placeToken: UInt64 = 0
     private var targetWID: UInt32 = 0
+    private var glideAnimating = false
     private var closed = false
 
     init?(width: Double, colors: [HexColor], angle: Double, scale: Double, level: Int32,
@@ -434,7 +438,8 @@ final class GPUBorderSurface: @unchecked Sendable {
         guard !closed, currentAlpha > 0.5, target != 0, targetWID == target else {
             os_unfair_lock_unlock(&stateLock); return nil
         }
-        let sizeChanged = abs(outer.width - currentSize.width) > 0.25 || abs(outer.height - currentSize.height) > 0.25
+        let sizeChanged = glideAnimating
+            || abs(outer.width - currentSize.width) > 0.25 || abs(outer.height - currentSize.height) > 0.25
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
         if !sizeChanged && moveSpace == 0 {
             if abs(outer.origin.x - currentOrigin.x) < 0.25 && abs(outer.origin.y - currentOrigin.y) < 0.25 {
@@ -493,7 +498,7 @@ final class GPUBorderSurface: @unchecked Sendable {
         os_unfair_lock_lock(&renderLock)
         defer { os_unfair_lock_unlock(&renderLock) }
         os_unfair_lock_lock(&stateLock)
-        guard !closed, currentAlpha > 0.5 else { os_unfair_lock_unlock(&stateLock); return }
+        guard !closed, currentAlpha > 0.5, !glideAnimating else { os_unfair_lock_unlock(&stateLock); return }
         if abs(outerOrigin.x - currentOrigin.x) < 0.25 && abs(outerOrigin.y - currentOrigin.y) < 0.25 {
             os_unfair_lock_unlock(&stateLock); return
         }
@@ -511,6 +516,10 @@ final class GPUBorderSurface: @unchecked Sendable {
 
     /// Updates `rootLayer`, `glowLayer`, `gradLayer`, and `squircleMask` inside an active `CATransaction`.
     private func layoutLayers(local: CGRect, corner: CGFloat) {
+        glideAnimating = false
+        glowLayer?.removeAllAnimations()
+        gradLayer.removeAllAnimations()
+        squircleMask.removeAllAnimations()
         rootLayer.frame = local
         let ringRect = glowPad > 0 ? local.insetBy(dx: glowPad, dy: glowPad) : local
         let ringBounds = CGRect(origin: .zero, size: ringRect.size)
@@ -522,6 +531,170 @@ final class GPUBorderSurface: @unchecked Sendable {
         gradLayer.frame = ringRect
         squircleMask.frame = ringBounds
         squircleMask.cornerRadius = r
+    }
+
+    /// Per-axis initial velocities in pt/s (global AX coords: +X right, +Y down) carried on retarget.
+    struct GlideVelocity: Sendable {
+        let vx: Double
+        let vy: Double
+        let vw: Double
+        let vh: Double
+        static let zero = GlideVelocity(vx: 0, vy: 0, vw: 0, vh: 0)
+    }
+
+    private static let focusGlideOmega: Double = (2.0 * Double.pi) / Spring.focusGlide.response
+    private static let focusGlideStiffness: CGFloat = CGFloat(focusGlideOmega * focusGlideOmega)
+    private static let focusGlideDamping: CGFloat = CGFloat(2.0 * Spring.focusGlide.dampingRatio * focusGlideOmega)
+
+    /// Exact settling duration of `Spring.focusGlide` in CoreAnimation (used to schedule the post-glide shrink).
+    static let focusGlideSettlingDuration: CFTimeInterval = {
+        let a = CASpringAnimation(keyPath: "position.x")
+        a.mass = 1.0
+        a.stiffness = focusGlideStiffness
+        a.damping = focusGlideDamping
+        return max(0.14, min(0.25, a.settlingDuration))
+    }()
+
+    private static func makeGlideSpring(_ keyPath: String, from: CGFloat, to: CGFloat,
+                                        velocityPtsPerSec: Double, range: CAFrameRateRange) -> CASpringAnimation {
+        let a = CASpringAnimation(keyPath: keyPath)
+        a.mass = 1.0
+        a.stiffness = focusGlideStiffness
+        a.damping = focusGlideDamping
+        a.fromValue = from
+        a.toValue = to
+        let delta = Double(to - from)
+        if abs(delta) > 0.5 && velocityPtsPerSec.isFinite && abs(velocityPtsPerSec) > 0.1 {
+            // CoreAnimation's `initialVelocity` is normalized by `(to - from)` per second.
+            a.initialVelocity = CGFloat(max(-30.0, min(30.0, velocityPtsPerSec / delta)))
+        }
+        a.duration = a.settlingDuration
+        a.fillMode = .backwards
+        a.isRemovedOnCompletion = true
+        a.preferredFrameRateRange = range
+        return a
+    }
+
+    /// One-commit render-server `CASpringAnimation` focus-border glide inside our `CAContext`.
+    /// Uses exact `Spring.focusGlide` physics (`ω = 2π/response`, `stiffness = ω²`, `damping = 2ζω`)
+    /// and per-axis normalized `initialVelocity` on mid-glide retargets. Expands the raw window
+    /// shape to `fromOuter.union(toOuter)` in a single fenced commit and lets WindowServer drive
+    /// every frame at the display's native refresh rate (60/120/144/240 Hz) with zero Miter CPU wakeups.
+    @discardableResult
+    func startServerGlide(fromOuter: CGRect, fromCorner: CGFloat, toOuter: CGRect, toCorner: CGFloat,
+                          velocity: GlideVelocity = .zero,
+                          space: UInt64, frameRateRange: CAFrameRateRange, expectedToken: UInt64) -> CFTimeInterval {
+        guard fromOuter.width > 1, fromOuter.height > 1, toOuter.width > 1, toOuter.height > 1 else { return 0 }
+        os_unfair_lock_lock(&renderLock)
+        defer { os_unfair_lock_unlock(&renderLock) }
+        os_unfair_lock_lock(&stateLock)
+        guard !closed, expectedToken == placeToken else { os_unfair_lock_unlock(&stateLock); return 0 }
+        liveFrame = nil
+        let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
+        let prevSpace = currentSpace
+        os_unfair_lock_unlock(&stateLock)
+
+        let rawUnion = fromOuter.union(toOuter)
+        let canvas = CGRect(
+            x: floor(rawUnion.minX), y: floor(rawUnion.minY),
+            width: ceil(rawUnion.maxX) - floor(rawUnion.minX),
+            height: ceil(rawUnion.maxY) - floor(rawUnion.minY)
+        )
+        guard canvas.width > 1, canvas.height > 1 else { return 0 }
+
+        // Convert top-left global AX rects into bottom-left local `CAContext` coordinates.
+        func ringRect(for outer: CGRect) -> CGRect {
+            let lx = outer.minX - canvas.minX
+            let ly = canvas.maxY - outer.maxY
+            return CGRect(x: lx + glowPad, y: ly + glowPad,
+                          width: max(2, outer.width - 2 * glowPad),
+                          height: max(2, outer.height - 2 * glowPad))
+        }
+        let fromRing = ringRect(for: fromOuter)
+        let toRing = ringRect(for: toOuter)
+        let fromBounds = CGRect(origin: .zero, size: fromRing.size)
+        let toBounds = CGRect(origin: .zero, size: toRing.size)
+        let fromR = min(fromCorner + ringWidth, min(fromBounds.width, fromBounds.height) / 2)
+        let toR = min(toCorner + ringWidth, min(toBounds.width, toBounds.height) / 2)
+
+        // Center velocity in bottom-left local coordinates (+X right, +Y up):
+        // midX = x + w/2 -> vMidX = vx + vw/2
+        // localMidY = canvas.maxY - (y + h/2) -> vLocalMidY = -(vy + vh/2)
+        let vCenterX = velocity.vx + velocity.vw * 0.5
+        let vCenterY = -(velocity.vy + velocity.vh * 0.5)
+
+        currentOrigin = canvas.origin
+        currentSize = canvas.size
+        currentCorner = toCorner
+        currentAlpha = 1.0
+        glideAnimating = true
+        let id = wid
+        var settling: CFTimeInterval = Self.focusGlideSettlingDuration
+
+        autoreleasepool {
+            if moveSpace != 0 {
+                RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace)
+                os_unfair_lock_lock(&stateLock)
+                if !closed, currentSpace == prevSpace { currentSpace = moveSpace }
+                os_unfair_lock_unlock(&stateLock)
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let local = CGRect(origin: .zero, size: canvas.size)
+            rootLayer.frame = local
+            glowLayer?.removeAllAnimations()
+            gradLayer.removeAllAnimations()
+            squircleMask.removeAllAnimations()
+
+            gradLayer.frame = toRing
+            squircleMask.frame = toBounds
+            squircleMask.cornerRadius = toR
+            if let gl = glowLayer {
+                gl.frame = toRing
+                gl.cornerRadius = toR
+            }
+
+            let axPosX = Self.makeGlideSpring("position.x", from: fromRing.midX, to: toRing.midX, velocityPtsPerSec: vCenterX, range: frameRateRange)
+            let axPosY = Self.makeGlideSpring("position.y", from: fromRing.midY, to: toRing.midY, velocityPtsPerSec: vCenterY, range: frameRateRange)
+            let axW = Self.makeGlideSpring("bounds.size.width", from: fromRing.width, to: toRing.width, velocityPtsPerSec: velocity.vw, range: frameRateRange)
+            let axH = Self.makeGlideSpring("bounds.size.height", from: fromRing.height, to: toRing.height, velocityPtsPerSec: velocity.vh, range: frameRateRange)
+            settling = max(axPosX.settlingDuration, max(axPosY.settlingDuration, max(axW.settlingDuration, axH.settlingDuration)))
+
+            gradLayer.add(axPosX, forKey: "glidePosX")
+            gradLayer.add(axPosY, forKey: "glidePosY")
+            gradLayer.add(axW, forKey: "glideW")
+            gradLayer.add(axH, forKey: "glideH")
+
+            squircleMask.add(Self.makeGlideSpring("position.x", from: fromBounds.midX, to: toBounds.midX, velocityPtsPerSec: velocity.vw * 0.5, range: frameRateRange), forKey: "glidePosX")
+            squircleMask.add(Self.makeGlideSpring("position.y", from: fromBounds.midY, to: toBounds.midY, velocityPtsPerSec: velocity.vh * 0.5, range: frameRateRange), forKey: "glidePosY")
+            squircleMask.add(Self.makeGlideSpring("bounds.size.width", from: fromBounds.width, to: toBounds.width, velocityPtsPerSec: velocity.vw, range: frameRateRange), forKey: "glideW")
+            squircleMask.add(Self.makeGlideSpring("bounds.size.height", from: fromBounds.height, to: toBounds.height, velocityPtsPerSec: velocity.vh, range: frameRateRange), forKey: "glideH")
+            if abs(fromR - toR) > 0.1 {
+                squircleMask.add(Self.makeGlideSpring("cornerRadius", from: fromR, to: toR, velocityPtsPerSec: 0, range: frameRateRange), forKey: "glideCorner")
+            }
+
+            if let gl = glowLayer {
+                gl.add(Self.makeGlideSpring("position.x", from: fromRing.midX, to: toRing.midX, velocityPtsPerSec: vCenterX, range: frameRateRange), forKey: "glidePosX")
+                gl.add(Self.makeGlideSpring("position.y", from: fromRing.midY, to: toRing.midY, velocityPtsPerSec: vCenterY, range: frameRateRange), forKey: "glidePosY")
+                gl.add(Self.makeGlideSpring("bounds.size.width", from: fromRing.width, to: toRing.width, velocityPtsPerSec: velocity.vw, range: frameRateRange), forKey: "glideW")
+                gl.add(Self.makeGlideSpring("bounds.size.height", from: fromRing.height, to: toRing.height, velocityPtsPerSec: velocity.vh, range: frameRateRange), forKey: "glideH")
+                if abs(fromR - toR) > 0.1 {
+                    gl.add(Self.makeGlideSpring("cornerRadius", from: fromR, to: toR, velocityPtsPerSec: 0, range: frameRateRange), forKey: "glideCorner")
+                }
+            }
+
+            if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue(),
+               let sh = RawWindowAPI.makeRegion(local) {
+                _ = RawWindowAPI.txnShape?(txn, id, sh)
+                _ = RawWindowAPI.txnMove?(txn, id, canvas.origin)
+                _ = RawWindowAPI.txnAlpha?(txn, id, 1.0)
+                RawWindowAPI.commitFenced(txn, caContext: caContext)
+            } else {
+                CATransaction.commit()
+                CATransaction.flush()
+            }
+        }
+        return settling
     }
 
     /// Pure GPU atomic resize + move called from `BorderFollower` on `807` (~33 µs, 0.17 ms lag,
@@ -577,9 +750,10 @@ final class GPUBorderSurface: @unchecked Sendable {
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
         let prevSpace = currentSpace
         os_unfair_lock_unlock(&stateLock)
-        let needShape = abs(outer.width - currentSize.width) > 0.05 || abs(outer.height - currentSize.height) > 0.05
-        let needOrigin = abs(outer.origin.x - currentOrigin.x) > 0.05 || abs(outer.origin.y - currentOrigin.y) > 0.05
-        let needCorner = abs(corner - currentCorner) > 0.05
+        let wasGliding = glideAnimating
+        let needShape = wasGliding || abs(outer.width - currentSize.width) > 0.05 || abs(outer.height - currentSize.height) > 0.05
+        let needOrigin = wasGliding || abs(outer.origin.x - currentOrigin.x) > 0.05 || abs(outer.origin.y - currentOrigin.y) > 0.05
+        let needCorner = wasGliding || abs(corner - currentCorner) > 0.05
         let needLayers = needShape || needCorner
         let targetAlpha: Float = reveal ? 1.0 : currentAlpha
         let needAlpha = abs(targetAlpha - currentAlpha) > 0.01
@@ -701,7 +875,8 @@ final class GPUDimSurface: @unchecked Sendable {
     private var currentSpace: UInt64 = 0
     private var currentLevel: Int32 = 0
     private var currentTarget: UInt32 = 0
-    private var currentAlpha: Float = 0
+    private var currentLayerOpacity: Float = 0
+    private var fadeGen: UInt64 = 0
     private var orderedIn = false
     private var closed = false
 
@@ -722,6 +897,7 @@ final class GPUDimSurface: @unchecked Sendable {
         l.backgroundColor = CGColor(gray: 0, alpha: strength)
         l.cornerRadius = 16
         l.cornerCurve = .continuous
+        l.opacity = 0
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -757,45 +933,63 @@ final class GPUDimSurface: @unchecked Sendable {
         self.layer = l
     }
 
-    func show(over target: UInt32, frame: CGRect, corner: CGFloat, level: Int32, space: UInt64, alpha: Float = 1.0) {
+    /// Shows (and optionally render-server crossfades in) the dim overlay over `target`.
+    func show(over target: UInt32, frame: CGRect, corner: CGFloat, level: Int32, space: UInt64,
+              fadeDuration: CFTimeInterval = 0, frameRateRange: CAFrameRateRange? = nil) {
         guard frame.width > 1, frame.height > 1 else { return }
         os_unfair_lock_lock(&lock)
         guard !closed else { os_unfair_lock_unlock(&lock); return }
-        let clampedAlpha = max(0, min(1, alpha))
+        fadeGen &+= 1
         let needShape = abs(frame.width - currentFrame.width) > 0.25 || abs(frame.height - currentFrame.height) > 0.25
         let needOrigin = abs(frame.minX - currentFrame.minX) > 0.25 || abs(frame.minY - currentFrame.minY) > 0.25
         let needCorner = abs(corner - currentCorner) > 0.25
-        let needAlpha = abs(clampedAlpha - currentAlpha) > 0.005
+        let needOpacity = currentLayerOpacity < 0.99
         let needOrder = !orderedIn || target != currentTarget || level != currentLevel
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
-        guard needShape || needOrigin || needCorner || needAlpha || needOrder || moveSpace != 0 else {
+        guard needShape || needOrigin || needCorner || needOpacity || needOrder || moveSpace != 0 else {
             os_unfair_lock_unlock(&lock)
             return
         }
         let prevSpace = currentSpace
+        let prevOpacity = currentLayerOpacity
         let levelChanged = level != currentLevel
         if moveSpace != 0 { currentSpace = moveSpace }
         currentFrame = frame
         currentCorner = corner
         currentLevel = level
         currentTarget = target
-        currentAlpha = clampedAlpha
+        currentLayerOpacity = 1.0
         orderedIn = true
         let id = wid, bw = bridgedWindow
         autoreleasepool {
             if moveSpace != 0 { RawWindowAPI.moveOwnWindows([id], from: prevSpace, to: moveSpace) }
-            if needShape || needCorner {
+            if needShape || needCorner || needOpacity {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 let local = CGRect(origin: .zero, size: frame.size)
-                layer.frame = local
-                layer.cornerRadius = min(corner, min(local.width, local.height) / 2)
+                if needShape { layer.frame = local }
+                if needShape || needCorner { layer.cornerRadius = min(corner, min(local.width, local.height) / 2) }
+                if needOpacity {
+                    layer.removeAnimation(forKey: "dimFade")
+                    layer.opacity = 1.0
+                    if fadeDuration > 0.005 {
+                        let anim = CABasicAnimation(keyPath: "opacity")
+                        anim.fromValue = prevOpacity
+                        anim.toValue = Float(1.0)
+                        anim.duration = fadeDuration
+                        anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        if let frameRateRange { anim.preferredFrameRateRange = frameRateRange }
+                        layer.add(anim, forKey: "dimFade")
+                    }
+                }
                 if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
-                    if let sh = RawWindowAPI.makeRegion(local) { _ = RawWindowAPI.txnShape?(txn, id, sh) }
-                    _ = RawWindowAPI.txnMove?(txn, id, frame.origin)
-                    _ = RawWindowAPI.txnLevel?(txn, id, level)
-                    _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
-                    if needAlpha { _ = RawWindowAPI.txnAlpha?(txn, id, clampedAlpha) }
+                    if needShape, let sh = RawWindowAPI.makeRegion(local) { _ = RawWindowAPI.txnShape?(txn, id, sh) }
+                    if needShape || needOrigin { _ = RawWindowAPI.txnMove?(txn, id, frame.origin) }
+                    if needOrder {
+                        _ = RawWindowAPI.txnLevel?(txn, id, level)
+                        _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
+                    }
+                    _ = RawWindowAPI.txnAlpha?(txn, id, 1.0)
                     RawWindowAPI.commitFenced(txn, caContext: caContext)
                 } else {
                     CATransaction.commit(); CATransaction.flush()
@@ -806,7 +1000,7 @@ final class GPUDimSurface: @unchecked Sendable {
                     _ = RawWindowAPI.txnLevel?(txn, id, level)
                     _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
                 }
-                if needAlpha { _ = RawWindowAPI.txnAlpha?(txn, id, clampedAlpha) }
+                _ = RawWindowAPI.txnAlpha?(txn, id, 1.0)
                 _ = RawWindowAPI.txnCommit?(txn, 0)
             }
             if needOrder, let bw {
@@ -817,38 +1011,106 @@ final class GPUDimSurface: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
-    /// Updates dim opacity (~18 µs). When `alpha <= 0.005`, orders the surface OUT so it never
-    /// lingers in the on-screen window list at alpha 0.
-    func setAlpha(_ alpha: Float) {
+    /// One-commit render-server opacity fade-out, ordering out (or closing) automatically once settled.
+    /// Zero `CADisplayLink` wakeups; cancelled cleanly if `show(...)` is called again before settle.
+    func fadeOut(duration: CFTimeInterval, frameRateRange: CAFrameRateRange?, close: Bool, queue: DispatchQueue) {
         os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        guard !closed else { return }
-        let clamped = max(0, min(1, alpha))
-        if clamped <= 0.005 {
-            guard orderedIn || currentAlpha > 0.005 else { return }
-            currentAlpha = 0
-            orderedIn = false
-            let id = wid
-            autoreleasepool {
-                guard let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() else { return }
-                _ = RawWindowAPI.txnAlpha?(txn, id, 0)
-                _ = RawWindowAPI.txnOrder?(txn, id, 0, 0)
-                _ = RawWindowAPI.txnCommit?(txn, 0)
+        guard !closed else { os_unfair_lock_unlock(&lock); return }
+        fadeGen &+= 1
+        let gen = fadeGen
+        if !orderedIn || duration <= 0.005 || currentLayerOpacity <= 0.005 {
+            if close {
+                closed = true
+                let id = wid, ctx = caContext
+                os_unfair_lock_unlock(&lock)
+                autoreleasepool { bridgedWindow = nil }
+                autoreleasepool {
+                    _ = RawWindowAPI.releaseWindow?(RawWindowAPI.cid, id)
+                    RawWindowAPI.invalidateCAContext(ctx)
+                }
+            } else {
+                let wasIn = orderedIn
+                orderedIn = false
+                currentLayerOpacity = 0
+                let id = wid
+                os_unfair_lock_unlock(&lock)
+                if wasIn {
+                    autoreleasepool {
+                        guard let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() else { return }
+                        _ = RawWindowAPI.txnAlpha?(txn, id, 0)
+                        _ = RawWindowAPI.txnOrder?(txn, id, 0, 0)
+                        _ = RawWindowAPI.txnCommit?(txn, 0)
+                    }
+                }
             }
             return
         }
-        guard abs(clamped - currentAlpha) > 0.005 else { return }
-        currentAlpha = clamped
-        let id = wid
+        let prevOpacity = currentLayerOpacity
+        currentLayerOpacity = 0
         autoreleasepool {
-            guard let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() else { return }
-            _ = RawWindowAPI.txnAlpha?(txn, id, clamped)
-            _ = RawWindowAPI.txnCommit?(txn, 0)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: "dimFade")
+            layer.opacity = 0
+            let anim = CABasicAnimation(keyPath: "opacity")
+            anim.fromValue = prevOpacity
+            anim.toValue = Float(0.0)
+            anim.duration = duration
+            anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            if let frameRateRange { anim.preferredFrameRateRange = frameRateRange }
+            layer.add(anim, forKey: "dimFade")
+            CATransaction.commit()
+            CATransaction.flush()
+        }
+        os_unfair_lock_unlock(&lock)
+
+        queue.asyncAfter(deadline: .now() + duration + 0.025) { [self] in
+            os_unfair_lock_lock(&lock)
+            guard !closed, fadeGen == gen else { os_unfair_lock_unlock(&lock); return }
+            if close {
+                closed = true
+                let id = wid, ctx = caContext
+                os_unfair_lock_unlock(&lock)
+                autoreleasepool { bridgedWindow = nil }
+                autoreleasepool {
+                    _ = RawWindowAPI.releaseWindow?(RawWindowAPI.cid, id)
+                    RawWindowAPI.invalidateCAContext(ctx)
+                }
+            } else {
+                orderedIn = false
+                let id = wid
+                os_unfair_lock_unlock(&lock)
+                autoreleasepool {
+                    guard let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() else { return }
+                    _ = RawWindowAPI.txnAlpha?(txn, id, 0)
+                    _ = RawWindowAPI.txnOrder?(txn, id, 0, 0)
+                    _ = RawWindowAPI.txnCommit?(txn, 0)
+                }
+            }
         }
     }
 
     func hide() {
-        setAlpha(0)
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        guard !closed else { return }
+        fadeGen &+= 1
+        guard orderedIn || currentLayerOpacity > 0.005 else { return }
+        orderedIn = false
+        currentLayerOpacity = 0
+        let id = wid
+        autoreleasepool {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: "dimFade")
+            layer.opacity = 0
+            CATransaction.commit()
+            CATransaction.flush()
+            guard let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() else { return }
+            _ = RawWindowAPI.txnAlpha?(txn, id, 0)
+            _ = RawWindowAPI.txnOrder?(txn, id, 0, 0)
+            _ = RawWindowAPI.txnCommit?(txn, 0)
+        }
     }
 
     func close() {
@@ -947,6 +1209,7 @@ final class Border {
         guard !closed, let surface else { return }
         guard let frame else {
             hidden = true
+            glideExpanded = false
             placed = nil
             placedSpace = 0
             surface.setTarget(0)
@@ -955,7 +1218,7 @@ final class Border {
             return
         }
         let nextCorner = corner ?? self.corner
-        if !hidden, let p = placed,
+        if !hidden, !glideExpanded, let p = placed,
            abs(p.minX - frame.minX) < 0.05, abs(p.minY - frame.minY) < 0.05,
            abs(p.width - frame.width) < 0.05, abs(p.height - frame.height) < 0.05,
            abs(nextCorner - self.corner) < 0.05,
@@ -963,12 +1226,43 @@ final class Border {
            surface.liveInnerFrame == nil {
             return   // identical placement: skip redundant Border.queue dispatch
         }
+        glideExpanded = false
         if let corner { self.corner = corner }
         place(frame, reveal: true, space: space)
         hidden = false
     }
 
-    /// Steps the border smoothly during a pure-GPU 120 Hz focus-border glide (~33 µs off-main).
+    /// One-commit render-server `CASpringAnimation` focus-border glide (zero `CADisplayLink` wakeups).
+    func glideServer(from rawFrom: CGRect, fromCorner: CGFloat, to rawTo: CGRect, toCorner: CGFloat,
+                     velocity: GPUBorderSurface.GlideVelocity = .zero,
+                     space: UInt64, displayID: CGDirectDisplayID) {
+        guard !closed, let surface else { return }
+        let from = CGRect(x: rawFrom.minX.rounded(), y: rawFrom.minY.rounded(),
+                          width: rawFrom.width.rounded(), height: rawFrom.height.rounded())
+        let to = CGRect(x: rawTo.minX.rounded(), y: rawTo.minY.rounded(),
+                        width: rawTo.width.rounded(), height: rawTo.height.rounded())
+        let pad = surface.outerPad
+        let fromOuter = from.insetBy(dx: -pad, dy: -pad)
+        let toOuter = to.insetBy(dx: -pad, dy: -pad)
+        guard fromOuter.width > 1, fromOuter.height > 1, toOuter.width > 1, toOuter.height > 1 else { return }
+        self.corner = toCorner
+        placed = to
+        placedSpace = space
+        hidden = false
+        glideExpanded = true
+        let tok = surface.beginPlacement(clearLive: true)
+        let cFrom = CGFloat(radius ?? fromCorner)
+        let cTo = CGFloat(radius ?? toCorner)
+        let range = DisplayLinkTicker.frameRateRange(for: displayID)
+        Border.queue.async {
+            _ = surface.startServerGlide(fromOuter: fromOuter, fromCorner: cFrom,
+                                         toOuter: toOuter, toCorner: cTo,
+                                         velocity: velocity,
+                                         space: space, frameRateRange: range, expectedToken: tok)
+        }
+    }
+
+    /// Steps the border smoothly during a fallback focus-border glide (~33 µs off-main).
     func glideStep(to rawFrame: CGRect, corner: CGFloat, space: UInt64) {
         guard !closed, let surface else { return }
         let frame = CGRect(x: rawFrame.minX.rounded(), y: rawFrame.minY.rounded(),
@@ -980,6 +1274,7 @@ final class Border {
         placed = frame
         placedSpace = space
         hidden = false
+        glideExpanded = false
         let tok = surface.beginPlacement(clearLive: true)
         let c = resolvedCorner
         Border.queue.async {
@@ -1017,6 +1312,7 @@ final class Border {
     private var placed: CGRect?
     private var placedSpace: UInt64 = 0
     private var hidden = true
+    private var glideExpanded = false
 
     private func place(_ frame: CGRect, reveal: Bool, space: UInt64) {
         guard let surface else { return }

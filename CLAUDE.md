@@ -10,16 +10,25 @@ lives here. Research write-ups, if present, are local only (`research/`, git-ign
   workspaces, minimum sizes, easing). No AppKit; unit-tested.
 - `Sources/ConfigText`: TOML parser and the line-preserving editor
   (`TOMLEdit`), `HexColor`. Unit-tested.
+- `Sources/CMiterRuntime`: small C runtime bridge for `AudioWorkIntervalCreate` /
+  `os_workgroup_interval_*`, `dispatch_workloop_set_os_workgroup` /
+  `dispatch_async_and_wait_f`, `SLSDisplayGetRefreshTiming`'s ABI struct,
+  Mach-O SDK major version reading, and `MultitouchSupport` 96-byte `MTTouch`.
 - `Sources/miter`: the app. `WindowManager` (main thread, owns the model —
   split across `WindowManager.swift`, `+Layout`, `+Workspaces`, `+Border`,
-  `+Commands`), `AppWorker` (one serial queue per app: all AX I/O),
-  `Border` (`GPUBorderSurface` + `GPUDimSurface`), `BorderFollower` (dedicated
-  `cid2` `806`/`807`/`808` live border thread), `WindowEventMonitor` (isolated
-  `cid3` `1325`/`804` lifecycle thread), `SpaceHider` (private compositor Spaces),
-  `WorkspaceCurtain` (strictly opt-in `ScreenCaptureKit` zero-copy `IOSurface`
-  workspace curtain on 27.3+), `DisplayLinkTicker` (display-synced `CADisplayLink`),
-  `Hotkeys` (dedicated key-tap thread + on-demand mouse tap), `Config`,
-  `SettingsWindow`, `Service` (launchd).
+  `+Commands`), `Workgroup` (shared `AudioWorkInterval` + `dispatch_workloop`
+  P-core scheduling & SDK cache), `AppWorker` (one workloop per app: all AX I/O),
+  `Border` (`GPUBorderSurface` render-server spring glides + `GPUDimSurface`
+  render-server fades), `NativeDimmer` (opt-in crash-journaled
+  `SLSSetWindowListBrightness`), `BorderFollower` (dedicated `cid2`
+  `806`/`807`/`808` live border thread), `WindowEventMonitor` (isolated
+  `cid3` `1325`/`1326`/`1329`/`804`/`752`/`753` lifecycle thread), `SpaceHider`
+  (private compositor Spaces), `TrackpadGestures` (opt-in `MultitouchSupport`
+  horizontal swipes),
+  `DisplayLinkTicker` (dynamic native-Hz 60/120/144/240 Hz `CADisplayLink`
+  with off-vblank send-phase alignment), `Hotkeys` (dedicated key-tap thread
+  with workgroup pre-wakeup + on-demand mouse tap), `Config`, `SettingsWindow`,
+  `Service` (launchd).
 - `probes/`: test harness and end-to-end checks (see Testing).
 
 ## macOS facts this design rests on (macOS 27, SIP on)
@@ -132,6 +141,14 @@ symbol and a 0 return don't mean the call worked.
       - `AppSwitchMailbox.drain()` runs its `SLSWindowIsOrderedIn` readiness wait whenever `!toWait.isEmpty && (!toHide.isEmpty || !callbacks.isEmpty)` (preventing empty→app-hidden border flashes) with per-PID `waitWids` pruned on `hide(pid)`.
       - `handleNewWindow` sets per-PID `appSuppressFollowUntil` (extended +300 ms in `adoptCreated` on `takeSlot`) and `shouldSuppressFollow(for:)` checks active `slots[bid]` so activating an existing corner-parked sibling while opening a new window never yanks the workspace. `handleSpaceWindowAdded` (`1325`) defers already-running apps with a working `AXObserver` (`scheduleRescan`, 60 ms with slot / 35 ms without) so `kAXWindowCreatedNotification` -> `inspectCreated` (`prePlace`) always wins while preserving 0 ms cold-launch discovery.
       - `departed`, `exiled`, and `SavedState.displayUUIDs` track displays by persistent `CGDisplayCreateUUIDFromDisplayID` (fallback `String(id)`) with single-callback in-place transfer when macOS re-enumerates a live monitor under a new `CGDirectDisplayID`. Settings includes an **About** pane (version/build, explicit GitHub Releases update check via `AppVersion`, Homebrew upgrade copy, and diagnostics; zero unsolicited network calls).
+    - **2026-12-27 engine, `UpdateCycle`, and render-server architecture (empirically verified on macOS 27.3)**:
+      - **Real-time P-core scheduling (`Workgroup.swift`, `CMiterRuntime`)**: `launchd`-spawned background agents on battery run on E-cores and stall 67.5% of switches (27/40, `run()` 11.2 / 21.6 / 24.2 ms med/p90/max). Joining `Hotkeys`, `@MainActor`, and `dispatch_workloop_set_os_workgroup` workloops (`AppSwitchMailbox` + every `AppWorker`) into one `AudioWorkIntervalCreate` workgroup with cross-thread pre-wakeup in `Hotkeys` before `dispatch_async` (and bounded 6 ms idle finish) cuts `launchd` stalls from 67.5% → 0.0% (`p = 0.000`), `run()` to 0.69–1.0 ms (92% P-core), and `AX writes` p90 from 17.6 → 4.8 ms. Workloops disallow `dispatch_sync` and use `dispatch_async_and_wait_f` (`Workgroup.syncWorkloop`).
+      - **Dynamic native refresh rates & off-vblank send-phase (`DisplayLinkTicker.swift`, `Private.swift`)**: never hardcode 120 Hz; query each display's `maximumFramesPerSecond` (60 / 120 / 144 / 240 Hz) and `SLSDisplayGetRefreshTiming` (`0.17 µs`, `-0.011 ms` accuracy) to shift AX animation sends `+1.0–2.3 ms` past vblank (scaled per refresh interval; cuts missed refreshes from 5.0% → 0.0%).
+      - **Zero-stall border commit (`SLSTransactionCommitUsingMethod(txn, 4)`)**: method 4 piggybacks inside the CA commit like method 3 without updating the connection's last-transaction tracker, cutting subsequent `SLSWindowIsOrderedIn` median 3.2× (`101 µs → 32 µs`).
+      - **Zero-tearing `UpdateCycle` AX sequencing & cross-app slow-first dispatch (`AppWorker.swift`, `WindowManager+Layout.swift`)**: on SDK ≥ 26 apps, a same-display combined move+resize (`size, pos`) shows a half-done intermediate frame 84% of the time (21/25); priming with a 1 px width nudge (`prime(1px) → pos → size`, avoiding the final 1.5 ms before vblank) cuts half-done frames from 84% → 0% (0/25, and 64% → 4% on 12 ms draws) while trimming landing time 3.7 ms. Cross-app layouts dispatch slowest-app-first (`resizeCostMs × resizingCount`, growers before shrinkers), raising same-refresh cross-app landings from 20% → 52% (`7.31 → 4.28 ms` spread).
+      - **Instant close reflow & early neighbor pre-move (`WindowManager.swift`)**: `804` (`handleWindowTerminated`) checks off-main at +8 ms whether an unmanaged same-PID window ordered in (native-tab promotion); if not, it removes and reflows directly (~8 ms vs ~67 ms). On reserved-slot `kAXWindowCreatedNotification`, other-app neighbors start moving in parallel with `inspectCreated` (rolled back if `adoptCreated` rejects), and native-tab checks verify `SkyLight.isOrderedIn != true`.
+      - **Additional SkyLight helpers (`Private.swift`, `WindowEventMonitor.swift`)**: `1329` (`kCGSNotificationCurrentSpaceChanged`) invalidates the Space cache immediately; `752`/`753` track Secure Text Input; `_SLPSSetFrontProcessWithOptions` passes `0x800` (`dontUnhide`) when activating outgoing/hiding PIDs; `SLSEventIsAppUnresponsive` (~11 µs) fast-skips hung apps; `kSLMenuBarTrackingIsActive` (~13 µs) guards `focus_follows_mouse` while a menu is open; `SLSRegisterConnectionNotifyProc` primes `806/807` routing on newly managed windows; `ParkingCover` skips static wallpaper paint when macOS's `com.apple.wallpaper/Store/Index.plist` uses an aerial/video provider.
+      - **One-commit render-server animations & optional dimming/input (`Border.swift`, `NativeDimmer.swift`, `TrackpadGestures.swift`)**: `GPUBorderSurface` focus glides (matching exact `Spring.focusGlide` physics + per-axis velocity carry on retarget) and `GPUDimSurface` crossfades run as single fenced `CASpringAnimation` / `CABasicAnimation` commits inside our `CAContext` with dynamic `CAFrameRateRange` (60/120/240 Hz) — zero `CADisplayLink` wakeups. Optional `[settings] native_dim = true` uses `SLSSetWindowListBrightness` with fail-closed crash-recovery journaling (`~/Library/Application Support/miter/dimmed.json`, always recovered on startup). Optional `[settings] trackpad_gestures = true` uses dynamically loaded `MultitouchSupport.framework` (`MTDeviceCreateList` + `MTRegisterContactFrameCallback`) with alignment haptic feedback.
 - **Focus** = set `AXMain`, then `_SLPSSetFrontProcessWithOptions`
   (0x200 user-generated) + two `SLPSPostEventRecordTo` make-key records
   (their point is −1,000,000 in four doubles at 0x10-0x2F, as yabai writes
@@ -381,7 +398,7 @@ symbol and a 0 return don't mean the call worked.
   `SLSRequestNotificationsForWindows(cid, wids, n)` (asked again for new
   windows) delivers 806 moved, 807 resized, 808 reordered (a level change
   too), 815 ordered in, 816 ordered out, 804 closed, 811 window created,
-  1508 front app changed, with the window id first in the data. Names for
+  1507/1508 cursor hidden/shown (not front-app-changed), with the window id first in the data. Names for
   157 event numbers come from SkyLight's `WSLogStringForNotifyType`
   (research/06-fable/notify_named.txt). They come only while `NSApp.run()` runs the event
   loop: pumping the run loop, or draining `SLSGetEventPort` by hand, gets
@@ -708,13 +725,8 @@ compatibility.
   are clamped. A read failure aborts the write; writes are atomic (temp
   file + rename on the symlink's target).
 - Logs hold app names and window ids, never window titles.
-- No screen capture by default (privacy): zero Screen Recording permission or
-  `ScreenCaptureKit` calls unless the user explicitly opts in via
-  `[settings] screen_capture_transitions = true` (macOS 27.3+ GPU workspace
-  curtain; checks `CGPreflightScreenCaptureAccess()` before ever calling
-  `SCShareableContent`, captures only the departing display frame into a
-  zero-copy `IOSurface` curtain with a 25 ms timeout, and releases it
-  immediately when the 140 ms transition ends). `ctl settings snapshot`
+- No screen capture anywhere in Miter (privacy): zero `ScreenCaptureKit` linkage,
+  zero Screen Recording permission calls or prompts. `ctl settings snapshot`
   renders only Miter's own window.
 
 ## Building and running

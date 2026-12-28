@@ -15,11 +15,15 @@ let package = Package(
         .target(name: "LayoutCore"),
         // The config file's text: TOML parsing and comment-preserving edits.
         .target(name: "ConfigText"),
-        // The daemon. Swift 5 language mode for now: AX/CF C callbacks and
-        // per-app queues fight Swift 6 strict concurrency; tighten later.
+        // C runtime bridge for os_workgroup / dispatch_workloop_set_os_workgroup / Mach-O SDK read.
+        .target(
+            name: "CMiterRuntime",
+            linkerSettings: [.linkedFramework("AudioToolbox")]
+        ),
+        // The daemon. Swift 6 strict concurrency.
         .executableTarget(
             name: "miter",
-            dependencies: ["LayoutCore", "ConfigText"],
+            dependencies: ["LayoutCore", "ConfigText", "CMiterRuntime"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(name: "LayoutCoreTests", dependencies: ["LayoutCore"]),

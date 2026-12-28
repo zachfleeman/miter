@@ -129,7 +129,23 @@ extension WindowManager {
         }
         BorderFollower.shared.setAnimating(Set(anims.keys))
         updateWatched()
-        for (pid, batch) in perApp {
+        // Slow-first cross-app dispatch (landprobe B: 20% → 52% same-refresh landings, spread
+        // 7.31 → 4.28 ms), tie-breaking growers before shrinkers so brief gaps overlap rather than
+        // exposing wallpaper.
+        let prevFrames = lastFrames
+        let orderedApps = perApp.sorted { a, b in
+            let costA = (workers[a.key]?.resizeCostMs ?? 4.0) * Double(max(1, resizingPerApp[a.key] ?? 1))
+            let costB = (workers[b.key]?.resizeCostMs ?? 4.0) * Double(max(1, resizingPerApp[b.key] ?? 1))
+            if abs(costA - costB) > 1.0 { return costA > costB }
+            func areaDelta(_ batch: [(WindowID, Rect)]) -> Double {
+                batch.reduce(0.0) { acc, item in
+                    let prev = prevFrames[item.0].map { $0.width * $0.height } ?? 0
+                    return acc + (item.1.width * item.1.height - prev)
+                }
+            }
+            return areaDelta(a.value) > areaDelta(b.value)
+        }
+        for (pid, batch) in orderedApps {
             let name = workers[pid]?.name ?? "?"
             let count = batch.count
             for (wid, _) in batch { landingSince[wid] = layoutNow }
@@ -379,7 +395,6 @@ extension WindowManager {
         if let f = focused, anims[f] != nil, let d = windows[f]?.display { return d }
         if let first = anims.keys.first, let d = windows[first]?.display { return d }
         if let d = wsTransitions.keys.first { return d }
-        if let bg = borderGlide { return bg.display }
         if let f = focused, let d = windows[f]?.display { return d }
         return focusedDisplay
     }
@@ -397,11 +412,8 @@ extension WindowManager {
     func tickAll(dt: Double) {
         if !anims.isEmpty { tickWindowAnims(dt: dt) }
         if !wsTransitions.isEmpty { tickWorkspaceTransitions(dt: dt) }
-        if borderGlide != nil { tickBorderGlide(dt: dt) }
-        if !dimFades.isEmpty { tickDimFades(dt: dt) }
         if scratchAnim != nil { tickScratchpad(dt: dt) }
         if !closePopouts.isEmpty { tickClosePopouts() }
-        if !curtainAnims.isEmpty { tickCurtainTransitions(dt: dt) }
         stopTickerIfIdle()
     }
 
@@ -622,64 +634,6 @@ extension WindowManager {
                 closePopouts[wid] = nil
                 workers[cp.pid]?.close(wid)
             }
-        }
-    }
-
-    // MARK: Opt-in ScreenCaptureKit GPU workspace curtain (macOS 27.3 fallback)
-
-    static let curtainQueue = DispatchQueue(label: "miter.curtain-render", qos: .userInteractive)
-
-    func beginCurtainOverlay(display d: CGDirectDisplayID, surface: WorkspaceCurtainSurface,
-                             direction: Double, style: Config.WorkspaceTransition, clipRect: CGRect) {
-        if let prev = curtainAnims.removeValue(forKey: d) {
-            WindowManager.curtainQueue.async { prev.surface.close() }
-        }
-        curtainAnims[d] = CurtainAnim(
-            display: d, surface: surface, direction: direction, style: style, clipRect: clipRect,
-            progress: SpringValue(value: 0.0, target: 1.0, velocity: 0.0), lastStepNS: nowNS())
-    }
-
-    func startCurtainPeel(display d: CGDirectDisplayID) {
-        guard curtainAnims[d] != nil else { return }
-        curtainAnims[d]?.lastStepNS = nowNS()
-        ensureTickerRunning()
-    }
-
-    func tickCurtainTransitions(dt: Double) {
-        let now = nowNS()
-        for d in Array(curtainAnims.keys) {
-            guard var c = curtainAnims[d] else { continue }
-            let elapsedNS = now &- c.lastStepNS
-            if elapsedNS < 1_000_000 { continue }
-            let stepDt = min(0.05, Double(elapsedNS) / 1e9)
-            c.lastStepNS = now
-            let settled = c.progress.step(dt: stepDt, spring: .quick, epsilon: 0.008, velocityEpsilon: 0.04)
-            let p = max(0.0, min(1.0, c.progress.value))
-            let surf = c.surface
-            if settled {
-                curtainAnims[d] = nil
-                WindowManager.curtainQueue.async { surf.close() }
-            } else {
-                curtainAnims[d] = c
-                let dx: CGFloat
-                switch c.style {
-                case .fade: dx = 0
-                case .slide: dx = -CGFloat(c.direction * p) * c.clipRect.width * 0.18
-                case .slidefade: dx = -CGFloat(c.direction * p) * c.clipRect.width * 0.10
-                case .none: dx = 0
-                }
-                let alpha = Float(1.0 - p)
-                WindowManager.curtainQueue.async { surf.step(dx: dx, alpha: alpha) }
-            }
-        }
-    }
-
-    func cancelAllCurtains() {
-        let active = Array(curtainAnims.values)
-        curtainAnims.removeAll()
-        curtainGen.removeAll()
-        if !active.isEmpty {
-            WindowManager.curtainQueue.async { for c in active { c.surface.close() } }
         }
     }
 

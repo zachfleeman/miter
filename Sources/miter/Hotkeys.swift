@@ -81,6 +81,8 @@ final class Hotkeys {
         let ready = DispatchSemaphore(value: 0)
         nonisolated(unsafe) let tapPort = keyTap
         let thread = Thread {
+            let wgToken = Workgroup.shared.joinCurrentThread()
+            defer { if let wgToken { Workgroup.shared.leaveCurrentThread(wgToken) } }
             let source = CFMachPortCreateRunLoopSource(nil, tapPort, 0)
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
             CGEvent.tapEnable(tap: tapPort, enable: true)
@@ -165,6 +167,7 @@ final class Hotkeys {
         // Emergency quit always wins — never shadowed by user `[keys]` or `Hotkeys.paused`.
         if key == Hotkeys.emergencyQuit.key && mods == Hotkeys.emergencyQuit.mods {
             if !isRepeat {
+                Workgroup.shared.beginBurst()
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { _ = manager.run(Hotkeys.emergencyQuit.command, from: "key") }
                 }
@@ -190,6 +193,7 @@ final class Hotkeys {
             } else {
                 cmd = b.command
             }
+            Workgroup.shared.beginBurst()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { _ = manager.run(cmd, from: "key") }
             }
