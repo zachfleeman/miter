@@ -384,6 +384,7 @@ extension WindowManager {
                 }
                 SpaceHider.shared.assignToScratchSpace(wids, shown: true, borderSurface: border?.surface)
                 if config.animate {
+                    syncFastMoveTracks()
                     let startP = scratchAnim?.progress.value ?? 0.0
                     let startV = scratchAnim?.progress.velocity ?? 0.0
                     let center = CGPoint(x: d.visible.midX, y: d.visible.midY)
@@ -400,6 +401,7 @@ extension WindowManager {
                 if let last = scratch.last { focus(last) }
             } else {
                 if config.animate {
+                    syncFastMoveTracks()
                     SpaceHider.shared.assignToScratchSpace(wids, shown: true, borderSurface: border?.surface)
                     let startP = scratchAnim?.progress.value ?? 1.0
                     let startV = scratchAnim?.progress.velocity ?? 0.0
@@ -876,6 +878,7 @@ extension WindowManager {
             windows[f]?.display = d.id
             trees[d.id]?.insert(f, splitting: nil, in: d.visible, gap: config.innerGap)
         } else {
+            syncFastMoveTracks()
             let wasComp = anims[f]?.isCompositor == true || SpaceHider.shared.isTransforming(CGWindowID(f))
             anims[f] = nil
             if wasComp { finishCompositorTransform(f) }
@@ -898,9 +901,11 @@ extension WindowManager {
             // Leaving native fullscreen makes a new window; this puts it back in place.
             // Move `f` out of any private Space back to desktop Space first so macOS enters fullscreen cleanly.
             let h = homeSpace(m.display)
+            syncFastMoveTracks()
             let wasComp = anims[f]?.isCompositor == true || SpaceHider.shared.isTransforming(CGWindowID(f))
             anims[f] = nil
             if wasComp { finishCompositorTransform(f) }
+            stopTickerIfIdle()
             clippedTiles.remove(f)
             SpaceHider.shared.forget(CGWindowID(f), returningTo: h, borderSurface: border?.surface)
             fullscreenHome[f] = (m.display, m.workspace, trees[m.display]?.spot(of: f), m.pid)
@@ -943,6 +948,8 @@ extension WindowManager {
 
     func handleMoveToScratchpad() -> String {
         guard let f = focused, let m = windows[f] else { return "" }
+        releaseSwitchStages([m.display], why: "scratchpad")
+        syncFastMoveTracks()
         let wasComp = anims[f]?.isCompositor == true || SpaceHider.shared.isTransforming(CGWindowID(f))
         anims[f] = nil
         if wasComp { finishCompositorTransform(f) }

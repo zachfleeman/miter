@@ -194,9 +194,27 @@ extension WindowManager {
         // resizes mid-glide, `cid2` cancels the glide immediately and takes over at 0.17 ms!
         followBorder(target, around: to)
         BorderFollower.shared.setGlideActive(true)
-        border.order(above: target, level: level(of: target), space: sp)
-        border.glideServer(from: from, fromCorner: fromCorner, to: to, toCorner: c,
-                           velocity: carryVel, space: sp, displayID: tm.display)
+        let since = commandAt
+        let isVerbose = verbose
+        let timingCB: (@Sendable (UInt64, UInt64, UInt64) -> Void)?
+        if isVerbose {
+            timingCB = { [weak self] q, s, c in
+                let qMs = Double(Int64(bitPattern: q &- since)) / 1e6
+                let sMs = Double(Int64(bitPattern: s &- since)) / 1e6
+                let cMs = Double(Int64(bitPattern: c &- since)) / 1e6
+                let durMs = Double(c &- s) / 1e6
+                DispatchQueue.main.async {
+                    self?.log(String(format: "  glide %u: queued +%.2f ms, start +%.2f ms, commit +%.2f ms (%.2f ms)",
+                                     target, qMs, sMs, cMs, durMs))
+                }
+            }
+        } else {
+            timingCB = nil
+        }
+        border.orderAndGlideServer(above: target, level: level(of: target),
+                                   from: from, fromCorner: fromCorner, to: to, toCorner: c,
+                                   velocity: carryVel, space: sp, displayID: tm.display,
+                                   onTiming: timingCB)
     }
 
     func cancelBorderGlide() {
@@ -206,18 +224,15 @@ extension WindowManager {
         BorderFollower.shared.setGlideActive(false)
     }
 
-    func focus(_ target: WindowID, afterFrames: Bool = false, afterSwitch: Bool = false, glideBorder: Bool = true) {
+    func focus(_ target: WindowID, afterFrames: Bool = false, afterSwitch: Bool = false,
+               glideBorder: Bool = true, deferWorkerTo stage: SwitchStage? = nil) {
         let prev = focused
         let prevFrame = borderGlide?.rect.current.cg ?? border?.placedFrame ?? borderDrawnAt
         if borderPendingUnhide != nil && borderPendingUnhide != target { borderPendingUnhide = nil }
         let epoch = WindowManager.appSwitch.nextFocusEpoch()
         focused = target
-        if glideBorder {
-            startBorderGlideIfEligible(from: prev, prevFrame: prevFrame, to: target)
-        } else {
-            cancelBorderGlide()
-        }
-        updateBorder()
+        // Dispatch focus BEFORE border glide/XPC so `_SLPSSetFrontProcessWithOptions` + `AXMain`
+        // enter WindowServer ahead of `SLSWMBridgedWindow` ordering and border commits.
         if let m = windows[target] {
             // Tiles rarely overlap: no raise unless zoomed, stacked (in dwindle mode) or overlapping.
             let isDwindle = !m.floating && (spaces[m.display].map {
@@ -226,15 +241,33 @@ extension WindowManager {
             let stacked = isDwindle && (trees[m.display]?.stack(of: target) != nil)
             if stacked { trees[m.display]?.activate(target) }
             let raise = m.floating || stacked || zoomed[m.display] != nil || tilesOverlap(m.display)
+            let prevPid = prev.flatMap { windows[$0]?.pid } ?? activeAppPID
+            let crossApp = prevPid != m.pid
+            let hasFullscreenOnApp = fullscreenHome.values.contains { $0.pid == m.pid }
+            let singleWindow = !hasFullscreenOnApp && windows.values.reduce(0) { $0 + ($1.pid == m.pid ? 1 : 0) } <= 1
             if let worker = workers[m.pid] {
-                if afterSwitch {
+                if let stage {
+                    stage.afterRelease { why, _, _ in
+                        guard why != "superseded" && why != "exit" else { return }
+                        worker.focus(target, raise: raise, afterFrames: true, frontFirst: crossApp,
+                                     dontUnhide: crossApp, singleWindow: singleWindow, epoch: epoch)
+                    }
+                } else if afterSwitch {
                     // Direct off-main handoff inside `AppSwitchMailbox` (zero `@MainActor` hop).
                     WindowManager.appSwitch.scheduleFocus(epoch: epoch, worker: worker, wid: target, raise: raise, afterFrames: afterFrames)
                 } else {
-                    worker.focus(target, raise: raise, afterFrames: afterFrames, epoch: epoch)
+                    worker.focus(target, raise: raise, afterFrames: afterFrames, frontFirst: crossApp,
+                                 dontUnhide: crossApp && !appHidden.contains(m.pid),
+                                 singleWindow: singleWindow, epoch: epoch)
                 }
             }
         }
+        if glideBorder {
+            startBorderGlideIfEligible(from: prev, prevFrame: prevFrame, to: target)
+        } else {
+            cancelBorderGlide()
+        }
+        updateBorder()
     }
 
     /// From a tile: raise this display's floating windows and focus the last used.
@@ -450,15 +483,26 @@ extension WindowManager {
         }
     }
 
-    /// Tiled windows showing (for self-resize watch) and floating windows showing (for off-main bounds cache).
+    /// Tiled windows showing (for self-resize watch), floating windows showing (for off-main bounds
+    /// cache), and permanent `cid2` subscription for all managed windows so `806` arrives instantly
+    /// on workspace unparks with zero async `rerequest` race.
     func updateWatched() {
         var tiled = Set<CGWindowID>()
         var floats = Set<CGWindowID>()
-        for (wid, m) in windows where isShowing(m) {
-            if m.floating { floats.insert(CGWindowID(wid)) } else { tiled.insert(CGWindowID(wid)) }
+        var all = Set<CGWindowID>()
+        var hasHiddenParked = false
+        for (wid, m) in windows {
+            all.insert(CGWindowID(wid))
+            if isShowing(m) {
+                if m.floating { floats.insert(CGWindowID(wid)) } else { tiled.insert(CGWindowID(wid)) }
+            } else if !appHidden.contains(m.pid) {
+                hasHiddenParked = true
+            }
         }
         BorderFollower.shared.watch(tiled)
         BorderFollower.shared.watchFloating(floats)
+        BorderFollower.shared.watchAllManaged(all)
+        Hotkeys.setPrewarmEnabled(!hidesInSpace && !screenUnreliable && hasHiddenParked)
     }
 
     /// A tile that left its place with no write of ours (not animating, not dragged, our last write
@@ -468,6 +512,7 @@ extension WindowManager {
     /// `after`: how long since our last write before a different frame is the app's (a rescan can run
     /// ahead of a write: a second; the WindowServer's frame, read once our write's landing is over: 0).
     func putBackIfLeft(_ wid: WindowID, frame: Rect, name: String, now: UInt64, after: UInt64 = 1_000_000_000) -> Bool {
+        guard !screenAsleep, !locked else { return false }
         guard let m = windows[wid], !m.floating, isShowing(m), let rest = restingFrame(wid),
               abs(frame.x - rest.x) > 4 || abs(frame.y - rest.y) > 4
                 || abs(frame.width - rest.width) > 4 || abs(frame.height - rest.height) > 4 else { return false }
@@ -537,7 +582,7 @@ extension WindowManager {
 
     // MARK: Inactive borders & pure-GPU inactive dimming (`dim_inactive`)
 
-    static let dimQueue = DispatchQueue(label: "miter.dim", qos: .userInteractive)
+    static let dimQueue = Workgroup.shared.makeWorkloop(label: "miter.dim")
 
     func updateDimOverlays() {
         let strength = effectiveDimInactive

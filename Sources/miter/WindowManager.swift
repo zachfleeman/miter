@@ -58,12 +58,15 @@ final class WindowManager {
         closing[wid] = at
         updateBorder()
         if anims[wid] != nil || SpaceHider.shared.isTransforming(CGWindowID(wid)) {
+            syncFastMoveTracks()
             anims[wid] = nil
             finishCompositorTransform(wid)
+            if !usesCloseAnimation { stopTickerIfIdle() }
         }
         if isShowing(m), usesCloseAnimation, config.animate,
            let b = restingFrame(wid)?.cg ?? shown[wid]?.cg ?? SkyLight.bounds(wid),
            b.width > 1, b.height > 1, SpaceHider.shared.beginTransform(CGWindowID(wid), level: 1) != 0 {
+            syncFastMoveTracks()
             let center = CGPoint(x: b.midX, y: b.midY)
             closePopouts[wid] = ClosePopoutAnim(wid: wid, pid: m.pid, center: center, start: nowNS(), duration: 0.115)
             ensureTickerRunning()
@@ -325,8 +328,150 @@ final class WindowManager {
     var newWindowMenus: [String: (menu: String, item: String)] = [:]
     var hasUnresolvedNewWindowSpec = false
 
+    /// Per-display 2-stage corner-park workspace-switch barrier: holds outgoing parks (and focus
+    /// handoff) until every incoming app replies from its unpark write (or timeout), eliminating
+    /// bare-wallpaper flashes and partial reveals on macOS 27.3+.
+    final class SwitchStage: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting = 1   // 1: main is still adding incoming work
+        private var over = false
+        private var releasing = false
+        private var wakeTimer: DispatchSourceTimer?
+        private var unparks: [@Sendable () -> Void] = []
+        private var parks: [(wid: WindowID, send: @Sendable () -> Void)] = []
+        private var onReleased: [@Sendable (String, Int, Double) -> Void] = []
+        private let startedAt: UInt64
+        let displayID: CGDirectDisplayID
+        let isWave: Bool
+
+        init(startedAt: UInt64, displayID: CGDirectDisplayID, isWave: Bool = false) {
+            self.startedAt = startedAt
+            self.displayID = displayID
+            self.isWave = isWave
+        }
+
+        var isOver: Bool { lock.lock(); defer { lock.unlock() }; return over }
+
+        func expect() { lock.lock(); waiting += 1; lock.unlock() }
+
+        func addUnpark(_ send: @escaping @Sendable () -> Void) {
+            lock.lock()
+            if over {
+                lock.unlock()
+                return
+            }
+            unparks.append(send)
+            lock.unlock()
+        }
+
+        func addPark(_ wid: WindowID, _ send: @escaping @Sendable () -> Void) {
+            lock.lock()
+            if over {
+                lock.unlock()
+                send()
+                return
+            }
+            parks.append((wid, send))
+            lock.unlock()
+        }
+
+        func afterRelease(_ body: @escaping @Sendable (_ why: String, _ parkCount: Int, _ ms: Double) -> Void) {
+            lock.lock()
+            if over {
+                let ms = Double(nowNS() &- startedAt) / 1e6
+                lock.unlock()
+                body("already-open", 0, ms)
+                return
+            }
+            onReleased.append(body)
+            lock.unlock()
+        }
+
+        private func scheduleRelease(afterNS delayNS: UInt64, why: String) {
+            let clamped = min(delayNS, 25_000_000)
+            lock.lock()
+            guard !over else { lock.unlock(); return }
+            wakeTimer?.cancel()
+            let t = DispatchSource.makeTimerSource(flags: .strict, queue: WindowManager.stagePollQueue)
+            t.schedule(deadline: .now() + .nanoseconds(Int(clamped)), repeating: .never, leeway: .nanoseconds(0))
+            t.setEventHandler { [self] in
+                release(why)
+            }
+            wakeTimer = t
+            t.resume()
+            lock.unlock()
+        }
+
+        /// Single-wave warm `moveOnly` switch: fires all incoming unparks AND outgoing parks
+        /// simultaneously inside the post-vblank golden runway (`[vbl+2.4ms .. vbl+5.5ms]`) so
+        /// every window latches onto the exact same single compositor refresh.
+        func armWave() {
+            if let vbl = SkyLight.remainingToVBLNS(displayID: displayID), vbl.intervalNS > 4_000_000 {
+                let posInFrame = vbl.intervalNS &- vbl.remainingNS
+                // Clear WindowServer's post-vblank composite pass (`>= 2.08 ms` @ 120 Hz, `>= 2.4 ms`
+                // @ 100 Hz) while preserving `>= 4.0–4.5 ms` runway so outgoing parks never beat
+                // incoming unparks across a composite boundary (`0/75` wallpaper flashes).
+                let minPos = min(2_400_000, UInt64(Double(vbl.intervalNS) * 0.25))
+                let minRem = max(4_000_000, UInt64(Double(vbl.intervalNS) * 0.45))
+                if posInFrame < minPos {
+                    // Inside WindowServer's post-vblank composite lock: wait via cancellable strict timer.
+                    scheduleRelease(afterNS: minPos &- posInFrame, why: "wave")
+                    return
+                } else if vbl.remainingNS < minRem {
+                    // Too close to upcoming vblank: wait until `nextVBL + minPos`.
+                    scheduleRelease(afterNS: vbl.remainingNS &+ minPos, why: "wave")
+                    return
+                }
+            }
+            release("wave")
+        }
+
+        func arrived() {
+            lock.lock()
+            waiting -= 1
+            let go = waiting == 0 && !over && !releasing
+            if go { releasing = true }
+            lock.unlock()
+            guard go else { return }
+            // Align Stage-2 outgoing park release away from the final 2.5 ms vblank edge so
+            // multi-app outgoing windows park together in one single refresh (cancellable on supersede).
+            if let vbl = SkyLight.remainingToVBLNS(displayID: displayID),
+               vbl.intervalNS > 4_000_000, vbl.remainingNS < 2_500_000 {
+                scheduleRelease(afterNS: vbl.remainingNS &+ 2_200_000, why: "all in")
+                return
+            }
+            release("all in")
+        }
+
+        func release(_ why: String, dropping: Set<WindowID> = []) {
+            lock.lock()
+            guard !over else { lock.unlock(); return }
+            over = true
+            wakeTimer?.cancel()
+            wakeTimer = nil
+            // Fire queued wave unparks on EVERY release except `"superseded"` / `"exit"` (which
+            // abandon the incoming workspace), so `"timeout"`/`"layout"`/`"scratchpad"` never blank the screen.
+            let toUnpark = (why != "superseded" && why != "exit") ? unparks : []
+            let toSend = parks.filter { !dropping.contains($0.wid) }
+            let callbacks = onReleased
+            unparks = []
+            parks = []
+            onReleased = []
+            // Submit under lock so a superseded switch's park can never overtake a newer switch's
+            // incoming unpark on the same `AppWorker` queue.
+            for u in toUnpark { u() }
+            for p in toSend { p.send() }
+            let ms = Double(nowNS() &- startedAt) / 1e6
+            lock.unlock()
+            for cb in callbacks { cb(why, toSend.count, ms) }
+        }
+    }
+
     var borderPending = false
     var barPending = false
+    var switchStages: [CGDirectDisplayID: SwitchStage] = [:]
+    /// Cached max observed corner-parked strip height per display (updated off-main; avoids `@MainActor` `bounds()` storm).
+    var parkedStripHeight: [CGDirectDisplayID: Double] = [:]
     /// Focused window whose border reveal is briefly deferred while `NSRunningApplication.unhide()`
     /// orders it onto screen (<= 25 ms failsafe; prevents bright border flashing on empty wallpaper).
     var borderPendingUnhide: WindowID?
@@ -605,6 +750,9 @@ final class WindowManager {
             worker.onCloseInfo = { [weak self] wid, detail in
                 DispatchQueue.main.async { self?.log("  close \(wid) \(appName): \(detail)") }
             }
+            worker.onDiag = { [weak self] wid, detail in
+                DispatchQueue.main.async { self?.log("  diag \(wid) \(appName): \(detail)") }
+            }
         }
         workers[pid] = worker
         installObserver(worker)
@@ -645,6 +793,9 @@ final class WindowManager {
         for d in displays where homeless.contains(d.id) { adoptHome(d.id) }
         if trustedAt == nil, !noDesktop { trustedAt = settleUntil }      // (else: when a desktop shows)
         parkCheckGen &+= 1
+        // Immediately retile showing windows on unlock (don't wait 3.2 s for display settle if
+        // clamshell/unplug churn ran while locked and left windows scaled to the old display).
+        retileShowingIfOffTarget(forceAll: true)
         // Rescan and re-park any exposed corner-parked windows once displays finish settling.
         scheduleDisplaySettle(logRescan: true)
     }
@@ -1242,7 +1393,9 @@ final class WindowManager {
                     let stillCurrent = (foc.epoch == focusEpoch)
                     cond.unlock()
                     if stillCurrent {
-                        foc.worker.focus(foc.wid, raise: foc.raise, afterFrames: foc.afterFrames, epoch: foc.epoch)
+                        let alreadyActivated = act?.pid == foc.worker.pid
+                        foc.worker.focus(foc.wid, raise: foc.raise, afterFrames: foc.afterFrames,
+                                         skipSetFront: alreadyActivated, epoch: foc.epoch)
                     }
                 }
                 // Show-before-hide / border-reveal readiness wait: wait up to 20 ms for unhidden
@@ -1374,12 +1527,14 @@ final class WindowManager {
         WindowManager.appSwitch.hide(pid)
         appHidden.insert(pid)
         hiddenAppPIDs.set(appHidden)
+        syncFastMoveTracks()
         for (wid, m) in windows where m.pid == pid {
             anims[wid] = nil
             lastFrames[wid] = nil
             actualFrames[wid] = nil
             overlapCache[m.display] = nil
         }
+        stopTickerIfIdle()
         stateChanged()
         // Verify off-main (generation-guarded so rapid workspace switching can never let a stale
         // timer from an earlier switch corner-park a fresh hide): retry once at +150 ms and fall
@@ -2403,6 +2558,7 @@ final class WindowManager {
     /// `new` takes `old`'s place everywhere: tile, workspace, zoom, focus, learned size.
     func replaceWindow(_ old: WindowID, with new: WindowID, worker: AppWorker) {
         guard let m = windows.removeValue(forKey: old) else { return }
+        syncFastMoveTracks()
         let wasComp = anims[old]?.isCompositor == true || SpaceHider.shared.isTransforming(CGWindowID(old))
         anims[old] = nil
         if wasComp { finishCompositorTransform(old) }
@@ -2471,6 +2627,7 @@ final class WindowManager {
     var leftTiles: [WindowID: (home: (display: CGDirectDisplayID, workspace: Int, spot: Dwindle.Spot?), at: UInt64)] = [:]
 
     func removeWindows(_ wids: [WindowID], relayout: Bool = true, why: String) {
+        syncFastMoveTracks()
         var touched = Set<CGDirectDisplayID>()
         var closedFocusedOn: (display: CGDirectDisplayID, workspace: Int, fromScratchpad: Bool)?
         var removedShowing = false
@@ -2745,6 +2902,19 @@ final class WindowManager {
         }
     }
 
+    /// Speculative modifier-down pre-wakeup: warms hidden-workspace apps onto P-cores via a
+    /// non-mutating `AXEnhancedUserInterface` read 40–100 ms before the workspace digit key lands.
+    func prewarmHiddenWorkers() {
+        guard !screenUnreliable, !hidesInSpace else { return }
+        var pids = Set<pid_t>()
+        for (_, m) in windows where !isShowing(m) && !appHidden.contains(m.pid) {
+            pids.insert(m.pid)
+        }
+        for pid in pids {
+            workers[pid]?.prewarm()
+        }
+    }
+
     func refreshFocus(pid: pid_t) {
         workers[pid]?.readFocused { [weak self] wid, _ in self?.focusChanged(pid: pid, to: wid) }
     }
@@ -2934,6 +3104,7 @@ final class WindowManager {
             if borderDragHold != wid { borderDragStarts(wid, now: wid == focused ? SkyLight.bounds(wid) : nil) }
             guard !m.floating, lastFrames[wid] != nil else { return }
             if dragging.insert(wid).inserted {
+                syncFastMoveTracks()
                 let wasComp = anims[wid]?.isCompositor == true || SpaceHider.shared.isTransforming(CGWindowID(wid))
                 anims[wid] = nil
                 if wasComp { finishCompositorTransform(wid) }
@@ -2966,6 +3137,7 @@ final class WindowManager {
             // dispatch OTHER-app neighbors right now in parallel with `inspectCreated` (rolled
             // back cleanly in `adoptCreated` if the arriving window is a dialog/tab/routed away).
             if let pre = prePlace, !pre.otherAppNeighbors.isEmpty {
+                syncFastMoveTracks()
                 specDisplay = pre.displayID
                 var byPid: [pid_t: [(WindowID, Rect)]] = [:]
                 for n in pre.otherAppNeighbors {

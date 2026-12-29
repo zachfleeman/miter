@@ -64,6 +64,35 @@ extension Rect {
              width: width + (other.width - width) * t,
              height: height + (other.height - height) * t)
     }
+
+    /// Quantizes a non-overshooting `moveOnly` animation step to whole pixels without stalling in
+    /// the sub-pixel spring/bezier tail. Outside `tailPx` (e.g. a mid-flight retarget reversing
+    /// velocity), rounds freely so velocity carry never freezes; once every axis is within `tailPx`
+    /// of `target`, steps monotonically by at least 1 px per refresh toward `target`.
+    public static func quantizeMoveOnly(raw: Rect, shown: Rect, target: Rect, tailPx: Double = 6.0) -> (rect: Rect, done: Bool) {
+        let nearAll = abs(target.x - shown.x) <= tailPx && abs(target.y - shown.y) <= tailPx
+        if !nearAll {
+            let out = Rect(x: raw.x.rounded(), y: raw.y.rounded(),
+                           width: target.width.rounded(), height: target.height.rounded())
+            let done = abs(out.x - target.x.rounded()) < 0.5 && abs(out.y - target.y.rounded()) < 0.5
+            return (done ? target : out, done)
+        }
+        func stepAxis(_ rawV: Double, _ shownV: Double, _ targetV: Double) -> Double {
+            let s = shownV.rounded(), t = targetV.rounded()
+            if s == t { return t }
+            let dir: Double = t > s ? 1 : -1
+            var r = rawV.rounded()
+            if (r - s) * dir < 0 { r = s }
+            if (t - r) * dir < 0 { r = t }
+            if r == s { r = s + dir }
+            return r
+        }
+        let nx = stepAxis(raw.x, shown.x, target.x)
+        let ny = stepAxis(raw.y, shown.y, target.y)
+        let done = abs(nx - target.x.rounded()) < 0.5 && abs(ny - target.y.rounded()) < 0.5
+        let out = done ? target : Rect(x: nx, y: ny, width: target.width.rounded(), height: target.height.rounded())
+        return (out, done)
+    }
 }
 
 /// Analytical damped harmonic oscillator for native interactive spring physics.

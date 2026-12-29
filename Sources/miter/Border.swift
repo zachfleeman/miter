@@ -588,18 +588,41 @@ final class GPUBorderSurface: @unchecked Sendable {
 
     /// One-commit render-server `CASpringAnimation` focus-border glide inside our `CAContext`.
     /// Uses exact `Spring.focusGlide` physics (`ω = 2π/response`, `stiffness = ω²`, `damping = 2ζω`)
-    /// and per-axis normalized `initialVelocity` on mid-glide retargets. Expands the raw window
-    /// shape to `fromOuter.union(toOuter)` in a single fenced commit and lets WindowServer drive
-    /// every frame at the display's native refresh rate (60/120/144/240 Hz) with zero Miter CPU wakeups.
+    /// and per-axis normalized `initialVelocity` on mid-glide retargets. When `orderAbove` is non-zero,
+    /// folds `txnLevel` + `txnOrder` into the same `commitFenced` (method 4) transaction and posts
+    /// `SLSWMBridgedWindow` ordering AFTER commit so WindowManager XPC never delays glide start.
     @discardableResult
     func startServerGlide(fromOuter: CGRect, fromCorner: CGFloat, toOuter: CGRect, toCorner: CGFloat,
                           velocity: GlideVelocity = .zero,
+                          orderAbove target: UInt32 = 0, level: Int32 = 0,
                           space: UInt64, frameRateRange: CAFrameRateRange, expectedToken: UInt64) -> CFTimeInterval {
         guard fromOuter.width > 1, fromOuter.height > 1, toOuter.width > 1, toOuter.height > 1 else { return 0 }
         os_unfair_lock_lock(&renderLock)
         defer { os_unfair_lock_unlock(&renderLock) }
         os_unfair_lock_lock(&stateLock)
-        guard !closed, expectedToken == placeToken else { os_unfair_lock_unlock(&stateLock); return 0 }
+        guard !closed else { os_unfair_lock_unlock(&stateLock); return 0 }
+        if expectedToken != placeToken {
+            let keepOrder = target != 0 && targetWID == target
+            os_unfair_lock_unlock(&stateLock)
+            // If `BorderFollower.liveTrack` preempted this glide, still ensure border z-order above `target`.
+            if keepOrder {
+                let levelChanged = level != currentLevel
+                currentLevel = level
+                let id = wid, bw = bridgedWindow
+                autoreleasepool {
+                    if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
+                        _ = RawWindowAPI.txnLevel?(txn, id, level)
+                        _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
+                        _ = RawWindowAPI.txnCommit?(txn, 0)
+                    }
+                    if let bw {
+                        if levelChanged { RawWindowAPI.bridgedSetLevel(bw, level: level) }
+                        RawWindowAPI.bridgedOrder(bw, op: 1, relativeTo: target)
+                    }
+                }
+            }
+            return 0
+        }
         liveFrame = nil
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
         let prevSpace = currentSpace
@@ -634,12 +657,15 @@ final class GPUBorderSurface: @unchecked Sendable {
         let vCenterX = velocity.vx + velocity.vw * 0.5
         let vCenterY = -(velocity.vy + velocity.vh * 0.5)
 
+        let levelChanged = target != 0 && level != currentLevel
+        if target != 0 { currentLevel = level }
         currentOrigin = canvas.origin
         currentSize = canvas.size
         currentCorner = toCorner
         currentAlpha = 1.0
         glideAnimating = true
         let id = wid
+        let bw = bridgedWindow
         var settling: CFTimeInterval = Self.focusGlideSettlingDuration
 
         autoreleasepool {
@@ -699,10 +725,18 @@ final class GPUBorderSurface: @unchecked Sendable {
                 _ = RawWindowAPI.txnShape?(txn, id, sh)
                 _ = RawWindowAPI.txnMove?(txn, id, canvas.origin)
                 _ = RawWindowAPI.txnAlpha?(txn, id, 1.0)
+                if target != 0 {
+                    _ = RawWindowAPI.txnLevel?(txn, id, level)
+                    _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
+                }
                 RawWindowAPI.commitFenced(txn, caContext: caContext)
             } else {
                 CATransaction.commit()
                 CATransaction.flush()
+            }
+            if target != 0, let bw {
+                if levelChanged { RawWindowAPI.bridgedSetLevel(bw, level: level) }
+                RawWindowAPI.bridgedOrder(bw, op: 1, relativeTo: target)
             }
         }
         return settling
@@ -1145,7 +1179,7 @@ final class GPUDimSurface: @unchecked Sendable {
 /// single GPU window directly on `806`/`807` events with ~0.17 ms lag and zero fade-out.
 @MainActor
 final class Border {
-    private static let queue = DispatchQueue(label: "miter.border", qos: .userInteractive)
+    private static let queue = Workgroup.shared.makeWorkloop(label: "miter.border")
 
     let surface: GPUBorderSurface?
     private let width: Double
@@ -1244,10 +1278,13 @@ final class Border {
         hidden = false
     }
 
-    /// One-commit render-server `CASpringAnimation` focus-border glide (zero `CADisplayLink` wakeups).
-    func glideServer(from rawFrom: CGRect, fromCorner: CGFloat, to rawTo: CGRect, toCorner: CGFloat,
-                     velocity: GPUBorderSurface.GlideVelocity = .zero,
-                     space: UInt64, displayID: CGDirectDisplayID) {
+    /// Coalesces ordering and render-server `CASpringAnimation` focus-border glide into ONE
+    /// `commitFenced` (method 4) commit on the workgroup-backed `Border.queue` (`bridgedOrder` after).
+    func orderAndGlideServer(above target: CGWindowID, level: Int,
+                             from rawFrom: CGRect, fromCorner: CGFloat, to rawTo: CGRect, toCorner: CGFloat,
+                             velocity: GPUBorderSurface.GlideVelocity = .zero,
+                             space: UInt64, displayID: CGDirectDisplayID,
+                             onTiming: (@Sendable (_ queuedNS: UInt64, _ startNS: UInt64, _ committedNS: UInt64) -> Void)? = nil) {
         guard !closed, let surface else { return }
         let from = CGRect(x: rawFrom.minX.rounded(), y: rawFrom.minY.rounded(),
                           width: rawFrom.width.rounded(), height: rawFrom.height.rounded())
@@ -1266,11 +1303,22 @@ final class Border {
         let cFrom = CGFloat(radius ?? fromCorner)
         let cTo = CGFloat(radius ?? toCorner)
         let range = DisplayLinkTicker.frameRateRange(for: displayID)
+        let lvl = Int32(level)
+        let queued = nowNS()
         Border.queue.async {
+            let started = nowNS()
             _ = surface.startServerGlide(fromOuter: fromOuter, fromCorner: cFrom,
                                          toOuter: toOuter, toCorner: cTo,
                                          velocity: velocity,
+                                         orderAbove: target, level: lvl,
                                          space: space, frameRateRange: range, expectedToken: tok)
+            let committed = nowNS()
+            let ms = Double(committed &- started) / 1e6
+            os_unfair_lock_lock(&Border.costLock)
+            Border.costs.append(ms)
+            if Border.costs.count > 2000 { Border.costs.removeFirst(1000) }
+            os_unfair_lock_unlock(&Border.costLock)
+            onTiming?(queued, started, committed)
         }
     }
 

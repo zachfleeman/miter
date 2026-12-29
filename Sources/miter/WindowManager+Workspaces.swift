@@ -28,6 +28,7 @@ extension WindowManager {
     func syncDisplayCaches() {
         cachedPrimaryHeight = NSScreen.screens.first?.frame.height ?? 0
         cachedMaxScale = Double(NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0)
+        DisplayLinkTicker.invalidateScreenCache()
         AppWorker.setDisplayBounds(displays.map { ($0.id, $0.frame.cg) })
     }
 
@@ -76,6 +77,8 @@ extension WindowManager {
         }
         WindowManager.nameCache = [:]
         SkyLight.invalidateSpacesCache(clearUUIDs: true)
+        releaseSwitchStages(why: "displaysChanged")
+        parkedStripHeight.removeAll()
         let new = WindowManager.readDisplays()
         guard !new.isEmpty else { return }
         refreshDisplayKeys(for: new)
@@ -83,7 +86,9 @@ extension WindowManager {
             SpaceHider.shared.finishWorkspaceTransition(outSid: t.outSid, inSid: t.inSid, hideOutgoing: true)
         }
         wsTransitions.removeAll()
+        syncFastMoveTracks()
         displayLink.rebindIfRunning()
+        if hasActiveAnimations { installFastMoveTracksIfEligible() }
         let before = snapshot(), old = displays
         // Windows shuffle between displays briefly: don't treat missing ones as closed.
         parkCheckGen &+= 1
@@ -235,6 +240,37 @@ extension WindowManager {
         updateCovers()
         stateChanged()
         layoutAll()
+        // Quick +0.5 s post-display-change bounds verification: catches apps/macOS rescaling
+        // windows 100-400 ms after clamshell lid-open or monitor hotplug without waiting 3.2 s.
+        let settleGen = displaySettleGen
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.displaySettleGen == settleGen, !self.screenAsleep, !self.locked else { return }
+            self.retileShowingIfOffTarget()
+        }
+    }
+
+    /// Re-tiles any showing tiled window whose live WindowServer frame is off its expected tile
+    /// (e.g., scaled to a departing display after clamshell wake or monitor unplug).
+    func retileShowingIfOffTarget(forceAll: Bool = false) {
+        var dirtyDisplays = Set<CGDirectDisplayID>()
+        for (wid, m) in windows where !m.floating && isShowing(m) && m.workspace != WindowManager.scratchpad && !dragging.contains(wid) {
+            if forceAll {
+                actualFrames[wid] = nil
+                putBackPaused[wid] = nil
+                workers[m.pid]?.invalidate(wid)
+                dirtyDisplays.insert(m.display)
+            } else if let target = lastFrames[wid], let b = BorderFollower.shared.bounds(wid),
+                      abs(b.minX - target.x) > 4 || abs(b.minY - target.y) > 4
+                        || abs(b.width - target.width) > 4 || abs(b.height - target.height) > 4 {
+                actualFrames[wid] = nil
+                putBackPaused[wid] = nil
+                workers[m.pid]?.invalidate(wid)
+                dirtyDisplays.insert(m.display)
+            }
+        }
+        if !dirtyDisplays.isEmpty {
+            layout(dirtyDisplays, animated: false)
+        }
     }
 
     // MARK: Focus follows mouse
@@ -554,6 +590,7 @@ extension WindowManager {
             }
         }
         parkCheckGen &+= 1
+        releaseSwitchStages(touched, why: "settle")
         let willAppHide = mayHideApps && outgoing.contains { item in
             item.carry == nil && windows[item.wid].map { canAppHide($0.pid) } == true
         }
@@ -748,6 +785,20 @@ extension WindowManager {
         return performSwitchWorkspace(d, old: old, new: new, set: set, focus: target)
     }
 
+    /// Releases pending 2-stage corner-park switch barriers on `which` (default: all displays),
+    /// skipping parks for any window IDs in `dropping` (e.g. returning to WS1 on rapid `1→2→1`).
+    func releaseSwitchStages(_ which: Set<CGDirectDisplayID>? = nil, why: String = "release", dropping: Set<WindowID> = []) {
+        let targets = which ?? Set(switchStages.keys)
+        guard !targets.isEmpty else { return }
+        var drop = dropping
+        for (wid, m) in windows where isShowing(m) { drop.insert(wid) }
+        for id in targets {
+            if let st = switchStages.removeValue(forKey: id) {
+                st.release(why, dropping: drop)
+            }
+        }
+    }
+
     @discardableResult
     private func performSwitchWorkspace(_ d: CGDirectDisplayID, old: Int, new: Int, set: WorkspaceSet, focus target: WindowID?) -> String {
         WindowManager.appSwitch.beginBatch()
@@ -756,6 +807,8 @@ extension WindowManager {
 
         var unhidIncoming = Set<pid_t>()
         var activatedDesktop = false
+        syncFastMoveTracks()
+        var activeStage: SwitchStage? = nil
         if usesWorkspaceSpaces {
             var outgoing: [WindowID] = []
             for (wid, m) in windows where m.display == d && m.workspace == old {
@@ -821,23 +874,21 @@ extension WindowManager {
             if let f = focused, windows[f]?.display == d && windows[f]?.workspace == old {
                 BorderFollower.shared.follow(0, surface: nil, size: .zero)
             }
-            let incomingPids = Set(windows.values.filter { $0.display == d && $0.workspace == new }.map(\.pid))
+            let incomingEntries = windows.filter { $0.value.display == d && $0.value.workspace == new }
+            let incomingWids = Set(incomingEntries.keys)
+            // Invalidate any prior focus epoch BEFORE releasing superseded switch stages so a
+            // concurrent or superseded stage callback can never focus the workspace we just left.
+            _ = WindowManager.appSwitch.nextFocusEpoch()
+            // Release any in-flight switch stage on `d`, dropping `incomingWids` so rapid `1→2→1`
+            // never sends a stale park for windows returning to view.
+            releaseSwitchStages([d], why: "superseded", dropping: incomingWids)
+
+            let incomingPids = Set(incomingEntries.values.map(\.pid))
             for pid in incomingPids where appHidden.contains(pid) || appHideLate.contains(pid) {
                 let wasHidden = appHidden.contains(pid)
                 let wasLate = appHideLate.contains(pid)
                 unhideApp(pid, parkHidden: true)
                 if wasHidden || wasLate { unhidIncoming.insert(pid) }
-            }
-            layout([d], animated: false)                                    // incoming tiled windows
-            for (wid, m) in windows where m.display == d && m.workspace == new {
-                preParkOrigin[wid] = nil
-                if m.floating {
-                    if unhidIncoming.contains(m.pid), parkedFrames[wid] == nil {
-                        stateChanged()
-                    } else {
-                        unpark(wid, m)                                      // incoming floating windows
-                    }
-                }
             }
             let outgoing = windows.filter { $0.value.display == d && $0.value.workspace == old }.map(\.key)
             // When `hide_apps = true`, avoid mixing ~2 ms corner parking with ~15-30 ms AppKit
@@ -861,6 +912,80 @@ extension WindowManager {
                 guard let m = windows[wid] else { return false }
                 return !forceParkPids.contains(m.pid) && canAppHide(m.pid)
             }
+            // Stage corner-park switches:
+            // - Warm `moveOnly` fast path: if every incoming window needs zero `AXSize` and every
+            //   incoming worker is warm (EUI lease valid, responsive), release all incoming unparks
+            //   AND outgoing parks simultaneously inside the post-vblank golden runway (`[vbl+2.4..5.5ms]`)
+            //   so every window latches in ONE single refresh (~10–14 ms, 0 wallpaper / 0 partial / 0 both).
+            // - Cold / resizing path: 806-driven `SwitchStage` holds outgoing parks until `cid2 806`
+            //   confirms incoming arrival (or 25 ms cap), then releases outgoing parks vblank-aligned.
+            let useStage = !hidesInSpace && !incomingWids.isEmpty && outgoingHasParked && !willAppHide && unhidIncoming.isEmpty
+            if useStage {
+                let canSingleWave: Bool = {
+                    // Single-app switches have zero partial-reveal risk under 806-driven 2-stage
+                    // `SwitchStage` (0/25 wallpaper guaranteed); use Single-Wave for multi-app warm
+                    // switches to land all incoming unparks & outgoing parks in one vblank.
+                    guard incomingEntries.count >= 2,
+                          let disp = displays.first(where: { $0.id == d }),
+                          SkyLight.remainingToVBLNS(displayID: d) != nil else { return false }
+                    var expectedTiles = tileFrames(disp, workspace: new)
+                    if let z = zoomed[d], expectedTiles[z] != nil {
+                        expectedTiles[z] = disp.visible.inset(by: config.outerGap).rounded
+                    }
+                    // Exclude same-app incoming-tiled + outgoing-floating (floating `park` queues
+                    // on `priority` ahead of tiled `submit` on `pending`).
+                    let outgoingFloatPids = Set(outgoing.compactMap { wid -> pid_t? in
+                        guard let m = windows[wid], m.floating else { return nil }
+                        return m.pid
+                    })
+                    for (wid, m) in incomingEntries {
+                        guard let worker = workers[m.pid], worker.isWarmForSingleWave,
+                              !SkyLight.isAppUnresponsive(pid: m.pid) else { return false }
+                        if m.floating {
+                            guard parkedFrames[wid] != nil else { return false }
+                        } else {
+                            if outgoingFloatPids.contains(m.pid) { return false }
+                            guard let cur = shown[wid], let tgt = expectedTiles[wid] else { return false }
+                            let exp = expectedRest(wid, asked: tgt) ?? tgt
+                            guard abs(cur.width - exp.width) <= 1.0,
+                                  abs(cur.height - exp.height) <= 1.0 else { return false }
+                            // Confirm live WindowServer size matches `exp` (~20 µs via `cid2`) so
+                            // externally resized or invalidated windows never skip `setSize`.
+                            if let b = BorderFollower.shared.bounds(wid),
+                               abs(b.width - exp.width) > 1.5 || abs(b.height - exp.height) > 1.5 {
+                                return false
+                            }
+                        }
+                    }
+                    return true
+                }()
+                let st = SwitchStage(startedAt: commandAt > 0 ? commandAt : nowNS(), displayID: d, isWave: canSingleWave)
+                switchStages[d] = st
+                activeStage = st
+                if verbose {
+                    st.afterRelease { [weak self] why, count, ms in
+                        DispatchQueue.main.async {
+                            self?.log(String(format: "  switch stage %u: released (%@, %d park(s), +%.1f ms)", d, why, count, ms))
+                        }
+                    }
+                }
+                if !unhidIncoming.isEmpty {
+                    st.expect()
+                    WindowManager.appSwitch.afterSwitch { st.arrived() }
+                }
+            }
+
+            layout([d], animated: false, stage: activeStage)                 // incoming tiled windows
+            for (wid, m) in incomingEntries {
+                preParkOrigin[wid] = nil
+                if m.floating {
+                    if unhidIncoming.contains(m.pid), parkedFrames[wid] == nil {
+                        stateChanged()
+                    } else {
+                        unpark(wid, m, stage: activeStage)                   // incoming floating windows
+                    }
+                }
+            }
             // Activate incoming app (or Finder on an empty workspace) BEFORE hiding outgoing apps
             // on the same serial `appSwitchQueue` so macOS never bounces focus when outgoing apps hide.
             if willAppHide || !unhidIncoming.isEmpty {
@@ -875,7 +1000,7 @@ extension WindowManager {
             }
             for wid in outgoing {
                 let forcePark = windows[wid].map { forceParkPids.contains($0.pid) } ?? false
-                hide(wid, forcePark: forcePark)
+                hide(wid, forcePark: forcePark, stage: activeStage)
             }
             if hidesInSpace { flushSpaces() }          // hide and show now, not after what main has queued
             syncCompositorSpaces()
@@ -913,8 +1038,7 @@ extension WindowManager {
             let wasUnhid = unhidIncoming.contains(nextPid)
             let keptFrames = hidesInSpace || wasUnhid
             if wasUnhid {
-                // Defer bright border reveal until `appSwitch` orders the unhidden window in
-                // (failsafe extends to 160 ms when a pre-unhide corner-park barrier is active).
+                // Defer bright border reveal until `appSwitch` orders the unhidden window in.
                 borderPendingUnhide = next
                 borderPendingUnhideGen &+= 1
                 let targetWid = next
@@ -931,15 +1055,53 @@ extension WindowManager {
                     self.borderPendingUnhide = nil
                     if self.focused == targetWid { self.updateBorder(); self.applyBorder() }
                 }
+                focus(next, afterFrames: false, afterSwitch: true, glideBorder: false)
+            } else if let st = activeStage {
+                // Defer border reveal & focus activation until incoming unparks finish so one fast
+                // incoming window doesn't raise over outgoing tiles while slower siblings arrive.
+                borderPendingUnhide = next
+                borderPendingUnhideGen &+= 1
+                let targetWid = next
+                let gen = borderPendingUnhideGen
+                st.afterRelease { [weak self] _, _, _ in
+                    DispatchQueue.main.async {
+                        guard let self, self.borderPendingUnhide == targetWid, self.borderPendingUnhideGen == gen else { return }
+                        self.borderPendingUnhide = nil
+                        if self.focused == targetWid { self.updateBorder(); self.applyBorder() }
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.030) { [weak self] in
+                    guard let self, self.borderPendingUnhide == targetWid, self.borderPendingUnhideGen == gen else { return }
+                    self.borderPendingUnhide = nil
+                    if self.focused == targetWid { self.updateBorder(); self.applyBorder() }
+                }
+                focus(next, afterFrames: false, afterSwitch: false, glideBorder: false, deferWorkerTo: st)
             } else {
                 borderPendingUnhide = nil
+                focus(next, afterFrames: !keptFrames, afterSwitch: false, glideBorder: false)
             }
-            focus(next, afterFrames: !keptFrames, afterSwitch: wasUnhid, glideBorder: false)
         } else {
             _ = WindowManager.appSwitch.nextFocusEpoch()
             borderPendingUnhide = nil
             focused = nil
             if !activatedDesktop { focusDesktop() }
+        }
+        if let st = activeStage {
+            // Bounded 25 ms failsafe in case an incoming app is frozen; then drop main's hold.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                st.release("timeout")
+                if self?.switchStages[d] === st { self?.switchStages[d] = nil }
+            }
+            st.afterRelease { [weak self] _, _, _ in
+                DispatchQueue.main.async {
+                    if self?.switchStages[d] === st { self?.switchStages[d] = nil }
+                }
+            }
+            if st.isWave {
+                st.armWave()
+            } else {
+                st.arrived()
+            }
         }
         return "workspace \(old + 1) → \(new + 1) on \(d)"
     }
@@ -960,6 +1122,7 @@ extension WindowManager {
         if follow {
             switchWorkspace(m.display, to: j, focus: f, backAndForth: false)
         } else {
+            releaseSwitchStages([m.display], why: "moveFocused")
             WindowManager.appSwitch.beginBatch()
             parkCheckGen &+= 1
             // Suppress focus-driven workspace switches while `f` parks and `next` takes `AXMain`.
@@ -1002,11 +1165,12 @@ extension WindowManager {
 
     /// Hides a window via SpaceHider (macOS 26–27.2), `NSRunningApplication.hide()` when eligible
     /// (`hide_apps = true` or automatic unparkable-app fallback), or corner parking (`park`).
-    func hide(_ wid: WindowID, carry: (@Sendable (Rect) -> Rect)? = nil, forcePark: Bool = false) {
+    func hide(_ wid: WindowID, carry: (@Sendable (Rect) -> Rect)? = nil, forcePark: Bool = false, stage: SwitchStage? = nil) {
+        syncFastMoveTracks()
         guard let m = windows[wid] else { return }
         guard hidesInSpace else {
             if !forcePark, carry == nil, hideAppIfEligible(m.pid) { return }
-            park(wid, carry: carry)
+            park(wid, carry: carry, stage: stage)
             return
         }
         let wasComp = anims[wid]?.isCompositor == true || SpaceHider.shared.isTransforming(CGWindowID(wid))
@@ -1032,45 +1196,69 @@ extension WindowManager {
     }
 
     /// Parks a window off the display's bottom corner (a sliver stays; see ParkingCovers).
-    func park(_ wid: WindowID, carry: (@Sendable (Rect) -> Rect)? = nil, urgentFirst: Bool = false, done: (@Sendable () -> Void)? = nil) {
+    func park(_ wid: WindowID, carry: (@Sendable (Rect) -> Rect)? = nil, urgentFirst: Bool = false,
+              stage: SwitchStage? = nil, done: (@Sendable () -> Void)? = nil) {
         guard let m = windows[wid], let d = displays.first(where: { $0.id == m.display }) else { done?(); return }
+        // Avoid synchronous `@MainActor` `BorderFollower.bounds` IPC when frame is already cached.
+        let cachedRect: Rect? = m.floating
+            ? (BorderFollower.shared.cachedFloatingFrame(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) } ?? shown[wid])
+            : (actualFrames[wid] ?? lastFrames[wid] ?? shown[wid])
         if preParkOrigin[wid] == nil {
-            preParkOrigin[wid] = BorderFollower.shared.bounds(wid)?.origin
-                ?? actualFrames[wid]?.cg.origin
-                ?? lastFrames[wid]?.cg.origin
+            preParkOrigin[wid] = cachedRect?.cg.origin ?? BorderFollower.shared.bounds(wid)?.origin
         }
+        syncFastMoveTracks()
         anims[wid] = nil
         lastFrames[wid] = nil
         actualFrames[wid] = nil
         overlapCache[m.display] = nil
         if m.floating {
             let pid = m.pid
-            workers[m.pid]?.park(wid, display: d.frame, others: displays.filter { $0.id != d.id }.map(\.frame),
-                                 carry: carry, urgentFirst: urgentFirst, remembered: { [weak self] r in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.parkedFrames[wid] = .init(x: r.x, y: r.y, width: r.width, height: r.height, pid: pid)
-                    self.save()                                      // now, not 0.5 s later
-                }
-            }, done: done)
+            let others = displays.filter { $0.id != d.id }.map(\.frame)
+            let dispFrame = d.frame
+            guard let worker = workers[pid] else { done?(); return }
+            let sendFloat: @Sendable () -> Void = { [weak self] in
+                worker.park(wid, display: dispFrame, others: others,
+                            carry: carry, urgentFirst: urgentFirst, remembered: { [weak self] r in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.parkedFrames[wid] = .init(x: r.x, y: r.y, width: r.width, height: r.height, pid: pid)
+                        self.save()                                      // now, not 0.5 s later
+                    }
+                }, done: done)
+            }
+            if let stage { stage.addPark(wid, sendFloat) } else { sendFloat() }
             return
         }
-        let size: Rect
-        if let b = BorderFollower.shared.bounds(wid) {
-            size = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
-        } else {
-            size = actualFrames[wid] ?? shown[wid] ?? openedAt[wid] ?? Rect(x: 0, y: 0, width: 800, height: 600)
-        }
+        let size = cachedRect ?? BorderFollower.shared.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+            ?? openedAt[wid] ?? Rect(x: 0, y: 0, width: 800, height: 600)
         let rect = WindowManager.parkRect(display: d.frame, width: size.width, height: size.height,
                                           others: displays.filter { $0.id != d.id }.map(\.frame))
         shown[wid] = rect
+        guard let worker = workers[m.pid] else { done?(); return }
+        let dispID = d.id
+        let isVerbose = verbose
+        let since = commandAt
+        let appName = worker.name
         // Move-only AX write (~0.36 ms) tagged `isPark: true` so `applyFrames` ALWAYS executes
         // incoming unparks before outgoing parks (eliminating split-app wallpaper flashes).
-        if let done {
-            workers[m.pid]?.submit([(wid, rect)], final: false, moveOnly: true, isPark: true, parkDisplay: d.id) { _, _ in done() }
-        } else {
-            workers[m.pid]?.submit([(wid, rect)], final: false, moveOnly: true, isPark: true, parkDisplay: d.id)
+        let sendTile: @Sendable () -> Void = { [weak self] in
+            if done != nil || isVerbose {
+                worker.submit([(wid, rect)], final: false, moveOnly: true, isPark: true, parkDisplay: dispID) { ns, _ in
+                    done?()
+                    if isVerbose {
+                        let end = nowNS()
+                        DispatchQueue.main.async {
+                            let ms = { (t: UInt64) in Double(Int64(bitPattern: t &- since)) / 1e6 }
+                            self?.log(String(format: "  parked %u %@ in %.1f ms (AX +%.1f..+%.1f ms)",
+                                             wid, appName, Double(ns) / 1e6, ms(end &- ns), ms(end)))
+                        }
+                    }
+                }
+            } else {
+                worker.submit([(wid, rect)], final: false, moveOnly: true, isPark: true, parkDisplay: dispID)
+            }
         }
+        if let stage { stage.addPark(wid, sendTile) } else { sendTile() }
     }
 
     /// Bottom-right corner of `display`, or bottom-left if that overlaps other
@@ -1130,15 +1318,7 @@ extension WindowManager {
             if usesScratchpadAnimation && m.workspace == WindowManager.scratchpad { continue }
             if usesWorkspaceSpaces, m.workspace != WindowManager.scratchpad,
                !(floatingOnTop && m.floating), !clippedTiles.contains(wid) { continue }
-            var needed = ParkingCovers.stripHeight
-            if let d = allDisplays.first(where: { $0.id == m.display }),
-               let b = BorderFollower.shared.bounds(wid),
-               WindowManager.isCornerParked(b, on: d, all: allDisplays) {
-                let clampedH = d.frame.maxY - b.minY
-                if clampedH > 0 && clampedH <= ParkingCovers.maxStripHeight {
-                    needed = max(needed, clampedH + 4)
-                }
-            }
+            let needed = max(ParkingCovers.stripHeight, parkedStripHeight[m.display] ?? ParkingCovers.stripHeight)
             parked[m.display] = max(parked[m.display] ?? 0, needed)
         }
         covers.update(displays: allDisplays, parked: parked, hideRemoved: hideRemoved) { [unowned self] d in self.leftCorner(d) }
@@ -1155,13 +1335,26 @@ extension WindowManager {
         guard !checks.isEmpty else { return }
         WindowManager.listQueue.async { [weak self] in
             var exposed: [WindowID] = []
+            var stripUpdates: [CGDirectDisplayID: Double] = [:]
             for (wid, d) in checks {
                 guard let b = SkyLight.bounds(wid) else { continue }
-                if !WindowManager.isCornerParked(b, on: d, all: allDisplays) { exposed.append(wid) }
+                if WindowManager.isCornerParked(b, on: d, all: allDisplays) {
+                    let clampedH = d.frame.maxY - b.minY
+                    if clampedH > 0 && clampedH <= ParkingCovers.maxStripHeight {
+                        stripUpdates[d.id] = max(stripUpdates[d.id] ?? 0, clampedH + 4)
+                    }
+                } else {
+                    exposed.append(wid)
+                }
             }
-            guard !exposed.isEmpty else { return }
+            guard !exposed.isEmpty || !stripUpdates.isEmpty else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
+                var stripGrew = false
+                for (did, h) in stripUpdates where h > (self.parkedStripHeight[did] ?? ParkingCovers.stripHeight) {
+                    self.parkedStripHeight[did] = h
+                    stripGrew = true
+                }
                 var reparked = false
                 for wid in exposed {
                     guard let m = self.windows[wid], !self.spaceHidden.contains(wid),
@@ -1169,7 +1362,7 @@ extension WindowManager {
                     self.park(wid)
                     reparked = true
                 }
-                if reparked { self.updateCovers() }
+                if reparked || stripGrew { self.updateCovers() }
             }
         }
     }
@@ -1195,6 +1388,10 @@ extension WindowManager {
             self.syncTrackpadGestures()
             if logRescan { self.log("screen back: rescanning all apps") }
             for pid in self.workers.keys { self.scheduleRescan(pid) }
+            // Re-apply tiles to showing windows after display churn / unlock: AX writes sent while
+            // locked or mid-clamshell wake are often ignored by apps while stamping `lastApplied`,
+            // leaving windows scaled to a departing display until the user leaves and returns.
+            self.retileShowingIfOffTarget(forceAll: true)
             let parkedWids = self.windows.filter {
                 !self.spaceHidden.contains($0.key) && !self.appHidden.contains($0.value.pid)
                     && !self.isShowing($0.value) && $0.value.workspace != WindowManager.scratchpad
@@ -1228,9 +1425,15 @@ extension WindowManager {
             }
             WindowManager.listQueue.async { [weak self] in
                 var exposed: [(wid: WindowID, pid: pid_t, appName: String, visW: Int, bounds: CGRect, clampedOnOwn: Bool)] = []
+                var stripUpdates: [CGDirectDisplayID: Double] = [:]
                 for (wid, pid, appName, d, preOrigin, prevBounds) in checks {
                     guard let b = SkyLight.bounds(wid) else { continue }
-                    if !WindowManager.isCornerParked(b, on: d, all: allDisplays) {
+                    if WindowManager.isCornerParked(b, on: d, all: allDisplays) {
+                        let clampedH = d.frame.maxY - b.minY
+                        if clampedH > 0 && clampedH <= ParkingCovers.maxStripHeight {
+                            stripUpdates[d.id] = max(stripUpdates[d.id] ?? 0, clampedH + 4)
+                        }
+                    } else {
                         let ownVisW = max(0, min(b.maxX, d.frame.maxX) - max(b.minX, d.frame.x))
                         let responsive = !SkyLight.isAppUnresponsive(pid: pid)
                         let movedFromTile = preOrigin.map { hypot(b.minX - $0.x, b.minY - $0.y) > 20 } ?? false
@@ -1241,6 +1444,9 @@ extension WindowManager {
                 }
                 DispatchQueue.main.async {
                     guard let self else { return }
+                    for (did, h) in stripUpdates where h > (self.parkedStripHeight[did] ?? ParkingCovers.stripHeight) {
+                        self.parkedStripHeight[did] = h
+                    }
                     guard !self.screenUnreliable, nowNS() > self.settleUntil else {
                         self.applyCovers(hideRemoved: self.coverClearGen == 0)
                         return
@@ -1520,7 +1726,7 @@ extension WindowManager {
     }
 
     /// Back from parking; centred if where it was isn't known (and it's off screen).
-    func unpark(_ wid: WindowID, _ m: Managed, carry: (@Sendable (Rect) -> Rect)? = nil) {
+    func unpark(_ wid: WindowID, _ m: Managed, carry: (@Sendable (Rect) -> Rect)? = nil, stage: SwitchStage? = nil) {
         preParkOrigin[wid] = nil
         if revealFromSpace(wid) { stateChanged(); return }      // its frame is where it was (carried while hidden)
         if let pf = parkedFrames[wid] {
@@ -1530,33 +1736,49 @@ extension WindowManager {
             BorderFollower.shared.seedFloatingFrame(wid, expected.cg)
             landingSince[wid] = nowNS()
         }
-        workers[m.pid]?.unpark(wid, carry: carry) { [weak self] restored in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.parkedFrames[wid] = nil
-                self.landingSince[wid] = nil
-                if let restored {
-                    self.shown[wid] = restored
-                    BorderFollower.shared.seedFloatingFrame(wid, restored.cg)
-                    if self.focused == wid { self.updateBorder(); self.applyBorder() }
-                    self.stateChanged()
-                    return
+        guard let worker = workers[m.pid] else { return }
+        let sendUnpark: @Sendable () -> Void = { [weak self] in
+            worker.unpark(wid, carry: carry) { [weak self] restored in
+                if let stage, !stage.isWave {
+                    if let restored {
+                        WindowManager.confirmStageArrival([(wid, restored)], stage: stage)
+                    } else {
+                        stage.arrived()
+                    }
                 }
-                WindowManager.listQueue.async { [weak self] in
-                    guard let b = SkyLight.bounds(wid) else { return }
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        let r = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
-                        self.shown[wid] = r
-                        BorderFollower.shared.seedFloatingFrame(wid, b)
-                        if !self.displays.contains(where: { $0.visible.cg.intersection(b).width > b.width / 2 }) {
-                            self.recenter(wid, pid: m.pid, frame: r)
-                        }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.parkedFrames[wid] = nil
+                    self.landingSince[wid] = nil
+                    if let restored {
+                        self.shown[wid] = restored
+                        BorderFollower.shared.seedFloatingFrame(wid, restored.cg)
                         if self.focused == wid { self.updateBorder(); self.applyBorder() }
                         self.stateChanged()
+                        return
+                    }
+                    WindowManager.listQueue.async { [weak self] in
+                        guard let b = SkyLight.bounds(wid) else { return }
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            let r = Rect(x: b.minX, y: b.minY, width: b.width, height: b.height)
+                            self.shown[wid] = r
+                            BorderFollower.shared.seedFloatingFrame(wid, b)
+                            if !self.displays.contains(where: { $0.visible.cg.intersection(b).width > b.width / 2 }) {
+                                self.recenter(wid, pid: m.pid, frame: r)
+                            }
+                            if self.focused == wid { self.updateBorder(); self.applyBorder() }
+                            self.stateChanged()
+                        }
                     }
                 }
             }
+        }
+        if let stage, stage.isWave {
+            stage.addUnpark(sendUnpark)
+        } else {
+            stage?.expect()
+            sendUnpark()
         }
     }
 
@@ -1572,6 +1794,7 @@ extension WindowManager {
     /// Brings every parked window back on screen, then exits.
     func restoreAndExit() -> Never {
         displayLink.stop()
+        releaseSwitchStages(why: "exit", dropping: Set(windows.keys))
         wsTransitions.removeAll()
         cancelBorderGlide()
         TrackpadGestures.shared.stop()
@@ -1591,7 +1814,7 @@ extension WindowManager {
         let dimsToClose = Array(dimOverlays.values)
         dimOverlays = [:]
         if !dimsToClose.isEmpty {
-            WindowManager.dimQueue.sync { for d in dimsToClose { d.close() } }
+            Workgroup.syncWorkloop(WindowManager.dimQueue) { for d in dimsToClose { d.close() } }
         }
         covers.hideAll()
         WindowManager.appSwitch.flushSync()

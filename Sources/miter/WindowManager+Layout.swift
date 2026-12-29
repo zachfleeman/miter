@@ -7,8 +7,11 @@ extension WindowManager {
     // MARK: Layout
 
     /// `instantFor`: this app's windows skip animation, keeping its main thread
-    /// free for the new window it's opening.
-    func layout(_ which: Set<CGDirectDisplayID>, instantFor instantApp: String? = nil, animated: Bool = true) {
+    /// free for the new window it's opening. `stage`: optional 2-stage switch barrier tracking
+    /// incoming arrivals before outgoing corner parks are released.
+    func layout(_ which: Set<CGDirectDisplayID>, instantFor instantApp: String? = nil, animated: Bool = true, stage: SwitchStage? = nil) {
+        syncFastMoveTracks()
+        if stage == nil { releaseSwitchStages(which, why: "layout") }
         floatingCache = nil
         overlapCache.removeAll()
         guard !which.isEmpty else { return }
@@ -19,7 +22,7 @@ extension WindowManager {
         }
         var perApp: [pid_t: [(WindowID, Rect)]] = [:]
         // Count how many windows per app will resize in this layout so multi-window same-app
-        // serialization (`N * resizeCostEMA`) is factored into the 120 Hz slow-resize threshold.
+        // serialization (`N * resizeCostEMA`) is factored into the live-Hz slow-resize threshold.
         var resizingPerApp: [pid_t: Int] = [:]
         var displayFrames: [(Display, [WindowID: Rect])] = []
         for d in displays where which.contains(d.id) {
@@ -36,7 +39,13 @@ extension WindowManager {
             }
         }
         let layoutNow = nowNS()
-        for (_, frames) in displayFrames {
+        // Capture pre-layout frames BEFORE mutating `lastFrames` so grower-first `areaDelta` is live.
+        let prevFrames = lastFrames
+        let animDisp = displayFrames.first?.0.id ?? activeAnimationDisplayID()
+        let (present0, intervalNS) = nextPresent(for: animDisp)
+        let animOriginNS = present0 > intervalNS ? (present0 &- intervalNS) : layoutNow
+        let slowThresholdMs = min(14.0, max(5.0, (Double(intervalNS) / 1e6) * 0.85))
+        for (disp, frames) in displayFrames {
             for (wid, rect) in frames {
                 guard let pid = windows[wid]?.pid else { continue }   // placeholder slot
                 if lastFrames[wid] != rect {
@@ -59,6 +68,8 @@ extension WindowManager {
                         if var sp = existing?.spring { sp.retarget(to: t); return sp }
                         return SpringRect(from: f, to: t)
                     }
+                    // Preserve an already-running spring's `lastStepNS` so mid-flight `layout()` doesn't double-step.
+                    let stepAnchorNS = existing?.spring != nil ? (existing?.lastStepNS ?? animOriginNS) : animOriginNS
                     if usesGPUTranslations, !resizing, !landingInFlight, !clippedTiles.contains(wid), windows[wid]?.floating == false {
                         // Pure GPU translation (sx = sy = 1, zero text stretch) with focused border
                         // placed inside the same Space for 0.000 ms hardware lockstep!
@@ -68,21 +79,26 @@ extension WindowManager {
                         if sid != 0 {
                             if bWid != 0 { border?.surface?.syncSpace(sid); BorderFollower.shared.setPaused(true) }
                             let orig = existing?.realFrom ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) } ?? from
-                            anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
+                            anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
                                               mode: .gpuTranslate, realFrom: orig, spring: makeSpring(from, rect), borderInSpace: bWid != 0)
                         } else {
-                            anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
+                            anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
                                               spring: makeSpring(from, rect), moveOnly: true)
                         }
                     } else {
                         let ema = workers[pid]?.resizeCostMs ?? 0
                         let batchCost = Double(max(1, resizingPerApp[pid] ?? 1)) * (ema > 0 ? ema : 4.0)
-                        if resizing, !config.animateResizes || batchCost > WindowManager.slowResizeMs {
+                        if resizing, !config.animateResizes || batchCost > slowThresholdMs {
                             // Slow resizer (or animate_resizes = false): resize once; animate only the position.
+                            // Clamp `from`'s origin into the display's visible area so unequal swaps never clamp.
                             let rightFixed = abs((from.x + from.width) - (rect.x + rect.width)) < 1
                             let bottomFixed = abs((from.y + from.height) - (rect.y + rect.height)) < 1
-                            from = Rect(x: rightFixed ? rect.x : from.x, y: bottomFixed ? rect.y : from.y,
-                                        width: rect.width, height: rect.height)
+                            var fx = rightFixed ? rect.x : from.x
+                            var fy = bottomFixed ? rect.y : from.y
+                            let vis = disp.visible
+                            fx = min(max(fx, vis.x), max(vis.x, vis.maxX - rect.width))
+                            fy = min(max(fy, vis.y), max(vis.y, vis.maxY - rect.height))
+                            from = Rect(x: fx, y: fy, width: rect.width, height: rect.height)
                         }
                         if from == rect {
                             anims[wid] = nil
@@ -99,16 +115,16 @@ extension WindowManager {
                             let sid = SpaceHider.shared.beginTransform(CGWindowID(wid), level: 0, includeBorder: bWid, borderFromSpace: bFrom)
                             if sid != 0 {
                                 if bWid != 0 { border?.surface?.syncSpace(sid); BorderFollower.shared.setPaused(true) }
-                                anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
+                                anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
                                                   mode: .gpuTranslate, realFrom: from, spring: makeSpring(from, rect), borderInSpace: bWid != 0)
                             } else {
-                                anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
+                                anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
                                                   spring: makeSpring(from, rect), moveOnly: true)
                             }
                         } else {
                             // Crisp 1:1 native AX reflow (zero text stretch) + CAFenceHandle-fenced GPU border!
                             let pureMove = abs(from.width - rect.width) <= 0.5 && abs(from.height - rect.height) <= 0.5
-                            anims[wid] = Anim(from: from, to: rect, start: layoutNow, lastStepNS: layoutNow, pid: pid,
+                            anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
                                               spring: makeSpring(from, rect), moveOnly: pureMove)
                             if existing?.isCompositor == true || inAnimSpace { finishCompositorTransform(wid) }
                             if resizing, pureMove {
@@ -132,7 +148,6 @@ extension WindowManager {
         // Slow-first cross-app dispatch (landprobe B: 20% → 52% same-refresh landings, spread
         // 7.31 → 4.28 ms), tie-breaking growers before shrinkers so brief gaps overlap rather than
         // exposing wallpaper.
-        let prevFrames = lastFrames
         let orderedApps = perApp.sorted { a, b in
             let costA = (workers[a.key]?.resizeCostMs ?? 4.0) * Double(max(1, resizingPerApp[a.key] ?? 1))
             let costB = (workers[b.key]?.resizeCostMs ?? 4.0) * Double(max(1, resizingPerApp[b.key] ?? 1))
@@ -146,14 +161,55 @@ extension WindowManager {
             return areaDelta(a.value) > areaDelta(b.value)
         }
         for (pid, batch) in orderedApps {
-            let name = workers[pid]?.name ?? "?"
+            guard let worker = workers[pid] else { continue }
+            let name = worker.name
             let count = batch.count
             for (wid, _) in batch { landingSince[wid] = layoutNow }
             let since = commandAt
             let pendingBorderItem = borderPendingLanding.flatMap { pw in batch.first { $0.0 == pw } }
-            if verbose || pendingBorderItem != nil {
+            if let waveStage = stage, waveStage.isWave {
                 let isVerbose = verbose
-                workers[pid]?.submit(batch, final: true) { [weak self] ns, _ in
+                let expectedBatch = batch
+                waveStage.addUnpark { [weak self] in
+                    if isVerbose || pendingBorderItem != nil {
+                        worker.submit(expectedBatch, final: true, moveOnly: true) { ns, _ in
+                            let end = nowNS()
+                            let borderReady: Bool = {
+                                guard let (pw, target) = pendingBorderItem else { return false }
+                                guard let b = SkyLight.bounds(pw) else { return true }
+                                return abs(b.minX - target.x) <= 6 && abs(b.minY - target.y) <= 6
+                                    && abs(b.width - target.width) <= 24 && abs(b.height - target.height) <= 24
+                            }()
+                            DispatchQueue.main.async {
+                                guard let self else { return }
+                                if isVerbose {
+                                    let ms = { (t: UInt64) in Double(Int64(bitPattern: t &- since)) / 1e6 }
+                                    self.log(String(format: "  applied %d frame(s) to %@ in %.1f ms (wave AX +%.1f..+%.1f ms)",
+                                                     count, name, Double(ns) / 1e6, ms(end - ns), ms(end)))
+                                }
+                                if borderReady, let (pw, _) = pendingBorderItem, self.borderPendingLanding == pw {
+                                    self.borderPendingLanding = nil
+                                    self.updateBorder()
+                                    self.applyBorder()
+                                }
+                            }
+                        }
+                    } else {
+                        worker.submit(expectedBatch, final: true, moveOnly: true)
+                    }
+                }
+                continue
+            }
+            stage?.expect()
+            if verbose || pendingBorderItem != nil || stage != nil {
+                let isVerbose = verbose
+                let activeStage = stage
+                let expectedTargets = activeStage != nil ? batch : []
+                worker.submit(batch, final: true) { [weak self] ns, _ in
+                    if let activeStage {
+                        WindowManager.confirmStageArrival(expectedTargets, stage: activeStage)
+                    }
+                    guard isVerbose || pendingBorderItem != nil else { return }
                     let end = nowNS()
                     // Verify WindowServer bounds off-main (~12 µs) before revealing a new-window border:
                     // if Electron ignored/overwrote pre-show `prePlace` (e.g. Signal), wait for `settled`
@@ -179,14 +235,19 @@ extension WindowManager {
                     }
                 }
             } else {
-                workers[pid]?.submit(batch, final: true)
+                worker.submit(batch, final: true)
             }
         }
         syncCompositorSpaces()
         updateBorder()
         if !anims.isEmpty {
-            tickWindowAnims(dt: 1.0 / 120.0, initialStep: true)   // first frame goes out with the key press
-            if hasActiveAnimations { ensureTickerRunning() }
+            let intervalMs = Double(intervalNS) / 1e6
+            Workgroup.shared.beginBurst(deadlineMs: max(2.0, intervalMs * 0.5), tailMs: intervalMs + 5.0)
+            tickWindowAnims(presentNS: present0)   // first frame evaluated at next presentation vblank
+            if hasActiveAnimations {
+                ensureTickerRunning(initialPresentNS: present0)
+                installFastMoveTracksIfEligible()
+            }
         }
         for d in displays where which.contains(d.id) {
             if let z = zoomed[d.id], let m = windows[z] { workers[m.pid]?.raise(z) }
@@ -242,7 +303,8 @@ extension WindowManager {
     /// A tile stayed bigger than its slot: lay out again giving it at least that
     /// size (capped at its display).
     func learnMinSize(_ wid: WindowID, width: Double?, height: Double?) {
-        guard let m = windows[wid], !m.floating, !dragging.contains(wid),
+        guard !screenUnreliable,
+              let m = windows[wid], !m.floating, !dragging.contains(wid),
               let d = displays.first(where: { $0.id == m.display }) else { return }
         let room = d.visible.inset(by: config.outerGap)
         let old = minSizes[wid] ?? .zero
@@ -399,9 +461,130 @@ extension WindowManager {
         return focusedDisplay
     }
 
-    func ensureTickerRunning() {
-        displayLink.start(for: activeAnimationDisplayID()) { [weak self] _, _, dt in
-            self?.tickAll(dt: dt)
+    nonisolated static let stagePollQueue = Workgroup.shared.makeWorkloop(label: "miter.stage.poll")
+
+    /// Confirms WindowServer has moved every window in `targets` near its tile before releasing
+    /// outgoing corner parks: uses instant `cid2 806` arrival callbacks (~0.17 ms) with tokenized
+    /// cleanup (so an older stage can never wipe a newer stage's waiters) and a bounded 5 ms cap.
+    nonisolated static func confirmStageArrival(_ targets: [(WindowID, Rect)], stage: SwitchStage) {
+        @Sendable func atTile(_ wid: WindowID, _ rect: Rect) -> Bool {
+            guard let b = BorderFollower.shared.bounds(wid) else { return true }
+            return abs(b.minX - rect.x) <= 32 && abs(b.minY - rect.y) <= 32
+        }
+        let unconfirmed = targets.filter { !atTile($0.0, $0.1) }
+        if unconfirmed.isEmpty || stage.isOver {
+            stage.arrived()
+            return
+        }
+        let lock = NSLock()
+        nonisolated(unsafe) var remaining = Set(unconfirmed.map(\.0))
+        nonisolated(unsafe) var tokens: [(UInt32, UInt64)] = []
+        nonisolated(unsafe) var finished = false
+        @Sendable func finish(notifyStage: Bool) {
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            finished = true
+            let toClear = tokens
+            tokens = []
+            lock.unlock()
+            BorderFollower.shared.clearStageWaiters(toClear)
+            if notifyStage { stage.arrived() }
+        }
+        stage.afterRelease { _, _, _ in
+            finish(notifyStage: false)
+        }
+        for (wid, rect) in unconfirmed {
+            lock.lock()
+            let alreadyDone = finished
+            lock.unlock()
+            if alreadyDone { return }
+            let tok = BorderFollower.shared.armStageWaiter(CGWindowID(wid), targetX: rect.x, targetY: rect.y) {
+                lock.lock()
+                remaining.remove(wid)
+                let done = remaining.isEmpty
+                lock.unlock()
+                if done { finish(notifyStage: true) }
+            }
+            lock.lock()
+            if finished {
+                lock.unlock()
+                BorderFollower.shared.clearStageWaiters([(CGWindowID(wid), tok)])
+                return
+            }
+            tokens.append((CGWindowID(wid), tok))
+            lock.unlock()
+            // Close the race window if `806` fired right before `armStageWaiter`.
+            if atTile(wid, rect) {
+                lock.lock()
+                remaining.remove(wid)
+                let done = remaining.isEmpty
+                lock.unlock()
+                if done { finish(notifyStage: true); return }
+            }
+        }
+        stagePollQueue.asyncAfter(deadline: .now() + .milliseconds(5)) { finish(notifyStage: true) }
+    }
+
+    /// Merges any intermediate RT-paced `moveOnly` positions/springs back into `@MainActor` state
+    /// before retargeting, canceling, dragging, or closing animated windows.
+    func applyFastMoveSync(_ synced: [FastMoveSyncState]) {
+        for s in synced {
+            guard windows[s.wid] != nil, var a = anims[s.wid] else { continue }
+            shown[s.wid] = s.shown
+            a.spring = s.spring
+            a.lastStepNS = s.lastStepNS
+            anims[s.wid] = a
+        }
+    }
+
+    func syncFastMoveTracks() {
+        let synced = displayLink.syncFastMoveTracks()
+        if !synced.isEmpty { applyFastMoveSync(synced) }
+    }
+
+    /// Hands pure `moveOnly` AX tracks to the RT (`THREAD_TIME_CONSTRAINT_POLICY`) pacing thread
+    /// so intermediate frames run completely off `@MainActor` with `~5 µs` jitter.
+    func installFastMoveTracksIfEligible() {
+        guard !anims.isEmpty, wsTransitions.isEmpty, scratchAnim == nil, closePopouts.isEmpty else { return }
+        let activeSpring = effectiveSpring
+        let overshooting = activeSpring.map { $0.dampingRatio < 0.999 } ?? (curve.y1 > 1.0 || curve.y2 > 1.0)
+        var tracks: [FastMoveTrack] = []
+        tracks.reserveCapacity(anims.count)
+        for (wid, a) in anims {
+            guard a.mode == .ax, a.moveOnly, let worker = workers[a.pid], let curShown = shown[wid] else { return }
+            tracks.append(FastMoveTrack(wid: wid, pid: a.pid, worker: worker,
+                                        from: a.from, to: a.to, startNS: a.start,
+                                        lastStepNS: a.lastStepNS, shown: curShown, spring: a.spring))
+        }
+        let cfg = FastMoveConfig(spring: activeSpring, curve: curve,
+                                 durationNS: max(1e-6, config.animationDuration) * 1e9,
+                                 overshooting: overshooting)
+        displayLink.installFastMoveTracks(tracks, config: cfg)
+    }
+
+    /// Next reachable presentation timestamp on `displayID` (2 ms lead) and live refresh interval.
+    func nextPresent(for displayID: CGDirectDisplayID?) -> (presentNS: UInt64, intervalNS: UInt64) {
+        if let displayID, let next = SkyLight.nextPresentNS(displayID: displayID, leadNS: 2_000_000) {
+            return next
+        }
+        let interval = DisplayLinkTicker.refreshIntervalNS(for: displayID)
+        return (nowNS() &+ interval, interval)
+    }
+
+    func ensureTickerRunning(initialPresentNS: UInt64? = nil) {
+        displayLink.onFastLandedSync = { [weak self] presentNS, synced in
+            guard let self else { return }
+            self.applyFastMoveSync(synced)
+            self.tickAll(presentNS: presentNS, dt: 0.01)
+            if self.hasActiveAnimations {
+                self.installFastMoveTracksIfEligible()
+            }
+        }
+        displayLink.onTimingFallbackSync = { [weak self] synced in
+            self?.applyFastMoveSync(synced)
+        }
+        displayLink.start(for: activeAnimationDisplayID(), initialPresentNS: initialPresentNS) { [weak self] presentNS, dt in
+            self?.tickAll(presentNS: presentNS, dt: dt)
         }
     }
 
@@ -409,8 +592,8 @@ extension WindowManager {
         if !hasActiveAnimations { displayLink.stop() }
     }
 
-    func tickAll(dt: Double) {
-        if !anims.isEmpty { tickWindowAnims(dt: dt) }
+    func tickAll(presentNS: UInt64, dt: Double) {
+        if !anims.isEmpty { tickWindowAnims(presentNS: presentNS) }
         if !wsTransitions.isEmpty { tickWorkspaceTransitions(dt: dt) }
         if scratchAnim != nil { tickScratchpad(dt: dt) }
         if !closePopouts.isEmpty { tickClosePopouts() }
@@ -443,27 +626,23 @@ extension WindowManager {
         }
     }
 
-    func tickWindowAnims(dt: Double, initialStep: Bool = false) {
+    func tickWindowAnims(presentNS: UInt64) {
         let now = nowNS()
         let duration = max(1e-6, config.animationDuration) * 1e9
         var movingResize: [pid_t: [(WindowID, Rect)]] = [:]
         var movingPosOnly: [pid_t: [(WindowID, Rect)]] = [:]
-        var landed: [pid_t: [(WindowID, Rect)]] = [:]
+        var landedPosOnly: [pid_t: [(WindowID, Rect)]] = [:]
+        var landedResize: [pid_t: [(WindowID, Rect)]] = [:]
         var compLanded: [WindowID] = []
         let activeSpring = effectiveSpring
+        let overshooting = activeSpring.map { $0.dampingRatio < 0.999 } ?? (curve.y1 > 1.0 || curve.y2 > 1.0)
 
         for wid in Array(anims.keys) {
             guard var a = anims[wid] else { continue }
-            // Per-animation elapsed `dt` eliminates frame-0/1 double-stepping when `layout()` ticks synchronously.
-            let stepDt: Double
-            if initialStep {
-                stepDt = dt
-            } else {
-                let elapsedNS = now &- a.lastStepNS
-                if elapsedNS < 1_000_000 { continue }   // already stepped < 1 ms ago
-                stepDt = min(0.05, Double(elapsedNS) / 1e9)
-            }
-            a.lastStepNS = now
+            // Compare unsigned timestamps before subtracting so a mid-flight retarget never underflows.
+            guard presentNS > a.lastStepNS &+ 1_000_000 else { continue }
+            let stepDt = min(0.05, Double(presentNS &- a.lastStepNS) / 1e9)
+            a.lastStepNS = presentNS
             let done: Bool
             let cur: Rect
             if var sp = a.spring, let spring = activeSpring {
@@ -472,10 +651,9 @@ extension WindowManager {
                 anims[wid] = a
                 cur = done ? a.to : sp.current
             } else {
-                let elapsed = initialStep ? (dt * 1e9) : Double(now &- a.start)
+                let elapsed = presentNS > a.start ? Double(presentNS &- a.start) : 0
                 let progress = min(1, elapsed / duration)
                 let eased = progress >= 1 ? a.to : a.from.lerp(to: a.to, curve(progress))
-                // Early-settle cubic bezier once within 0.5 px of target (kills 100 ms dead tail).
                 let nearTarget = abs(eased.x - a.to.x) < 0.5 && abs(eased.y - a.to.y) < 0.5
                     && abs(eased.width - a.to.width) < 0.5 && abs(eased.height - a.to.height) < 0.5
                 done = progress >= 1 || nearTarget
@@ -490,7 +668,11 @@ extension WindowManager {
                     SpaceHider.shared.stepTranslation(CGWindowID(wid), dx: a.to.x - orig.x, dy: a.to.y - orig.y)
                     SpaceHider.shared.armTransformLanding(CGWindowID(wid), from: orig.cg, target: a.to.cg)
                     shown[wid] = a.to
-                    landed[a.pid, default: []].append((wid, a.to))
+                    if a.moveOnly {
+                        landedPosOnly[a.pid, default: []].append((wid, a.to))
+                    } else {
+                        landedResize[a.pid, default: []].append((wid, a.to))
+                    }
                     compLanded.append(wid)
                     anims[wid] = nil
                 } else {
@@ -500,8 +682,22 @@ extension WindowManager {
             case .ax:
                 if done {
                     shown[wid] = a.to
-                    landed[a.pid, default: []].append((wid, a.to))
+                    if a.moveOnly {
+                        landedPosOnly[a.pid, default: []].append((wid, a.to))
+                    } else {
+                        landedResize[a.pid, default: []].append((wid, a.to))
+                    }
                     anims[wid] = nil
+                } else if a.moveOnly && !overshooting, let prevShown = shown[wid] {
+                    let q = Rect.quantizeMoveOnly(raw: cur, shown: prevShown, target: a.to)
+                    if q.done {
+                        shown[wid] = a.to
+                        landedPosOnly[a.pid, default: []].append((wid, a.to))
+                        anims[wid] = nil
+                    } else if q.rect != prevShown {
+                        shown[wid] = q.rect
+                        movingPosOnly[a.pid, default: []].append((wid, q.rect))
+                    }
                 } else {
                     let r = cur.rounded
                     guard r != shown[wid] else { continue }   // skip no-op rounded-pixel ticks
@@ -514,49 +710,54 @@ extension WindowManager {
                 }
             }
         }
-        if !landed.isEmpty { BorderFollower.shared.setAnimating(Set(anims.keys)) }
+        let anyLanded = !landedPosOnly.isEmpty || !landedResize.isEmpty
+        if anyLanded { BorderFollower.shared.setAnimating(Set(anims.keys)) }
         for (pid, batch) in movingPosOnly { workers[pid]?.submit(batch, final: false, moveOnly: true) }
         for (pid, batch) in movingResize { workers[pid]?.submit(batch, final: false) }
-        defer { if !landed.isEmpty, anims.isEmpty, !unchecked.isEmpty { for d in displays { checkMinimums(d) } } }
+        defer { if anyLanded, anims.isEmpty, !unchecked.isEmpty { for d in displays { checkMinimums(d) } } }
         let compSet = Set(compLanded)
-        if !landed.isEmpty, anims.isEmpty {
+        if anyLanded, anims.isEmpty {
             updateInactiveBorders()   // the others' borders and dim overlays come back
         }
-        for (pid, batch) in landed {
-            let name = workers[pid]?.name ?? "?"
-            let count = batch.count
-            let focLanded = focused.map { f in batch.contains { $0.0 == f } } ?? false
-            let batchComp = batch.map(\.0).filter { compSet.contains($0) }
-            for (wid, _) in batch { landingSince[wid] = now }
-            guard let worker = workers[pid] else {
-                for w in batchComp where anims[w] == nil && closePopouts[w] == nil { finishCompositorTransform(w) }
-                continue
-            }
-            if verbose || !batchComp.isEmpty || focLanded {
-                worker.submit(batch, final: true) { [weak self] _, steps in
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        self.log("  animated \(count) window(s) of \(name): \(steps) frame(s) applied")
-                        if !batchComp.isEmpty {
-                            // Allow 806/807 zero-snap handoff to clear the Space transform, then return to home/workspace Space.
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                                guard let self else { return }
-                                for w in batchComp where self.anims[w] == nil && self.closePopouts[w] == nil {
-                                    self.finishCompositorTransform(w)
+        func submitLanded(_ map: [pid_t: [(WindowID, Rect)]], moveOnly: Bool) {
+            for (pid, batch) in map {
+                let name = workers[pid]?.name ?? "?"
+                let count = batch.count
+                let focLanded = focused.map { f in batch.contains { $0.0 == f } } ?? false
+                let batchComp = batch.map(\.0).filter { compSet.contains($0) }
+                for (wid, _) in batch { landingSince[wid] = now }
+                guard let worker = workers[pid] else {
+                    for w in batchComp where anims[w] == nil && closePopouts[w] == nil { finishCompositorTransform(w) }
+                    continue
+                }
+                if verbose || !batchComp.isEmpty || focLanded {
+                    worker.submit(batch, final: true, moveOnly: moveOnly) { [weak self] _, steps in
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.log("  animated \(count) window(s) of \(name): \(steps) frame(s) applied")
+                            if !batchComp.isEmpty {
+                                // Allow 806/807 zero-snap handoff to clear the Space transform, then return to home/workspace Space.
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                                    guard let self else { return }
+                                    for w in batchComp where self.anims[w] == nil && self.closePopouts[w] == nil {
+                                        self.finishCompositorTransform(w)
+                                    }
+                                    self.updateBorder()
                                 }
-                                self.updateBorder()
+                            } else if focLanded {
+                                // Sync border metadata AFTER the final frame lands so the border never
+                                // jumps ahead of the window (`border-moved-before-window = 0`).
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in self?.updateBorder() }
                             }
-                        } else if focLanded {
-                            // Sync border metadata AFTER the final frame lands so the border never
-                            // jumps ahead of the window (`border-moved-before-window = 0`).
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in self?.updateBorder() }
                         }
                     }
+                } else {
+                    worker.submit(batch, final: true, moveOnly: moveOnly)
                 }
-            } else {
-                worker.submit(batch, final: true)
             }
         }
+        submitLanded(landedPosOnly, moveOnly: true)
+        submitLanded(landedResize, moveOnly: false)
     }
 
     func tickWorkspaceTransitions(dt: Double) {

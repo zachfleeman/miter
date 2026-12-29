@@ -648,3 +648,149 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     #expect(peakX <= 1440.01)   // critically damped: zero overshoot
     #expect(sr.current == Rect(x: 1440, y: 0, width: 1440, height: 900))
 }
+
+@Test func movePlanNeverClampsOrSpillsOnSingleOrMultiDisplay() {
+    let leftDisp = Rect(x: 0, y: 0, width: 3008, height: 1692)
+    let rightDisp = Rect(x: 3008, y: 0, width: 1728, height: 1117)
+    let vis = Rect(x: 0, y: 34, width: 3008, height: 1658)
+
+    // togglesplit both ways (right half ↔ bottom half) on single & multi-display: must use `.via` so neither axis clamps.
+    let rightHalf = Rect(x: 1508, y: 42, width: 1492, height: 1642)
+    let bottomHalf = Rect(x: 8, y: 868, width: 2992, height: 816)
+    #expect(MovePlan.make(from: rightHalf, to: bottomHalf, on: leftDisp, others: []) == .via(x: 8, y: 42))
+    #expect(MovePlan.make(from: bottomHalf, to: rightHalf, on: leftDisp, others: []) == .via(x: 8, y: 42))
+    #expect(MovePlan.make(from: rightHalf, to: bottomHalf, on: leftDisp, others: [rightDisp]) == .via(x: 8, y: 42))
+    #expect(MovePlan.make(from: bottomHalf, to: rightHalf, on: leftDisp, others: [rightDisp]) == .via(x: 8, y: 42))
+
+    // Overhanging corner-parked full-width window shrinking onto right half: `.via` must stay inside `leftDisp`.
+    let parkedFull = Rect(x: 3007, y: 1650, width: 2992, height: 1642)
+    if case .via(let vx, let vy) = MovePlan.make(from: parkedFull, to: rightHalf, on: leftDisp, others: [rightDisp]) {
+        #expect(leftDisp.holds(Rect(x: vx, y: vy, width: parkedFull.width, height: parkedFull.height)))
+        #expect(!rightDisp.overlaps(Rect(x: vx, y: vy, width: parkedFull.width, height: parkedFull.height)))
+    } else {
+        Issue.record("expected .via for overhanging corner-parked full-width window")
+    }
+
+    // Exhaustive check across 2-, 3-, and 4-window dwindle tiles (both horizontal and vertical splits):
+    // every intermediate frame of the chosen plan must fit strictly inside `leftDisp` and never overlap `rightDisp`.
+    var tiles: [Rect] = [vis.inset(by: 8).rounded]
+    for count in 2...4 {
+        for toggle in [false, true] {
+            let d = Dwindle()
+            for id in 1...UInt32(count) { d.insert(id, splitting: id > 1 ? id - 1 : nil, in: vis, gap: 8) }
+            if toggle { d.toggleSplit(1) }
+            tiles.append(contentsOf: d.frames(in: vis, gap: 8, outer: 8).values)
+        }
+    }
+    for c in tiles {
+        for t in tiles where c != t {
+            let plan = MovePlan.make(from: c, to: t, on: leftDisp, others: [rightDisp])
+            let intermediates: [Rect]
+            switch plan {
+            case .moveThenSize:
+                intermediates = [Rect(x: t.x, y: t.y, width: c.width, height: c.height), t]
+            case .sizeThenMove:
+                intermediates = [Rect(x: c.x, y: c.y, width: t.width, height: t.height), t]
+            case .via(let vx, let vy):
+                #expect(abs(vx - c.x) >= 0.5 || abs(vy - c.y) >= 0.5)
+                #expect(abs(vx - t.x) >= 0.5 || abs(vy - t.y) >= 0.5)
+                intermediates = [
+                    Rect(x: vx, y: vy, width: c.width, height: c.height),
+                    Rect(x: vx, y: vy, width: t.width, height: t.height),
+                    t,
+                ]
+            }
+            for step in intermediates {
+                #expect(leftDisp.holds(step), "intermediate \(step) escaped \(leftDisp) for \(c) -> \(t) via \(plan)")
+                #expect(!rightDisp.overlaps(step), "intermediate \(step) spilled onto \(rightDisp) for \(c) -> \(t) via \(plan)")
+            }
+        }
+    }
+}
+
+@Test func quantizeMoveOnlyEliminatesTailRepeatsAndNeverStepsBackwards() {
+    for hz in [60.0, 100.0, 120.0, 144.0] {
+        let dt = 1.0 / hz
+        let from = Rect(x: 8, y: 42, width: 1492, height: 1642)
+        let to = Rect(x: 1508, y: 42, width: 1492, height: 1642)
+        var srRaw = SpringRect(from: from, to: to)
+        var rawShown = from
+        var rawRepeats = 0
+        var rawSteps = 0
+        for i in 1...100 {
+            let done = srRaw.step(dt: dt, spring: .snappy)
+            let r = done ? to : srRaw.current.rounded
+            if !done && r == rawShown { rawRepeats += 1 }
+            rawShown = r
+            if done { rawSteps = i; break }
+        }
+
+        var sr = SpringRect(from: from, to: to)
+        var shown = from
+        var repeats = 0
+        var steps = 0
+        var settled = false
+        for i in 1...100 {
+            let spDone = sr.step(dt: dt, spring: .snappy)
+            let q = spDone ? (rect: to, done: true) : Rect.quantizeMoveOnly(raw: sr.current, shown: shown, target: to)
+            #expect(q.rect.x >= shown.x)    // never backwards
+            #expect(q.rect.x <= to.x)       // never overshoots
+            if q.rect == shown { repeats += 1 }
+            shown = q.rect
+            if q.done { settled = true; steps = i; break }
+        }
+        #expect(settled)
+        #expect(rawRepeats > 0)
+        #expect(repeats == 0, "expected 0 repeated refreshes at \(hz) Hz, got \(repeats)")
+        #expect(steps < rawSteps, "expected faster settle at \(hz) Hz (\(steps) vs raw \(rawSteps))")
+        #expect(shown == to)
+    }
+
+    // Mid-flight swap reversal after 30 ms must carry spring momentum smoothly without freezing.
+    let a = Rect(x: 8, y: 42, width: 1492, height: 1642)
+    let b = Rect(x: 1508, y: 42, width: 1492, height: 1642)
+    var rev = SpringRect(from: a, to: b)
+    var revShown = a
+    for _ in 0..<3 {
+        _ = rev.step(dt: 0.01, spring: .snappy)
+        revShown = Rect.quantizeMoveOnly(raw: rev.current, shown: revShown, target: b).rect
+    }
+    rev.retarget(to: a)
+    var frozeAfterReverse = 0
+    var settledRev = false
+    for _ in 0..<60 {
+        let done = rev.step(dt: 0.01, spring: .snappy)
+        let q = done ? (rect: a, done: true) : Rect.quantizeMoveOnly(raw: rev.current, shown: revShown, target: a)
+        if !q.done && q.rect == revShown { frozeAfterReverse += 1 }
+        revShown = q.rect
+        if q.done { settledRev = true; break }
+    }
+    #expect(settledRev)
+    #expect(frozeAfterReverse <= 1)   // at most 1 apex turn-around frame, never a ~43 ms stall
+    #expect(revShown == a)
+}
+
+@Test func movePlanAllowOverhangUsesMoveThenSizeOnOuterEdgesOnly() {
+    let single = Rect(x: 0, y: 38, width: 3008, height: 1654)
+    let wide = Rect(x: 1508, y: 38, width: 1492, height: 1646)
+    let narrow = Rect(x: 1708, y: 38, width: 1292, height: 1646)
+
+    // Strict default keeps `.sizeThenMove` (old size overhangs right edge by 192 px).
+    #expect(MovePlan.make(from: wide, to: narrow, on: single) == .sizeThenMove)
+    // With `allowOverhang: true` and no display to the right, chooses `.moveThenSize`
+    // (AppKit `__NSMakeWindowVisible` does not clamp outer-edge horizontal overhang).
+    #expect(MovePlan.make(from: wide, to: narrow, on: single, allowOverhang: true) == .moveThenSize)
+
+    // With a sibling display directly to the right, overhang would spill onto it: must stay `.sizeThenMove`.
+    let rightSibling = Rect(x: 3008, y: 0, width: 1728, height: 1117)
+    #expect(MovePlan.make(from: wide, to: narrow, on: single, others: [rightSibling], allowOverhang: true) == .sizeThenMove)
+
+    // With a sibling display to the LEFT only, right edge is still an outer edge: `.moveThenSize` allowed.
+    let leftSibling = Rect(x: -1728, y: 0, width: 1728, height: 1117)
+    #expect(MovePlan.make(from: wide, to: narrow, on: single, others: [leftSibling], allowOverhang: true) == .moveThenSize)
+
+    // Growing still never triggers overhang (only shrinks qualify for overhang move-first).
+    let smallRight = Rect(x: 2000, y: 38, width: 1000, height: 1646)
+    let widerRight = Rect(x: 1508, y: 38, width: 1492, height: 1646)
+    #expect(MovePlan.make(from: smallRight, to: widerRight, on: single, allowOverhang: true) == .moveThenSize)
+}

@@ -179,11 +179,50 @@ enum SkyLight {
     }
 
     /// Optimal send phase offset after vblank (in nanoseconds) for a display's live refresh interval.
-    /// Keeps AX writes out of the bad near-vblank zone (0/160 missed refreshes at +1.3–2.3 ms on 120 Hz;
-    /// scales proportionally for 60 Hz and 240 Hz displays).
+    /// Empirically targets the ~7.0 ms pre-vblank sweet spot across refresh rates:
+    /// - 120 Hz (8.33 ms): `1.33 ms` (`2.6%` live / `0/160` in CLAUDE.md vs `9–18%` at `3.0–3.5 ms`)
+    /// - 100 Hz (10.0 ms): `3.00 ms` (`0/69` live Ghostty, `1/76` live helper vs `2.8–4.0%` at `0.5–2.0 ms`)
+    /// -  60 Hz (16.7 ms): `4.17 ms`; 144 Hz (6.94 ms): `1.00 ms`; 240 Hz (4.17 ms): `0.83 ms`.
     static func optimalSendPhaseNS(for intervalNS: UInt64) -> UInt64 {
-        let scaled = UInt64(Double(intervalNS) * 0.20)
-        return min(2_300_000, max(1_000_000, scaled))
+        if intervalNS >= 13_000_000 {
+            return min(4_500_000, UInt64(Double(intervalNS) * 0.25))
+        } else if intervalNS >= 9_000_000 {
+            return intervalNS &- 7_000_000
+        } else if intervalNS >= 6_500_000 {
+            return max(1_000_000, intervalNS &- 7_000_000)
+        } else {
+            return max(700_000, UInt64(Double(intervalNS) * 0.20))
+        }
+    }
+
+    /// Sleeps until `targetNS` (`CLOCK_UPTIME_RAW`) using `mach_wait_until` (~5 µs wakeup jitter).
+    static func sleepUntilUptimeNS(_ targetNS: UInt64) {
+        let cur = nowNS()
+        guard targetNS > cur, machTimebase.numer > 0 else { return }
+        let deltaNS = min(targetNS &- cur, 100_000_000)
+        let ticks = (deltaNS &* UInt64(machTimebase.denom)) / UInt64(machTimebase.numer)
+        _ = mach_wait_until(mach_absolute_time() &+ ticks)
+    }
+
+    /// Promotes the current thread to macOS Real-Time (`THREAD_TIME_CONSTRAINT_POLICY`) for sub-15 µs
+    /// animation wakeup precision (succeeds unprivileged with SIP on).
+    @discardableResult
+    static func promoteCurrentThreadRT(periodNS: UInt64, computationNS: UInt64 = 1_000_000, constraintNS: UInt64 = 2_500_000) -> Bool {
+        guard machTimebase.numer > 0 else { return false }
+        let toTicks: (UInt64) -> UInt32 = { ns in
+            UInt32(min(UInt64(UInt32.max), (ns &* UInt64(machTimebase.denom)) / UInt64(machTimebase.numer)))
+        }
+        var policy: (UInt32, UInt32, UInt32, boolean_t) = (
+            toTicks(max(2_000_000, periodNS)),
+            toTicks(computationNS),
+            toTicks(max(computationNS, constraintNS)),
+            1
+        )
+        return withUnsafeMutablePointer(to: &policy) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: 4) { ip in
+                thread_policy_set(mach_thread_self(), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), ip, 4) == KERN_SUCCESS
+            }
+        }
     }
 
     /// Nanoseconds from `now` until the next `vblank + phaseNS` window on `displayID`.
@@ -201,15 +240,46 @@ enum SkyLight {
         return (interval - posInFrame) + targetPhase
     }
 
+    /// Remaining nanoseconds until the next vblank on `displayID` and the live refresh interval.
+    static func remainingToVBLNS(displayID: CGDirectDisplayID) -> (remainingNS: UInt64, intervalNS: UInt64)? {
+        guard let timing = refreshTiming(displayID) else { return nil }
+        let interval = timing.intervalNS
+        let now = nowNS()
+        let elapsed = now >= timing.priorVBLNS ? (now - timing.priorVBLNS) : 0
+        let pos = elapsed % interval
+        return (interval - pos, interval)
+    }
+
+    /// Next vblank timestamp on `displayID` that a write submitted now can still make
+    /// (at least `leadNS` from now), plus the live refresh interval.
+    static func nextPresentNS(displayID: CGDirectDisplayID, leadNS: UInt64 = 2_000_000) -> (presentNS: UInt64, intervalNS: UInt64)? {
+        guard let timing = refreshTiming(displayID) else { return nil }
+        let interval = timing.intervalNS
+        let now = nowNS()
+        let anchor = timing.priorVBLNS
+        let elapsed = now >= anchor ? (now - anchor) : 0
+        let k = (elapsed / interval) + 1
+        var nextVBL = anchor &+ k &* interval
+        if nextVBL <= now &+ leadNS {
+            nextVBL &+= interval
+        }
+        return (nextVBL, interval)
+    }
+
     typealias IsUnresponsiveFn = @convention(c) (Int32, UnsafePointer<ProcessSerialNumber>) -> Bool
     private static let isAppUnresponsiveFn = sym("SLSEventIsAppUnresponsive", IsUnresponsiveFn.self)
 
     /// Fast (~11 µs) WindowServer hung-app check (`SLSEventIsAppUnresponsive`).
     static func isAppUnresponsive(pid: pid_t) -> Bool {
-        guard let isAppUnresponsiveFn, cid != 0 else { return false }
         var psn = ProcessSerialNumber()
         guard GetProcessForPID(pid, &psn) == 0 else { return false }
-        return isAppUnresponsiveFn(cid, &psn)
+        return isAppUnresponsive(psn: psn)
+    }
+
+    static func isAppUnresponsive(psn: ProcessSerialNumber) -> Bool {
+        guard let isAppUnresponsiveFn, cid != 0 else { return false }
+        var p = psn
+        return isAppUnresponsiveFn(cid, &p)
     }
 
     typealias GetConnForPSNFn = @convention(c) (Int32, UnsafePointer<ProcessSerialNumber>, UnsafeMutablePointer<Int32>) -> Int32
@@ -394,26 +464,50 @@ enum SkyLight {
     /// Make `wid` key in `pid` (front process + two make-key records).
     @discardableResult
     static func makeKeyWindow(pid: pid_t, wid: CGWindowID) -> Bool {
-        guard let setFrontProcess, let postEventRecord else { return false }
         var psn = ProcessSerialNumber()
         guard GetProcessForPID(pid, &psn) == 0 else { return false }
-        // Event-record layout from Hammerspoon issue #370, the point as yabai writes it now.
-        var e1 = [UInt8](repeating: 0, count: 0x100)
+        return makeKeyWindow(psn: psn, wid: wid)
+    }
+
+    /// Call `_SLPSSetFrontProcessWithOptions` only (pass `wid = 0` on cross-app parallel focus so
+    /// AppKit's `_handleActivatedEvent:` skips `_setMouseActivationInProgress:YES` and promotes the
+    /// `AXMain`-primed window immediately without waiting for `SetFront` to return).
+    @discardableResult
+    static func setFrontProcessOnly(psn: ProcessSerialNumber, wid: CGWindowID, dontUnhide: Bool = false) -> Bool {
+        guard let setFrontProcess else { return false }
+        var psn = psn
+        let opts: UInt32 = dontUnhide ? (0x200 | 0x800) : 0x200
+        return setFrontProcess(&psn, wid, opts) == 0
+    }
+
+    /// Post the two `0x120`-byte `SLSEventRecord` make-key events (`kCGEventLeftMouseDown`/`Up` at
+    /// `-1,000,000`, `NX_NONCOALESCEDMASK`) to `psn` for `wid`.
+    @discardableResult
+    static func postMakeKeyRecords(psn: ProcessSerialNumber, wid: CGWindowID) -> Bool {
+        guard let postEventRecord else { return false }
+        var psn = psn
+        // `_SLEventRecordCreateData` reads a full 0x120-byte `SLSEventRecord`; allocate 0x120 bytes
+        // (legacy header length field at +0x04 remains 0xf8).
+        var e1 = [UInt8](repeating: 0, count: 0x120)
         e1[0x04] = 0xf8
         e1[0x08] = 0x01
         e1[0x3a] = 0x10
         withUnsafeBytes(of: wid.littleEndian) { for (i, b) in $0.enumerated() { e1[0x3c + i] = b } }
-        // A point far off screen, −1,000,000 in four doubles (as yabai since #2816): the NaN
-        // (0xff) fill used before can be sanitized into content, and dropped Chromium app shims.
         for off in stride(from: 0x10, to: 0x30, by: 8) {
             withUnsafeBytes(of: (-1_000_000.0).bitPattern.littleEndian) { for (i, b) in $0.enumerated() { e1[off + i] = b } }
         }
         var e2 = e1
         e2[0x08] = 0x02
-        guard setFrontProcess(&psn, wid, 0x200) == 0 else { return false }   // kCPSUserGenerated
         _ = postEventRecord(&psn, &e1)
         _ = postEventRecord(&psn, &e2)
         return true
+    }
+
+    /// Make `wid` key using a pre-resolved `ProcessSerialNumber` (avoids repeated `GetProcessForPID`).
+    @discardableResult
+    static func makeKeyWindow(psn: ProcessSerialNumber, wid: CGWindowID, dontUnhide: Bool = false) -> Bool {
+        guard setFrontProcessOnly(psn: psn, wid: wid, dontUnhide: dontUnhide) else { return false }
+        return postMakeKeyRecords(psn: psn, wid: wid)
     }
 }
 

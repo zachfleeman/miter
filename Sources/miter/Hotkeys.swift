@@ -10,6 +10,10 @@ import os
 final class Hotkeys {
     private struct KeyState: Sendable {
         var bindings: [KeyBinding]
+        var prewarmMods: Set<UInt64> = []
+        var hasPrewarmTargets = false
+        var lastFlags: UInt64 = 0
+        var lastPrewarmAt: UInt64 = 0
         var paused = false
         var appActive = false
         var lastUnboundKeyAt: UInt64 = 0
@@ -37,12 +41,38 @@ final class Hotkeys {
         key: Int64(kVK_Escape), mods: [.maskCommand, .maskAlternate, .maskControl, .maskShift],
         command: .quit, repeats: false, label: "Cmd+Alt+Ctrl+Shift+Escape")
 
+    private nonisolated static func computePrewarmMods(_ bindings: [KeyBinding]) -> Set<UInt64> {
+        var out = Set<UInt64>()
+        let bareShift = CGEventFlags.maskShift.rawValue
+        for b in bindings {
+            let m = b.mods.intersection(relevant).rawValue
+            guard m != 0, m != bareShift else { continue }
+            switch b.command {
+            case .switchWorkspace, .stepWorkspace, .lastWorkspace, .moveToWorkspace, .toggleScratchpad:
+                out.insert(m)
+            default:
+                break
+            }
+        }
+        return out
+    }
+
+    nonisolated static func setPrewarmEnabled(_ enabled: Bool) {
+        state.withLock { $0.hasPrewarmTargets = enabled }
+    }
+
     init(bindings: [KeyBinding]) {
-        Hotkeys.state.withLock { $0.bindings = bindings }
+        Hotkeys.state.withLock {
+            $0.bindings = bindings
+            $0.prewarmMods = Hotkeys.computePrewarmMods(bindings)
+        }
     }
 
     func update(_ bindings: [KeyBinding]) {
-        Hotkeys.state.withLock { $0.bindings = bindings }
+        Hotkeys.state.withLock {
+            $0.bindings = bindings
+            $0.prewarmMods = Hotkeys.computePrewarmMods(bindings)
+        }
     }
 
     /// While Settings records a shortcut, keys go to it (emergency quit still works).
@@ -68,9 +98,11 @@ final class Hotkeys {
         })
 
         let ctx = KeyTapContext()
+        let keyMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+            | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
         guard let keyTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-            eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue),
+            eventsOfInterest: keyMask,
             callback: keyCallback, userInfo: Unmanaged.passUnretained(ctx).toOpaque()) else { return false }
         ctx.tap = keyTap
         self.keyContext = ctx
@@ -158,6 +190,28 @@ final class Hotkeys {
     fileprivate nonisolated static func handleKeyOffMain(_ type: CGEventType, _ event: CGEvent, ctx: KeyTapContext) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = ctx.tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return false
+        }
+        if type == .flagsChanged {
+            let mods = event.flags.intersection(Hotkeys.relevant).rawValue
+            let shouldPrewarm: Bool = state.withLock { s in
+                let prev = s.lastFlags
+                s.lastFlags = mods
+                // Rising press edge only (`mods & ~prev != 0`), and only when hidden corner-parked
+                // targets actually exist so normal Cmd+C/Alt+Arrow never wakes `@MainActor` idly.
+                guard s.hasPrewarmTargets, mods != 0, (mods & ~prev) != 0,
+                      !(s.paused && s.appActive), s.prewarmMods.contains(mods) else { return false }
+                let now = nowNS()
+                guard now &- s.lastPrewarmAt >= 300_000_000 else { return false }
+                s.lastPrewarmAt = now
+                return true
+            }
+            if shouldPrewarm {
+                Workgroup.shared.beginBurst(deadlineMs: 4.0, tailMs: 80.0)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { manager.prewarmHiddenWorkers() }
+                }
+            }
             return false
         }
         guard type == .keyDown else { return false }

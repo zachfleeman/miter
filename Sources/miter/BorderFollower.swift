@@ -54,8 +54,11 @@ final class BorderFollower: @unchecked Sendable {
     private var glideActive = false
     private var watched: Set<UInt32> = []
     private var floatingWatched: Set<UInt32> = []
+    private var allManaged: Set<UInt32> = []
     private var floatingFrames: [UInt32: CGRect] = [:]
     private var animating: Set<UInt32> = []
+    private var stageWaiterNextToken: UInt64 = 0
+    private var stageWaiters: [UInt32: [(token: UInt64, targetX: Double, targetY: Double, onHit: @Sendable () -> Void)]] = [:]
     private var lastEventAt: [UInt32: UInt64] = [:]
     private var requestedList: [UInt32] = []
     private var appliedList: [UInt32] = []
@@ -80,6 +83,8 @@ final class BorderFollower: @unchecked Sendable {
         guard let api, first else { return }
         let ready = DispatchSemaphore(value: 0)
         let thread = Thread { [self] in
+            let wgToken = Workgroup.shared.joinCurrentThread()
+            defer { if let wgToken { Workgroup.shared.leaveCurrentThread(wgToken) } }
             var c: Int32 = 0
             _ = api.newConnection(0, &c)
             var port: mach_port_t = 0
@@ -216,17 +221,71 @@ final class BorderFollower: @unchecked Sendable {
         return api.bounds(c, wid, &r) == 0 && r.width > 0 && r.height > 0 ? r : nil
     }
 
+    /// Keeps `cid2` permanently subscribed to every managed window (without raising `onFrameChanged`
+    /// for hidden windows) so `806` arrival notifications fire immediately on workspace unparks.
+    func watchAllManaged(_ windows: Set<UInt32>) {
+        guard let api else { return }
+        os_unfair_lock_lock(&lock)
+        let same = windows == allManaged
+        allManaged = windows
+        os_unfair_lock_unlock(&lock)
+        if !same { rerequest(api) }
+    }
+
+    /// Registers an off-main `cid2 806/807` arrival waiter for `wid` reaching `(targetX, targetY)`.
+    /// Returns a unique token so clearing one stage can never wipe a newer stage's waiter.
+    func armStageWaiter(_ wid: UInt32, targetX: Double, targetY: Double, onHit: @escaping @Sendable () -> Void) -> UInt64 {
+        os_unfair_lock_lock(&lock)
+        stageWaiterNextToken &+= 1
+        let tok = stageWaiterNextToken
+        stageWaiters[wid, default: []].append((tok, targetX, targetY, onHit))
+        os_unfair_lock_unlock(&lock)
+        return tok
+    }
+
+    func clearStageWaiters(_ tokens: [(UInt32, UInt64)]) {
+        guard !tokens.isEmpty else { return }
+        os_unfair_lock_lock(&lock)
+        for (w, tok) in tokens {
+            guard var list = stageWaiters[w] else { continue }
+            list.removeAll { $0.token == tok }
+            stageWaiters[w] = list.isEmpty ? nil : list
+        }
+        os_unfair_lock_unlock(&lock)
+    }
+
+    private func notifyStageWaiters(_ wid: UInt32, bounds r: CGRect) {
+        os_unfair_lock_lock(&lock)
+        guard let list = stageWaiters[wid], !list.isEmpty else {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        var fired: [@Sendable () -> Void] = []
+        var kept: [(token: UInt64, targetX: Double, targetY: Double, onHit: @Sendable () -> Void)] = []
+        for entry in list {
+            if abs(r.minX - entry.targetX) <= 32 && abs(r.minY - entry.targetY) <= 32 {
+                fired.append(entry.onHit)
+            } else {
+                kept.append(entry)
+            }
+        }
+        stageWaiters[wid] = kept.isEmpty ? nil : kept
+        os_unfair_lock_unlock(&lock)
+        for cb in fired { cb() }
+    }
+
     func forgetWindow(_ wid: UInt32) {
         os_unfair_lock_lock(&lock)
         lastEventAt[wid] = nil
         floatingFrames[wid] = nil
+        stageWaiters[wid] = nil
         animating.remove(wid)
         os_unfair_lock_unlock(&lock)
     }
 
     private func rerequest(_ api: API) {
         os_unfair_lock_lock(&lock)
-        var all = watched.union(floatingWatched)
+        var all = watched.union(floatingWatched).union(allManaged)
         if target != 0 { all.insert(target) }
         let list = Array(all).sorted()
         let rl = runLoop
@@ -291,16 +350,20 @@ final class BorderFollower: @unchecked Sendable {
         if evAt != 0 { lastEventAt[wid] = evAt }
         let isAnim = animating.contains(wid)
         let isFloat = floatingWatched.contains(wid)
+        let hasStageWaiter = stageWaiters[wid] != nil
         guard wid == target, target != 0, let surf = surface else {
             let watchedOne = watched.contains(wid)
             os_unfair_lock_unlock(&lock)
             if ev != 808 {
-                if isFloat, c != 0 {
+                if (isFloat || hasStageWaiter), c != 0 {
                     var r = CGRect.zero
                     if api.bounds(c, wid, &r) == 0, r.width > 1, r.height > 1 {
-                        os_unfair_lock_lock(&lock)
-                        floatingFrames[wid] = r
-                        os_unfair_lock_unlock(&lock)
+                        if isFloat {
+                            os_unfair_lock_lock(&lock)
+                            floatingFrames[wid] = r
+                            os_unfair_lock_unlock(&lock)
+                        }
+                        if hasStageWaiter { notifyStageWaiters(wid, bounds: r) }
                     }
                 }
                 if watchedOne {
@@ -347,6 +410,7 @@ final class BorderFollower: @unchecked Sendable {
         // Read bounds on our dedicated `cid2` (~20 µs, avoids `mainCid` 2.75 ms stalls).
         var r = CGRect.zero
         guard c != 0, api.bounds(c, wid, &r) == 0, r.width > 1, r.height > 1 else { return }
+        if hasStageWaiter { notifyStageWaiters(wid, bounds: r) }
         if isFloat {
             os_unfair_lock_lock(&lock)
             floatingFrames[wid] = r

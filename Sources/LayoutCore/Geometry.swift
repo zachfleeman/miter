@@ -30,6 +30,49 @@ public struct Rect: Equatable, Sendable {
         Rect(x: x.rounded(), y: y.rounded(),
              width: width.rounded(), height: height.rounded())
     }
+
+    /// True when `other` lies within `self` (1 px tolerance matching AppKit/AX rounding).
+    public func holds(_ other: Rect, tolerance: Double = 1.0) -> Bool {
+        other.x >= x - tolerance && other.y >= y - tolerance
+            && other.maxX <= maxX + tolerance && other.maxY <= maxY + tolerance
+    }
+
+    /// True when `self` and `other` overlap by more than `tolerance` px on both axes.
+    public func overlaps(_ other: Rect, tolerance: Double = 1.0) -> Bool {
+        min(maxX, other.maxX) > max(x, other.x) + tolerance
+            && min(maxY, other.maxY) > max(y, other.y) + tolerance
+    }
+}
+
+/// Safe same-display AX move+resize order that never clamps against screen edges or spills onto
+/// adjacent displays: every intermediate frame fits within `own` (and resizes only once).
+public enum MovePlan: Equatable, Sendable {
+    case moveThenSize
+    case sizeThenMove
+    case via(x: Double, y: Double)
+
+    public static func make(from c: Rect, to t: Rect, on own: Rect, others: [Rect] = [],
+                            allowOverhang: Bool = false) -> MovePlan {
+        let oldThere = Rect(x: t.x, y: t.y, width: c.width, height: c.height)
+        let newHere = Rect(x: c.x, y: c.y, width: t.width, height: t.height)
+        if own.holds(oldThere) { return .moveThenSize }
+        // AppKit's `__NSMakeWindowVisible` never horizontally clamps `AXPosition` on outer edges
+        // when >= 40 px of the titlebar stays inside `visibleFrame`. Prefer `.moveThenSize` on
+        // outer-edge shrinks so `AXPosition` finishes first and `AXSize` commits both together.
+        if allowOverhang,
+           t.width <= c.width + 0.5, t.height <= c.height + 0.5,
+           oldThere.x >= own.x - 1.0, oldThere.y >= own.y - 1.0,
+           oldThere.y + 40.0 <= own.maxY + 1.0,
+           min(oldThere.maxX, own.maxX) - max(oldThere.x, own.x) >= max(64.0, 0.5 * c.width),
+           min(oldThere.maxY, own.maxY) - max(oldThere.y, own.y) >= max(64.0, 0.5 * c.height),
+           !others.contains(where: { $0.overlaps(oldThere) }) {
+            return .moveThenSize
+        }
+        if own.holds(newHere) { return .sizeThenMove }
+        let vx = min(max(own.x, min(c.x, t.x)), max(own.x, own.maxX - max(c.width, t.width)))
+        let vy = min(max(own.y, min(c.y, t.y)), max(own.y, own.maxY - max(c.height, t.height)))
+        return .via(x: vx, y: vy)
+    }
 }
 
 public enum Direction: Sendable {

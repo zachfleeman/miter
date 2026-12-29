@@ -82,6 +82,7 @@ enum CtlSocket {
                 return
             }
             guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }   // empty: otherRunning's probe
+            Workgroup.shared.beginBurst()
             let reply = DispatchQueue.main.sync { MainActor.assumeIsolated { handle(text) } }
             let bytes = Array((reply + "\n").utf8)       // always one byte at least: "answered"
             var sent = 0
