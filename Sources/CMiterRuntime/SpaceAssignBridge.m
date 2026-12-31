@@ -42,6 +42,7 @@ static dispatch_queue_t gSBCBQueue = nil;
 static void *gSBQueueKey = (void *)&gSBQueueKey;
 
 static Class gWmxpcCls = Nil, gBSConnCls = Nil, gSnapCls = Nil, gTxCls = Nil, gActCls = Nil, gInfoCls = Nil;
+static int gSBClassState = 0;   // 0 = unprobed, 1 = all classes/selectors verified, -1 = unavailable
 static id gBSConn = nil;
 static id gBSProxy = nil;
 static MiterSpaceCBTarget *gCBTarget = nil;
@@ -76,7 +77,9 @@ static void sb_run_on_bridge_sync(void (^work)(void)) {
 }
 
 static bool sb_classes_present(void) {
-    if (gWmxpcCls) return true;
+    // Only set gSBClassState after ALL required classes and selectors pass so a partial lookup
+    // failure never turns into a later false "available" from one non-nil cached Class.
+    if (gSBClassState != 0) return gSBClassState == 1;
     dlopen("/System/Library/PrivateFrameworks/WindowManagement.framework/WindowManagement", RTLD_NOW);
     dlopen("/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard", RTLD_NOW);
     gWmxpcCls = NSClassFromString(@"WMXPCInterface");
@@ -85,11 +88,12 @@ static bool sb_classes_present(void) {
     gTxCls = NSClassFromString(@"WMXPCWindowTransaction");
     gActCls = NSClassFromString(@"WMXPCWindowTransactionAction");
     gInfoCls = NSClassFromString(@"_WMAssignToSpacesActionInfo");
-    if (!gWmxpcCls || !gBSConnCls || !gSnapCls || !gTxCls || !gActCls || !gInfoCls) return false;
-    if (![gWmxpcCls respondsToSelector:@selector(appServiceEndpoint)] ||
-        ![gWmxpcCls respondsToSelector:@selector(serviceInterface)] ||
-        ![gBSConnCls respondsToSelector:@selector(connectionWithEndpoint:)]) return false;
-    return true;
+    bool ok = gWmxpcCls && gBSConnCls && gSnapCls && gTxCls && gActCls && gInfoCls
+        && [gWmxpcCls respondsToSelector:@selector(appServiceEndpoint)]
+        && [gWmxpcCls respondsToSelector:@selector(serviceInterface)]
+        && [gBSConnCls respondsToSelector:@selector(connectionWithEndpoint:)];
+    gSBClassState = ok ? 1 : -1;
+    return ok;
 }
 
 bool miter_space_bridge_available(void) {
@@ -259,27 +263,32 @@ int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
             uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)confirmTimeoutMs * 1000000ULL;
             CFTypeRef sidNum = (CFTypeRef)CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &targetSid);
             CFArrayRef *warrs = (CFArrayRef *)calloc(count, sizeof(CFArrayRef));
-            for (uint32_t i = 0; i < count; i++) {
-                int32_t w = (int32_t)wids[i];
-                CFNumberRef wn = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
-                if (wn) {
-                    warrs[i] = CFArrayCreate(kCFAllocatorDefault, (const void *[]){wn}, 1, &kCFTypeArrayCallBacks);
-                    CFRelease(wn);
-                }
-            }
-            int resCode = 1;
-            for (;;) {
-                BOOL allIn = YES;
+            int resCode = -7;   // allocation failure -> clean non-membership error, no dereference
+            if (warrs && sidNum) {
                 for (uint32_t i = 0; i < count; i++) {
-                    if (wids[i] == 0) continue;
-                    if (!warrs[i] || !sb_space_list_contains(cid, warrs[i], sidNum)) { allIn = NO; break; }
+                    int32_t w = (int32_t)wids[i];
+                    CFNumberRef wn = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
+                    if (wn) {
+                        warrs[i] = CFArrayCreate(kCFAllocatorDefault, (const void *[]){wn}, 1, &kCFTypeArrayCallBacks);
+                        CFRelease(wn);
+                    }
                 }
-                if (allIn) { resCode = 0; break; }
-                if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) { resCode = 1; break; }
-                usleep(1000);
+                resCode = 1;
+                for (;;) {
+                    BOOL allIn = YES;
+                    for (uint32_t i = 0; i < count; i++) {
+                        if (wids[i] == 0) continue;
+                        if (!warrs[i] || !sb_space_list_contains(cid, warrs[i], sidNum)) { allIn = NO; break; }
+                    }
+                    if (allIn) { resCode = 0; break; }
+                    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) { resCode = 1; break; }
+                    usleep(1000);
+                }
             }
-            for (uint32_t i = 0; i < count; i++) if (warrs[i]) CFRelease(warrs[i]);
-            free(warrs);
+            if (warrs) {
+                for (uint32_t i = 0; i < count; i++) if (warrs[i]) CFRelease(warrs[i]);
+                free(warrs);
+            }
             if (sidNum) CFRelease(sidNum);
             result = resCode;
             return;

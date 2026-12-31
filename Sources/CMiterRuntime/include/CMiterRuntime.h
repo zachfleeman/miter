@@ -68,7 +68,9 @@ typedef void *miter_raw_ax_chan_t;
 /// `MAKE_SEND_ONCE` reply semantics. Returns NULL if the element layout/serialization is unsupported.
 miter_raw_ax_chan_t _Nullable miter_raw_ax_chan_create(void * _Nonnull axElementRef);
 
-/// Releases the channel's reply port receive right and buffers. Safe to call on any thread.
+/// Releases the channel's reply port receive right and buffers. NOT safe concurrently with `send`/`poll`:
+/// caller MUST serialize destruction with all users of this channel (Miter confines all lifecycle and
+/// send/poll operations to the owning `AppWorker.queue` after any parallel batch's `concurrentPerform` barrier).
 void miter_raw_ax_chan_destroy(miter_raw_ax_chan_t _Nonnull ch);
 
 /// True when the channel belongs to the given live `AXUIElementRef` (`elemUID` still matches).
