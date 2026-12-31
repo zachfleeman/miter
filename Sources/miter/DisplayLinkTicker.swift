@@ -234,11 +234,8 @@ final class DisplayLinkTicker: NSObject {
                 Workgroup.shared.beginBurst(deadlineMs: max(2.0, intervalMs * 0.5), tailMs: intervalMs + 5.0)
 
                 if !fastTracks.isEmpty, let cfg = fastConfig {
-                    // Snapshot BEFORE stepping so if any track lands on this tick, `@MainActor`
-                    // steps the final landing frame cleanly with its full border/minimums/logging path.
-                    let preSnap = fastTracks.map {
-                        FastMoveSyncState(wid: $0.wid, shown: $0.shown, spring: $0.spring, lastStepNS: $0.lastStepNS)
-                    }
+                    // Step EVERY track to completion on this tick (never break on first landing:
+                    // later tracks would skip their final RT step and main would rewind to `preSnap`).
                     var stepped = fastTracks
                     var anyLanded = false
                     var byWorker: [pid_t: (AppWorker, [(WindowID, Rect)])] = [:]
@@ -263,51 +260,61 @@ final class DisplayLinkTicker: NSObject {
                             done = p >= 1.0 || near
                             cur = done ? tr.to : eased
                         }
+                        let toSubmit: Rect?
                         if done {
                             anyLanded = true
-                            break
-                        }
-                        if !cfg.overshooting {
+                            tr.shown = tr.to
+                            toSubmit = tr.to
+                        } else if !cfg.overshooting {
                             let q = Rect.quantizeMoveOnly(raw: cur, shown: tr.shown, target: tr.to)
                             if q.done {
                                 anyLanded = true
-                                break
+                                tr.shown = tr.to
+                                toSubmit = tr.to
                             } else if q.rect != tr.shown {
                                 tr.shown = q.rect
-                                var entry = byWorker[tr.pid] ?? (tr.worker, [])
-                                entry.1.append((tr.wid, q.rect))
-                                byWorker[tr.pid] = entry
+                                toSubmit = q.rect
+                            } else {
+                                toSubmit = nil
                             }
                         } else {
                             let r = cur.rounded
                             if r != tr.shown {
                                 tr.shown = r
-                                var entry = byWorker[tr.pid] ?? (tr.worker, [])
-                                entry.1.append((tr.wid, r))
-                                byWorker[tr.pid] = entry
+                                toSubmit = r
+                            } else {
+                                toSubmit = nil
                             }
+                        }
+                        if let r = toSubmit {
+                            var entry = byWorker[tr.pid] ?? (tr.worker, [])
+                            entry.1.append((tr.wid, r))
+                            byWorker[tr.pid] = entry
                         }
                         stepped[i] = tr
                     }
 
+                    let postSnap = stepped.map {
+                        FastMoveSyncState(wid: $0.wid, shown: $0.shown, spring: $0.spring, lastStepNS: $0.lastStepNS)
+                    }
+                    // Submit while still holding `cond` so a racing `takeFastTracks()` + park
+                    // on `@MainActor` can never be overwritten by this step.
+                    for (_, (worker, batch)) in byWorker {
+                        worker.submit(batch, final: false, moveOnly: true)
+                    }
                     if anyLanded {
                         fastTracks = []
                         fastConfig = nil
                         awaitingFastLand = true
-                        pendingFastSnap = preSnap
+                        pendingFastSnap = postSnap
                         let fg = fastGen
                         lastPresentNS = present
                         let landCB = onFastLanded
                         cond.unlock()
-                        landCB?(present, preSnap, myGen, fg)
+                        landCB?(present, postSnap, myGen, fg)
                     } else {
                         fastTracks = stepped
                         lastPresentNS = present
-                        // Submit while still holding `cond` so a racing `takeFastTracks()` + park
-                        // on `@MainActor` can never be overwritten by this step.
-                        for (_, (worker, batch)) in byWorker {
-                            worker.submit(batch, final: false, moveOnly: true)
-                        }
                         cond.unlock()
                     }
                     continue

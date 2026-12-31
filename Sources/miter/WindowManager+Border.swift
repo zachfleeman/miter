@@ -594,7 +594,7 @@ extension WindowManager {
             }
             return
         }
-        if NSApp.isActive || !anims.isEmpty || borderDragHold != nil || !wsTransitions.isEmpty {
+        if NSApp.isActive {
             if NativeDimmer.shared.hasDimmedWindows { NativeDimmer.shared.restoreAll() }
             for d in dimOverlays.values { WindowManager.dimQueue.async { d.hide() } }
             return
@@ -603,7 +603,10 @@ extension WindowManager {
         for (wid, m) in windows where wid != focused && !m.floating && isShowing(m) && !isClosing(wid) {
             if let r = shownFrame(wid, m) { frames[wid] = r }
         }
-        // Optional crash-journaled native WindowServer per-window brightness dimming (`native_dim = true`).
+        // `window_brightness` lives on the window's own CA group so it moves WITH the window (zero
+        // overlay lag), and setting it != 0 forces WindowServer flattening. Toggling `restoreAll`
+        // on every animation used to unflatten + reflatten every unfocused window twice per motion
+        // and flash them undimmed->dimmed. Keep native dim steady while animating/dragging/switching.
         if config.nativeDim {
             if !dimOverlays.isEmpty {
                 for d in dimOverlays.values { WindowManager.dimQueue.async { d.close() } }
@@ -613,6 +616,10 @@ extension WindowManager {
             return
         }
         if NativeDimmer.shared.hasDimmedWindows { NativeDimmer.shared.restoreAll() }
+        if !anims.isEmpty || borderDragHold != nil || !wsTransitions.isEmpty {
+            for d in dimOverlays.values { WindowManager.dimQueue.async { d.hide() } }
+            return
+        }
 
         let smoothFade = config.animate
         let dimQ = WindowManager.dimQueue

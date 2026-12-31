@@ -1,11 +1,19 @@
 #include "CMiterRuntime.h"
 
+#include <ApplicationServices/ApplicationServices.h>
 #include <AudioToolbox/AudioWorkInterval.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <mach-o/dyld.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/message.h>
 #include <mach/mach_time.h>
+#include <os/lock.h>
 #include <os/workgroup.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,4 +165,272 @@ uint32_t miter_sdk_major_for_pid(pid_t pid) {
     }
     close(fd);
     return result;
+}
+
+// MARK: - Non-blocking reply-port-backed raw HIServices AX SetAttributeValue
+
+typedef int (*RawAXSerializeFn)(CFTypeRef value, uint32_t flags, size_t hint,
+                                void **ioBuf, size_t *outWritten, size_t *ioAllocSize);
+typedef mach_port_t (*RawAXServerPortFn)(pid_t pid);
+typedef mach_port_t (*RawAXClientPortFn)(void);
+
+static RawAXSerializeFn gRawAXSerialize = NULL;
+static RawAXServerPortFn gRawAXGetServerPort = NULL;
+static RawAXClientPortFn gRawAXGetClientPort = NULL;
+
+// Verified on macOS 27.3.1 (Build 26C91), HIServices LC_UUID 84A94587-4A5D-32A3-920B-1D8CCED50C6F.
+// Offsets are relative to the HIServices Mach-O load address (vmaddr slide).
+#define MITER_HISERVICES_ANCHOR_UNSLID 0x194a225d4ULL // AXUIElementSetAttributeValue
+#define MITER_HISERVICES_SERV_PORT_OFF 0x194a20270ULL // getServerPortFromCache
+#define MITER_HISERVICES_CLI_PORT_OFF  0x194a279c0ULL // getClientPortFromCache
+#define MITER_HISERVICES_SERIALIZE_OFF 0x194a093bcULL // AXSerializeCFType
+
+static bool raw_ax_check_hiservices_uuid(const struct mach_header_64 *mh) {
+    static const uint8_t expectedUUID[16] = {
+        0x84, 0xA9, 0x45, 0x87, 0x4A, 0x5D, 0x32, 0xA3, 0x92, 0x0B, 0x1D, 0x8C, 0xCE, 0xD5, 0x0C, 0x6F
+    };
+    const uint8_t *p = (const uint8_t *)(mh + 1);
+    for (uint32_t c = 0; c < mh->ncmds; c++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmd == LC_UUID) {
+            const struct uuid_command *uc = (const struct uuid_command *)lc;
+            return memcmp(uc->uuid, expectedUUID, 16) == 0;
+        }
+        p += lc->cmdsize;
+    }
+    return false;
+}
+
+static os_unfair_lock gRawAXInitLock = OS_UNFAIR_LOCK_INIT;
+static bool gRawAXInitDone = false;
+static bool gRawAXSupportedFlag = false;
+
+bool miter_raw_ax_supported(void) {
+    os_unfair_lock_lock(&gRawAXInitLock);
+    if (gRawAXInitDone) {
+        bool r = gRawAXSupportedFlag;
+        os_unfair_lock_unlock(&gRawAXInitLock);
+        return r;
+    }
+    void *hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices", RTLD_NOW);
+    if (!hi) { gRawAXInitDone = true; os_unfair_lock_unlock(&gRawAXInitLock); return false; }
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm || !strstr(nm, "HIServices.framework")) continue;
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64 || !raw_ax_check_hiservices_uuid(mh)) break;
+        // Compute slide from dlsym anchor: dyld-cache header vmaddr_slide can differ from symbol slide.
+        void *anchorSym = dlsym(hi, "AXUIElementSetAttributeValue");
+        if (!anchorSym) break;
+        intptr_t slide = (intptr_t)(uintptr_t)anchorSym - (intptr_t)MITER_HISERVICES_ANCHOR_UNSLID;
+        RawAXServerPortFn getServ = (RawAXServerPortFn)(uintptr_t)((uint64_t)slide + MITER_HISERVICES_SERV_PORT_OFF);
+        RawAXClientPortFn getCli = (RawAXClientPortFn)(uintptr_t)((uint64_t)slide + MITER_HISERVICES_CLI_PORT_OFF);
+        RawAXSerializeFn ser = (RawAXSerializeFn)(uintptr_t)((uint64_t)slide + MITER_HISERVICES_SERIALIZE_OFF);
+        mach_port_t cp = getCli();
+        if (!cp) break;
+        CGPoint probe = {123.25, 456.75};
+        AXValueRef av = AXValueCreate(kAXValueCGPointType, &probe);
+        if (!av) break;
+        uint8_t vbuf[2048];
+        void *vbp = vbuf;
+        size_t written = 0, allocSz = sizeof(vbuf);
+        int rc = ser((CFTypeRef)av, 0, 0, &vbp, &written, &allocSz);
+        CFRelease(av);
+        if (rc != 0 || vbp != vbuf || written == 0 || written > sizeof(vbuf)) break;
+        gRawAXGetServerPort = getServ;
+        gRawAXGetClientPort = getCli;
+        gRawAXSerialize = ser;
+        gRawAXSupportedFlag = true;
+        break;
+    }
+    gRawAXInitDone = true;
+    bool r = gRawAXSupportedFlag;
+    os_unfair_lock_unlock(&gRawAXInitLock);
+    return r;
+}
+
+typedef struct {
+    os_unfair_lock lock;
+    uint32_t elemUID;
+    mach_port_t replyPort;
+    uint32_t inFlight;
+    int32_t errorCount;
+    int32_t lastError;
+    uint8_t posMsg[1024];
+    size_t posLen;
+    size_t posValOff;
+    uint8_t sizeMsg[1024];
+    size_t sizeLen;
+    size_t sizeValOff;
+} RawAXChannel;
+
+static bool raw_ax_build_template(RawAXChannel *c, bool isSize, mach_port_t serverPort, mach_port_t clientPort,
+                                  uint32_t pid, uint32_t elemUID, const uint8_t *tokBytes, uint32_t tokLen,
+                                  uint8_t *msg, size_t *outLen, size_t *outValOff) {
+    double probeD[2] = {123.25, 456.75};
+    AXValueRef av = AXValueCreate(isSize ? kAXValueCGSizeType : kAXValueCGPointType, probeD);
+    if (!av) return false;
+    uint8_t vbuf[2048];
+    void *vbp = vbuf;
+    size_t written = 0, allocSz = sizeof(vbuf);
+    int rc = gRawAXSerialize((CFTypeRef)av, 0, 0, &vbp, &written, &allocSz);
+    CFRelease(av);
+    if (rc != 0 || vbp != vbuf || written == 0 || written > sizeof(vbuf)) return false;
+    int found = -1;
+    for (size_t o = 0; o + 16 <= written; o++) {
+        if (memcmp(vbuf + o, probeD, 16) == 0) { found = (int)o; break; }
+    }
+    if (found < 0) return false;
+
+    const char *attrAscii = isSize ? "AXSize" : "AXPosition";
+    size_t alen = strlen(attrAscii);
+    uint16_t au16[16];
+    for (size_t i = 0; i < alen; i++) au16[i] = (uint16_t)(unsigned char)attrAscii[i];
+    size_t aal = (alen * 2 + 3) & ~(size_t)3;
+    size_t V = (0x4c + tokLen + 3) & ~(size_t)3;
+    size_t offVC = V + 4 + aal;
+    size_t offV = offVC + 4;
+    size_t offT = offV + ((written + 3) & ~(size_t)3);
+    size_t sendLen = offT + 8;
+    if (sendLen > 1024) return false;
+
+    memset(msg, 0, 1024);
+    *(uint32_t *)(msg + 0x00) = 0x80150013u; // MACH_MSGH_BITS(COPY_SEND, MAKE_SEND_ONCE) | COMPLEX
+    *(uint32_t *)(msg + 0x04) = (uint32_t)sendLen;
+    *(uint32_t *)(msg + 0x08) = serverPort;
+    *(uint32_t *)(msg + 0x0c) = c->replyPort;
+    *(uint32_t *)(msg + 0x14) = 860005;
+    *(uint32_t *)(msg + 0x18) = 2;
+    *(uint32_t *)(msg + 0x1c) = clientPort;
+    msg[0x26] = 0x13;
+    *(uint32_t *)(msg + 0x30) = 0x01000100u;
+    memcpy(msg + 0x38, "\x00\x00\x00\x00\x01\x00\x00\x00", 8);
+    *(uint32_t *)(msg + 0x40) = pid;
+    *(uint32_t *)(msg + 0x44) = elemUID;
+    *(uint32_t *)(msg + 0x48) = tokLen;
+    memcpy(msg + 0x4c, tokBytes, tokLen);
+    *(uint32_t *)(msg + V) = (uint32_t)alen;
+    memcpy(msg + V + 4, au16, alen * 2);
+    *(uint32_t *)(msg + offVC) = (uint32_t)written;
+    memcpy(msg + offV, vbuf, written);
+    *outLen = sendLen;
+    *outValOff = offV + (size_t)found;
+    return true;
+}
+
+static void raw_ax_drain_locked(RawAXChannel *c) {
+    uint8_t buf[4096];
+    int drained = 0;
+    for (int i = 0; i < 128; i++) {
+        mach_msg_return_t kr = mach_msg((mach_msg_header_t *)buf, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                        0, sizeof(buf), c->replyPort, 0, MACH_PORT_NULL);
+        if (kr != MACH_MSG_SUCCESS) break;
+        mach_msg_header_t *h = (mach_msg_header_t *)buf;
+        if (!(h->msgh_bits & MACH_MSGH_BITS_COMPLEX) && h->msgh_size >= 40 && h->msgh_id == 860105) {
+            int32_t axErr = 0;
+            memcpy(&axErr, buf + 36, sizeof(axErr));
+            if (axErr != 0) {
+                c->errorCount++;
+                c->lastError = axErr;
+            }
+        }
+        mach_msg_destroy(h);
+        drained++;
+    }
+    if (c->inFlight >= (uint32_t)drained) c->inFlight -= (uint32_t)drained;
+    else c->inFlight = 0;
+}
+
+miter_raw_ax_chan_t miter_raw_ax_chan_create(void *axElementRef) {
+    if (!axElementRef || !miter_raw_ax_supported()) return NULL;
+    if (CFGetTypeID((CFTypeRef)axElementRef) != AXUIElementGetTypeID()) return NULL;
+    const uint8_t *eb = (const uint8_t *)axElementRef;
+    uint32_t pid = *(const uint32_t *)(eb + 0x10);
+    uint32_t elemUID = *(const uint32_t *)(eb + 0x18);
+    CFDataRef tok = *(CFDataRef *)(eb + 0x20);
+    if (pid == 0 || !tok || CFGetTypeID(tok) != CFDataGetTypeID()) return NULL;
+    CFIndex tokLenCF = CFDataGetLength(tok);
+    if (tokLenCF <= 0 || tokLenCF > 512) return NULL;
+    uint32_t tokLen = (uint32_t)tokLenCF;
+    uint8_t tokCopy[512];
+    CFDataGetBytes(tok, CFRangeMake(0, tokLenCF), tokCopy);
+
+    mach_port_t sp = gRawAXGetServerPort((pid_t)pid);
+    mach_port_t cp = gRawAXGetClientPort();
+    if (!sp || !cp) return NULL;
+
+    RawAXChannel *c = (RawAXChannel *)calloc(1, sizeof(RawAXChannel));
+    if (!c) return NULL;
+    c->elemUID = elemUID;
+    c->replyPort = MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &c->replyPort) != KERN_SUCCESS) {
+        free(c);
+        return NULL;
+    }
+    if (!raw_ax_build_template(c, false, sp, cp, pid, elemUID, tokCopy, tokLen, c->posMsg, &c->posLen, &c->posValOff) ||
+        !raw_ax_build_template(c, true, sp, cp, pid, elemUID, tokCopy, tokLen, c->sizeMsg, &c->sizeLen, &c->sizeValOff)) {
+        mach_port_mod_refs(mach_task_self(), c->replyPort, MACH_PORT_RIGHT_RECEIVE, -1);
+        free(c);
+        return NULL;
+    }
+    return (miter_raw_ax_chan_t)c;
+}
+
+void miter_raw_ax_chan_destroy(miter_raw_ax_chan_t ch) {
+    RawAXChannel *c = (RawAXChannel *)ch;
+    if (!c) return;
+    os_unfair_lock_lock(&c->lock);
+    mach_port_t rp = c->replyPort;
+    c->replyPort = MACH_PORT_NULL;
+    os_unfair_lock_unlock(&c->lock);
+    if (rp != MACH_PORT_NULL) mach_port_mod_refs(mach_task_self(), rp, MACH_PORT_RIGHT_RECEIVE, -1);
+    free(c);
+}
+
+bool miter_raw_ax_chan_matches(miter_raw_ax_chan_t ch, void *axElementRef) {
+    RawAXChannel *c = (RawAXChannel *)ch;
+    if (!c || !axElementRef) return false;
+    if (CFGetTypeID((CFTypeRef)axElementRef) != AXUIElementGetTypeID()) return false;
+    uint32_t elemUID = *(const uint32_t *)((const uint8_t *)axElementRef + 0x18);
+    return elemUID == c->elemUID;
+}
+
+int miter_raw_ax_chan_send(miter_raw_ax_chan_t ch, int kind, double a, double b, uint32_t timeout_ms) {
+    RawAXChannel *c = (RawAXChannel *)ch;
+    if (!c) return -1;
+    os_unfair_lock_lock(&c->lock);
+    if (c->replyPort == MACH_PORT_NULL) {
+        os_unfair_lock_unlock(&c->lock);
+        return -1;
+    }
+    raw_ax_drain_locked(c);
+    uint8_t *msg = kind == 1 ? c->sizeMsg : c->posMsg;
+    size_t ml = kind == 1 ? c->sizeLen : c->posLen;
+    size_t vo = kind == 1 ? c->sizeValOff : c->posValOff;
+    double ds[2] = {a, b};
+    memcpy(msg + vo, ds, 16);
+    *(uint32_t *)(msg + 0x00) = (uint32_t)(MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) | MACH_MSGH_BITS_COMPLEX);
+    *(uint32_t *)(msg + 0x0c) = c->replyPort;
+    mach_msg_return_t kr = mach_msg((mach_msg_header_t *)msg, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                                    (mach_msg_size_t)ml, 0, MACH_PORT_NULL, timeout_ms, MACH_PORT_NULL);
+    if (kr == MACH_MSG_SUCCESS) c->inFlight++;
+    os_unfair_lock_unlock(&c->lock);
+    return (int)kr;
+}
+
+void miter_raw_ax_chan_poll(miter_raw_ax_chan_t ch, int32_t *outInFlight, int32_t *outErrorCount, int32_t *outLastError) {
+    RawAXChannel *c = (RawAXChannel *)ch;
+    if (!c) {
+        if (outInFlight) *outInFlight = 0;
+        if (outErrorCount) *outErrorCount = 0;
+        if (outLastError) *outLastError = 0;
+        return;
+    }
+    os_unfair_lock_lock(&c->lock);
+    if (c->replyPort != MACH_PORT_NULL) raw_ax_drain_locked(c);
+    int32_t inf = (int32_t)c->inFlight, errs = c->errorCount, last = c->lastError;
+    os_unfair_lock_unlock(&c->lock);
+    if (outInFlight) *outInFlight = inf;
+    if (outErrorCount) *outErrorCount = errs;
+    if (outLastError) *outLastError = last;
 }

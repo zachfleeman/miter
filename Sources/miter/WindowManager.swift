@@ -1177,7 +1177,7 @@ final class WindowManager {
 
     lazy var hidesInSpace: Bool = (config.hideInSpace || CommandLine.arguments.contains("--hide-in-space"))
         && SpaceHider.shared.available
-    var floatingOnTop: Bool { config.floatingOnTop && hidesInSpace && SpaceHider.shared.compositorAvailable }
+    var floatingOnTop: Bool { config.floatingOnTop && hidesInSpace && SpaceHider.shared.floatSpaceAvailable }
     var clipsSelfResizing: Bool { (config.clipSelfResizing || WindowManager.compositorEffects) && hidesInSpace && SpaceHider.shared.compositorAvailable }
     lazy var usesWorkspaceSpaces: Bool = (config.workspaceSpaces
         || config.workspaceTransition != .none

@@ -11,7 +11,7 @@ import QuartzCore
 /// `backingType = 5` (`CAContext`): zero CPU backing store (WindowServer skips
 /// `_CGXBackingStoreResize`), zero `NSWindow` / `WMClientWindow` registration (~2.4 KB
 /// compositor footprint), off-main ordering in ~20 µs, and atomic GPU resize + shape + move
-/// via `SLSTransactionCommitUsingMethod(txn, 3)` (`sls_transaction_commit_ca`, ~33 µs).
+/// via `commitFenced` (`SLSTransactionCommitUsingMethod(txn, 4)` inside the open `CATransaction`).
 enum RawWindowAPI {
     typealias MainConnFn = @convention(c) () -> Int32
     typealias NewRegionFn = @convention(c) (UnsafeMutablePointer<CGRect>, UnsafeMutablePointer<Unmanaged<CFTypeRef>?>) -> Int32
@@ -80,24 +80,23 @@ enum RawWindowAPI {
     static let copySpacesOwn = sym("SLSCopySpacesForWindows", CopySpacesOwnFn.self)
 
     /// Commits a `CATransaction` (already begun by the caller) and `SLSTransaction` atomically in
-    /// the exact same compositor vsync frame using Apple's `CAFenceHandle` entanglement protocol
-    /// (`WindowManager.app`): entangle both `SLSTransactionGetFencingContext(txn)` and `caContext`
-    /// with the same `CAFenceHandle`, commit `CATransaction` BEFORE `SLSTransactionCommitUsingMethod(4)`
-    /// (method 4 piggybacks inside the CA commit like method 3 without recording itself as the main
-    /// connection's last transaction, avoiding 3x `SLSWindowIsOrderedIn` stalls on subsequent reads),
-    /// then flush `CATransaction` and invalidate the handle.
+    /// the exact same compositor vsync frame using Apple's `CAFenceHandle` entanglement protocol.
+    /// Verified on 27.3.1 (`sls_transaction_commit_ca`): method 4 enqueues `setPayload:` command 8
+    /// into the thread's CURRENT open `CATransaction` (so it MUST be called before `CATransaction.commit()`
+    /// or layers land in T1 and `SLSTxn` in a separate unfenced T2). `method 4` (unlike `method 3`)
+    /// never sets `conn->lastSLSCATransaction`, so `SLSWindowIsOrderedIn` never waits on it.
+    /// `method 0/1/2` must never be used with `TxnFencingContext` (`__assert_rtn` on `fencingRequested`).
     static func commitFenced(_ txn: CFTypeRef, caContext: AnyObject) {
         let fence = createFence()
         if let fence, let fc = txnFencingContext?(txn)?.takeUnretainedValue() {
             addFence(fence, to: fc)
             addFence(fence, to: caContext)
-            CATransaction.commit()
             if let method = txnCommitMethod {
-                _ = method(txn, 4)
-            } else {
-                _ = txnCommit?(txn, 0)
+                _ = method(txn, 4)   // enqueue SLSTxn payload inside this open CATransaction
             }
+            CATransaction.commit()
             CATransaction.flush()
+            if txnCommitMethod == nil { _ = txnCommit?(txn, 0) }
             invalidateFence(fence)
         } else {
             CATransaction.commit()

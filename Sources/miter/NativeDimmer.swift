@@ -18,6 +18,12 @@ final class NativeDimmer: @unchecked Sendable {
         var dimmed: Set<CGWindowID> = []
         var intended: Set<CGWindowID> = []
         var strength: Float = 0
+        var pids: [CGWindowID: pid_t] = [:]
+    }
+
+    private struct DimJournalEntry: Codable, Sendable {
+        let wid: UInt32
+        let pid: Int32
     }
 
     private static let journalPath: String = {
@@ -25,16 +31,19 @@ final class NativeDimmer: @unchecked Sendable {
     }()
 
     /// Restores any windows left dimmed by a prior crashed Miter process. Always call at startup
-    /// regardless of whether `native_dim` is currently enabled.
+    /// regardless of whether `native_dim` is currently enabled. Skips `wid`s now owned by a
+    /// different process PID than the one journaled when darkened.
     func recoverFromPreviousRun() {
         queue.async {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.journalPath)),
-                  let wids = try? JSONDecoder().decode([UInt32].self, from: data),
-                  !wids.isEmpty else {
-                try? FileManager.default.removeItem(atPath: Self.journalPath)
-                return
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.journalPath)) else { return }
+            if let entries = try? JSONDecoder().decode([DimJournalEntry].self, from: data) {
+                let safe = entries.filter { e in
+                    e.pid <= 0 || SkyLight.ownerPID(CGWindowID(e.wid)) == pid_t(e.pid)
+                }.map { CGWindowID($0.wid) }
+                if !safe.isEmpty { _ = SkyLight.setWindowListBrightness(safe.map { ($0, 0.0) }) }
+            } else if let wids = try? JSONDecoder().decode([UInt32].self, from: data), !wids.isEmpty {
+                _ = SkyLight.setWindowListBrightness(wids.map { (CGWindowID($0), 0.0) })
             }
-            _ = SkyLight.setWindowListBrightness(wids.map { ($0, 0.0) })
             try? FileManager.default.removeItem(atPath: Self.journalPath)
         }
     }
@@ -62,15 +71,23 @@ final class NativeDimmer: @unchecked Sendable {
             guard !toRestore.isEmpty || !toDim.isEmpty else { return }
 
             // Fail-closed: persist the union BEFORE applying darkness; if the journal write fails,
-            // restore anything leaving but NEVER darken unjournaled windows.
+            // restore anything leaving but NEVER darken unjournaled windows. `pids` is keyed exactly
+            // by `journalSet` with each window's real owner PID (never dropped to default `pid = -1`).
             let journalSet = prev.union(targets)
-            let journalOK = Self.writeJournal(journalSet)
+            var pids: [CGWindowID: pid_t] = [:]
+            let cachedPids = state.withLock { $0.pids }
+            for w in journalSet {
+                if let p = cachedPids[w] ?? SkyLight.ownerPID(w) { pids[w] = p }
+            }
+            let targetPids = pids.filter { targets.contains($0.key) }
+            let journalOK = Self.writeJournal(journalSet, pids: pids)
             if !journalOK {
                 if !toRestore.isEmpty {
                     _ = SkyLight.setWindowListBrightness(toRestore.map { ($0, 0.0) })
                     let remaining = prev.subtracting(toRestore)
-                    state.withLock { $0.dimmed = remaining; $0.intended = remaining }
-                    _ = Self.writeJournal(remaining)
+                    let remPids = pids.filter { remaining.contains($0.key) }
+                    state.withLock { $0.dimmed = remaining; $0.intended = remaining; $0.pids = remPids }
+                    _ = Self.writeJournal(remaining, pids: remPids)
                 }
                 return
             }
@@ -84,8 +101,12 @@ final class NativeDimmer: @unchecked Sendable {
             state.withLock {
                 $0.dimmed = targets
                 $0.strength = clamped
+                $0.pids = targetPids
             }
-            _ = Self.writeJournal(targets)
+            // When `toRestore` is empty, `journalSet` already equals `targets` with `targetPids`.
+            if !toRestore.isEmpty {
+                _ = Self.writeJournal(targets, pids: targetPids)
+            }
         }
     }
 
@@ -96,17 +117,18 @@ final class NativeDimmer: @unchecked Sendable {
             for wid in windowIDs { s.intended.remove(wid) }
         }
         queue.async { [self] in
-            let toRestore = state.withLock { s -> [CGWindowID] in
+            let (toRestore, remaining, remPids) = state.withLock { s -> ([CGWindowID], Set<CGWindowID>, [CGWindowID: pid_t]) in
                 var out: [CGWindowID] = []
                 for wid in windowIDs where s.dimmed.remove(wid) != nil {
                     out.append(wid)
                 }
-                return out
+                let rem = s.dimmed
+                s.pids = s.pids.filter { rem.contains($0.key) }
+                return (out, rem, s.pids)
             }
             guard !toRestore.isEmpty else { return }
             _ = SkyLight.setWindowListBrightness(toRestore.map { ($0, 0.0) })
-            let remaining = state.withLock { $0.dimmed }
-            _ = Self.writeJournal(remaining)
+            _ = Self.writeJournal(remaining, pids: remPids)
         }
     }
 
@@ -119,6 +141,7 @@ final class NativeDimmer: @unchecked Sendable {
                 s.dimmed.removeAll()
                 s.intended.removeAll()
                 s.strength = 0
+                s.pids.removeAll()
                 return old
             }
             if !prev.isEmpty {
@@ -134,7 +157,7 @@ final class NativeDimmer: @unchecked Sendable {
     }
 
     @discardableResult
-    private static func writeJournal(_ wids: Set<CGWindowID>) -> Bool {
+    private static func writeJournal(_ wids: Set<CGWindowID>, pids: [CGWindowID: pid_t] = [:]) -> Bool {
         if wids.isEmpty {
             try? FileManager.default.removeItem(atPath: journalPath)
             return true
@@ -142,7 +165,8 @@ final class NativeDimmer: @unchecked Sendable {
         let dir = (journalPath as NSString).deletingLastPathComponent
         do {
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(wids.sorted())
+            let entries = wids.sorted().map { DimJournalEntry(wid: $0, pid: Int32(pids[$0] ?? -1)) }
+            let data = try JSONEncoder().encode(entries)
             try data.write(to: URL(fileURLWithPath: journalPath), options: .atomic)
             return true
         } catch {

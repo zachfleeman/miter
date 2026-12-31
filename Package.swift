@@ -18,7 +18,13 @@ let package = Package(
         // C runtime bridge for os_workgroup / dispatch_workloop_set_os_workgroup / Mach-O SDK read.
         .target(
             name: "CMiterRuntime",
-            linkerSettings: [.linkedFramework("AudioToolbox")]
+            linkerSettings: [
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("Foundation"),
+            ]
         ),
         // The daemon. Swift 6 strict concurrency.
         .executableTarget(

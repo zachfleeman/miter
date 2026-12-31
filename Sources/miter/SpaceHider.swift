@@ -1,5 +1,5 @@
 import AppKit
-import MachO
+import CMiterRuntime
 import QuartzCore
 
 /// An Int any thread can read.
@@ -22,10 +22,11 @@ final class AtomicCount: @unchecked Sendable {
 /// 4. **Compositor workspace Spaces** (`workspaceSpace` / `switchWorkspace`): one private Space
 ///    per `(display, workspace)` switched atomically off-main via `SLSTransactionHideSpace` +
 ///    `ShowSpace` (~0.33 ms median, 0 frame splits, zero XPC on switch, <0.5 ms main thread).
-/// 5. **Compositor 120 fps Space-transform animations** (`beginTransform` / `stepTransform` /
-///    `clearTransformIdentity` / `endTransform`): GPU-transforms a window's private Space via
-///    `SLSTransactionSetSpaceTransform` (inverse matrix) + `SLSTransactionSetSpaceShape` +
-///    `GPUBorderSurface` in ONE `SLSTransactionCommitUsingMethod(txn, 3)` (~71 µs/frame, 0.000 ms lag).
+/// 5. **Compositor GPU Space-transform animations** (`beginTransform` / `stepTranslation` /
+///    `clearTransformIfLanded` / `endTransform`): GPU-translates a window's private Space via
+///    `SLSTransactionSetSpaceTransform` (inverse matrix, committed on `txnQueue` after membership
+///    confirmation) with its border in the same Space (0.000 px lockstep); `clearTransformIfLanded`
+///    resets to `.identity` atomically on `806`/`807` before the next vsync (zero snap-back).
 ///
 /// Crash safety: on `SIGKILL` or abnormal exit, WindowServer destroys all private Spaces owned by
 /// Miter and automatically returns every foreign window to desktop Space 1 cleanly.
@@ -33,9 +34,6 @@ final class AtomicCount: @unchecked Sendable {
 final class SpaceHider {
     static let shared = SpaceHider()
 
-    private typealias PerformFn = @convention(c) (AnyObject) -> Void
-    private typealias InitFn = @convention(c) (AnyObject, Selector, UInt64, NSArray, UInt32) -> Unmanaged<AnyObject>?
-    private typealias InitRemoveFn = @convention(c) (AnyObject, Selector, NSArray, NSArray) -> Unmanaged<AnyObject>?
     private typealias SpaceCreateFn = @convention(c) (Int32, Int32, Int32) -> UInt64
     private typealias SpaceDestroyFn = @convention(c) (Int32, UInt64) -> Int32
     private typealias SpacesForFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
@@ -48,9 +46,6 @@ final class SpaceHider {
     private typealias TxnSpaceAlphaFn = @convention(c) (CFTypeRef, UInt64, Float) -> Void
     private typealias TxnSpaceTransformFn = @convention(c) (CFTypeRef, UInt64, UInt32, CGAffineTransform) -> Void
 
-    nonisolated private let perform: PerformFn?
-    nonisolated private let initOp: InitFn?
-    nonisolated private let initRemoveOp: InitRemoveFn?
     nonisolated private let create: SpaceCreateFn?
     nonisolated private let destroy: SpaceDestroyFn?
     nonisolated private let spacesFor: SpacesForFn?
@@ -81,8 +76,8 @@ final class SpaceHider {
     private var wsSpaces: [String: UInt64] = [:]                    // "\(display):\(ws)" -> private Space
     private var wsShown: [CGDirectDisplayID: UInt64] = [:]          // currently shown workspace Space per display
     private var wsWindows: [CGWindowID: String] = [:]               // wid -> ws key
-    /// Private Space each foreign window currently resides in (so moving it elsewhere also calls
-    /// `SLSBridgedRemoveWindowsFromSpacesOperation` — mask 7 only removes managed desktop Spaces).
+    /// Private Space each foreign window currently resides in (used by `forget` / `show` to know
+    /// whether a window lives in one of our private Spaces vs a native macOS Space).
     private var privateSpaceOf: [CGWindowID: UInt64] = [:]
     private var tearDownGeneration: UInt64 = 0
 
@@ -116,11 +111,6 @@ final class SpaceHider {
         txnSpaceAlpha = sym("SLSTransactionSetSpaceAlpha", TxnSpaceAlphaFn.self)
         txnSpaceTransform = sym("SLSTransactionSetSpaceTransform", TxnSpaceTransformFn.self)
         cid = sym("SLSMainConnectionID", MainConnFn.self)?() ?? 0
-        perform = SpaceHider.localSymbol("SkyLight.framework",
-            "__ZL54SLSPerformAsynchronousBridgedWindowManagementOperationP47SLSAsynchronousBridgedWindowManagementOperation")
-            .map { unsafeBitCast($0, to: PerformFn.self) }
-        initOp = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend").map { unsafeBitCast($0, to: InitFn.self) }
-        initRemoveOp = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend").map { unsafeBitCast($0, to: InitRemoveFn.self) }
         SpaceHider.staticTxnCreate = txnCreate
         SpaceHider.staticTxnCommit = txnCommit
         SpaceHider.staticTxnSpaceShape = txnSpaceShape
@@ -128,35 +118,42 @@ final class SpaceHider {
         SpaceHider.staticCid = cid
     }
 
-    private var bridgedPermitted: Bool?
+    private var bridgePermitted: Bool?
+    private var bridgeFailUntil: UInt64 = 0
 
     private var symbolsPresent: Bool {
-        perform != nil && initOp != nil && create != nil && spacesFor != nil
-            && NSClassFromString("SLSBridgedSpaceAddWindowsAndRemoveFromSpacesOperation") != nil
+        create != nil && destroy != nil && spacesFor != nil && miter_space_bridge_available()
     }
 
-    /// Probes once on an invisible 1×1 raw SkyLight window of Miter's own whether `WindowManager`
-    /// permits bridged Space operations on this OS (~4 ms when permitted on macOS 26–27.2, ~40 ms
-    /// when rejected on macOS 27.3+). Uses a raw `SLSNewWindowWithOpaqueShapeAndContext` released via
-    /// `SLSReleaseWindow` so no `NSWindow` is ever created or lingers in screen-share pickers.
-    func probeBridgedPermission() -> Bool {
-        if let cached = bridgedPermitted { return cached }
-        guard symbolsPresent, let create, let destroy, let perform, let initOp,
-              let cls = NSClassFromString("SLSBridgedSpaceAddWindowsAndRemoveFromSpacesOperation") as? NSObject.Type else {
-            bridgedPermitted = false
+    /// Spaces `wid` belongs to across both managed and private Space types (`SLSCopySpaces` mask 0xf).
+    private func allSpaces(of wid: CGWindowID) -> [UInt64] {
+        guard let spacesFor, let a = spacesFor(cid, 0xf, [wid] as CFArray)?.takeRetainedValue() as? [NSNumber] else { return [] }
+        return a.map(\.uint64Value)
+    }
+
+    /// Probes once on an invisible 1×1 raw SkyLight window owned by Miter (`alpha = 0`, never an
+    /// `NSWindow`) that assigning into a fresh private Space AND back onto its home desktop Space both
+    /// take effect on WindowServer. Verifies both directions before enabling `available`.
+    func probePrivateSpaceBridge() -> Bool {
+        if bridgePermitted == true { return true }
+        if nowNS() < bridgeFailUntil { return false }
+        guard symbolsPresent, let create, let destroy, miter_space_bridge_setup() == 0 else {
+            bridgeFailUntil = nowNS() &+ 10_000_000_000
             return false
         }
         guard let newWin = RawWindowAPI.newWindowWithContext,
               let ctx = RawWindowAPI.createCAContext(),
               let shape = RawWindowAPI.makeRegion(CGRect(x: -100, y: -100, width: 1, height: 1)),
               let empty = RawWindowAPI.makeRegion(.zero) else {
-            return true   // defer decision to runtime verifyHidden
+            bridgeFailUntil = nowNS() &+ 10_000_000_000
+            return false
         }
         var tags: UInt64 = RawWindowAPI.overlayTags | (1 << 32)
         var wid: UInt32 = 0
         guard newWin(cid, 5, 0, 0, shape, empty, 0xd, &tags, 64, &wid, ctx) == 0, wid != 0 else {
             RawWindowAPI.invalidateCAContext(ctx)
-            return true
+            bridgeFailUntil = nowNS() &+ 10_000_000_000
+            return false
         }
         defer {
             _ = RawWindowAPI.releaseWindow?(cid, wid)
@@ -169,39 +166,44 @@ final class SpaceHider {
             _ = RawWindowAPI.txnOrder?(txn, wid, 1, 0)
             _ = RawWindowAPI.txnCommit?(txn, 0)
         }
-        var before: [UInt64] = []
-        for _ in 0..<5 {
-            before = spaces(of: wid)
-            if !before.isEmpty { break }
-            usleep(10_000)
+        var homeSpaces: [UInt64] = []
+        for _ in 0..<10 {
+            homeSpaces = spaces(of: wid)
+            if !homeSpaces.isEmpty { break }
+            usleep(5_000)
         }
-        guard !before.isEmpty else {
-            return true   // e.g. lock screen: defer decision to runtime verifyHidden
-        }
+        let home = homeSpaces.first ?? 0
         let sid = create(cid, 1, 0)
-        var ok = false
-        if sid != 0,
-           let alloc = cls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
-           let op = initOp(alloc, NSSelectorFromString("initWithSpaceID:windows:options:"),
-                           sid, [NSNumber(value: wid)] as NSArray, 7)?.takeRetainedValue() {
-            perform(op)
-            for _ in 0..<8 {
-                usleep(5_000)
-                if spaces(of: wid).contains(sid) { ok = true; break }
-            }
+        guard sid != 0, home != 0 else {
+            if sid != 0 { _ = destroy(cid, sid) }
+            bridgeFailUntil = nowNS() &+ 10_000_000_000
+            return false
         }
-        if sid != 0 { _ = destroy(cid, sid) }
-        bridgedPermitted = ok
+        var probeWid = wid
+        let intoOK = miter_space_assign(&probeWid, 1, sid, 15, 80) == 0 && allSpaces(of: wid).contains(sid)
+        let backOK = intoOK && miter_space_assign(&probeWid, 1, home, 15, 80) == 0
+            && spaces(of: wid).contains(home) && !allSpaces(of: wid).contains(sid)
+        _ = destroy(cid, sid)
+        miter_space_bridge_forget(wid)
+        let ok = intoOK && backOK
+        if ok { bridgePermitted = true } else { bridgeFailUntil = nowNS() &+ 10_000_000_000 }
         return ok
     }
 
-    /// Everything it needs is there and permitted (macOS 26–27.2; macOS 27.3 rejects bridged ops).
-    var available: Bool { symbolsPresent && probeBridgedPermission() }
+    var available: Bool { symbolsPresent && probePrivateSpaceBridge() }
 
     var compositorAvailable: Bool {
         available && txnCreate != nil && txnCommit != nil && txnShowSpace != nil && txnHideSpace != nil
             && txnSpaceLevel != nil && txnSpaceShape != nil
-            && NSClassFromString("SLSBridgedRemoveWindowsFromSpacesOperation") != nil
+    }
+
+    /// Shown level-1 float Space reports `isOnActiveSpace == false` to AppKit for visible floating
+    /// windows. On macOS 27.3+ floating windows stay on native Space 1 unless `--float-space-pin` is set.
+    var floatSpaceAvailable: Bool {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let is273Plus = v.majorVersion > 27 || (v.majorVersion == 27 && v.minorVersion >= 3)
+        if is273Plus && !CommandLine.arguments.contains("--float-space-pin") { return false }
+        return compositorAvailable
     }
 
     var transformAvailable: Bool {
@@ -389,6 +391,7 @@ final class SpaceHider {
     /// If `wid` is already on a managed macOS Space (e.g. native fullscreen `type = 4`), strips ONLY our
     /// private Space so mask-7 never yanks a fullscreen window back to Desktop Space 1.
     func forget(_ wid: CGWindowID, returningTo home: UInt64 = 0, borderSurface: GPUBorderSurface? = nil) {
+        miter_space_bridge_forget(UInt32(wid))
         let oldPrivate = privateSpaceOf[wid]
         if oldPrivate != nil, !spaces(of: wid).isEmpty {
             removeFromPrivateSpaceOnly(wid, borderReturn: home, borderSurface: borderSurface)
@@ -404,19 +407,18 @@ final class SpaceHider {
         scheduleCleanup(clips: ev.clips, anims: ev.anims)
     }
 
-    /// Removes `wid` ONLY from its previous private Space via `SLSBridgedRemoveWindowsFromSpacesOperation`
-    /// without touching managed desktop or native fullscreen (`type = 4`) Spaces.
+    /// Removes `wid` from private Spaces only (empty target set + `mask = 11`: removes private Spaces
+    /// while never touching managed desktop or native fullscreen `type = 4` Space memberships, and
+    /// placing private-only windows back onto Space 1).
     func removeFromPrivateSpaceOnly(_ wid: CGWindowID, borderReturn: UInt64 = 0,
                                     borderSurface: GPUBorderSurface? = nil) {
         let old = privateSpaceOf.removeValue(forKey: wid)
         let ev = evictOtherSets(wid, keep: .none, borderReturn: borderReturn, borderSurface: borderSurface)
-        if let old, old != 0, let perform, let initRemoveOp,
-           let remCls = NSClassFromString("SLSBridgedRemoveWindowsFromSpacesOperation") as? NSObject.Type,
-           let allocRem = remCls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
-           let remOp = initRemoveOp(allocRem, NSSelectorFromString("initWithWindows:spaces:"),
-                                    [NSNumber(value: wid)] as NSArray,
-                                    [NSNumber(value: old)] as NSArray)?.takeRetainedValue() {
-            perform(remOp)
+        if let old, old != 0 {
+            txnQueue.async {
+                var w = wid
+                _ = miter_space_assign(&w, 1, 0, 11, 0)
+            }
         }
         updateCount()
         scheduleCleanup(clips: ev.clips, anims: ev.anims)
@@ -1005,67 +1007,20 @@ final class SpaceHider {
         tearDown(returningTo: { _ in home }, destroySpaces: destroySpaces)
     }
 
-    /// Moves `wids` to `sid`: adds to `sid` (removing managed desktop Spaces via mask 7), then
-    /// explicitly removes each window from any previous private Space via
-    /// `SLSBridgedRemoveWindowsFromSpacesOperation` (mask 7 never removes private Spaces).
+    /// Moves `wids` to `sid` via the WindowManager transaction Space-assignment bridge (`mask = 15`
+    /// leaves each window ONLY in `sid`, removing managed and prior private Space memberships in one
+    /// step). Dispatches on `txnQueue`; for private targets `txnQueue` confirms WindowServer membership
+    /// before later GPU Space-transform commits queued behind it can run.
     private func move(_ wids: [CGWindowID], to sid: UInt64, isPrivateTarget: Bool) {
-        guard let perform, let initOp,
-              let cls = NSClassFromString("SLSBridgedSpaceAddWindowsAndRemoveFromSpacesOperation") as? NSObject.Type,
-              let allocated = cls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
-              let op = initOp(allocated, NSSelectorFromString("initWithSpaceID:windows:options:"), sid,
-                              wids.map { NSNumber(value: $0) } as NSArray, 7)?.takeRetainedValue() else { return }
-        perform(op)
-
-        var toRemove: [UInt64: [CGWindowID]] = [:]
-        for w in wids {
-            if let old = privateSpaceOf[w], old != sid {
-                toRemove[old, default: []].append(w)
-            }
-            privateSpaceOf[w] = isPrivateTarget ? sid : nil
-        }
-        if !toRemove.isEmpty, let initRemoveOp,
-           let remCls = NSClassFromString("SLSBridgedRemoveWindowsFromSpacesOperation") as? NSObject.Type {
-            for (oldSid, group) in toRemove {
-                guard let allocRem = remCls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
-                      let remOp = initRemoveOp(allocRem, NSSelectorFromString("initWithWindows:spaces:"),
-                                               group.map { NSNumber(value: $0) } as NSArray,
-                                               [NSNumber(value: oldSid)] as NSArray)?.takeRetainedValue() else { continue }
-                perform(remOp)
+        guard sid != 0, !wids.isEmpty else { return }
+        for w in wids { privateSpaceOf[w] = isPrivateTarget ? sid : nil }
+        updateCount()
+        txnQueue.async {
+            guard SpaceHider.failHides.load() == 0 else { return }
+            wids.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                _ = miter_space_assign(base, UInt32(buf.count), sid, 15, isPrivateTarget ? 30 : 0)
             }
         }
-    }
-
-    /// A symbol that isn't exported, from the image's symbol table (as yabai and JankyBorders find it).
-    private static func localSymbol(_ imageSuffix: String, _ name: String) -> UnsafeMutableRawPointer? {
-        for i in 0..<_dyld_image_count() {
-            guard let cname = _dyld_get_image_name(i), String(cString: cname).hasSuffix(imageSuffix + "/Versions/A/SkyLight")
-                    || String(cString: cname).contains(imageSuffix),
-                  let header = _dyld_get_image_header(i) else { continue }
-            let slide = _dyld_get_image_vmaddr_slide(i)
-            var cmd = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
-            var linkedit: UnsafePointer<segment_command_64>?, symtab: UnsafePointer<symtab_command>?
-            for _ in 0..<header.pointee.ncmds {
-                let lc = cmd.assumingMemoryBound(to: load_command.self)
-                if lc.pointee.cmd == UInt32(LC_SEGMENT_64) {
-                    let seg = cmd.assumingMemoryBound(to: segment_command_64.self)
-                    if withUnsafeBytes(of: seg.pointee.segname, { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }) == "__LINKEDIT" { linkedit = seg }
-                } else if lc.pointee.cmd == UInt32(LC_SYMTAB) {
-                    symtab = cmd.assumingMemoryBound(to: symtab_command.self)
-                }
-                cmd = cmd.advanced(by: Int(lc.pointee.cmdsize))
-            }
-            guard let linkedit, let symtab,
-                  let base = UnsafeRawPointer(bitPattern: Int(linkedit.pointee.vmaddr) - Int(linkedit.pointee.fileoff) + slide) else { return nil }
-            let syms = base.advanced(by: Int(symtab.pointee.symoff)).assumingMemoryBound(to: nlist_64.self)
-            let strs = base.advanced(by: Int(symtab.pointee.stroff)).assumingMemoryBound(to: CChar.self)
-            for s in 0..<Int(symtab.pointee.nsyms) {
-                let entry = syms[s]
-                if strcmp(strs.advanced(by: Int(entry.n_un.n_strx)), name) == 0 {
-                    return UnsafeMutableRawPointer(bitPattern: Int(entry.n_value) + slide)
-                }
-            }
-            return nil
-        }
-        return nil
     }
 }

@@ -56,6 +56,58 @@ typedef struct {
 /// Reads the linked macOS SDK major version (e.g., 26, 27, 15) from the Mach-O header of `pid`'s
 /// executable (`LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX`). Returns 0 if unreadable.
 uint32_t miter_sdk_major_for_pid(pid_t pid);
+/// True only when this process's HIServices image matches the LC_UUID whose internal raw-AX
+/// IPC offsets were verified (macOS 27.3.1 `26C91`) and `AXSerializeCFType`/port lookup initialize.
+/// Cached after first call. When false, callers must use public `AXUIElementSetAttributeValue`.
+bool miter_raw_ax_supported(void);
+
+typedef void *miter_raw_ax_chan_t;
+
+/// Creates a reply-port-backed raw AX SetAttributeValue channel for an `AXUIElementRef` (opaque ptr).
+/// Prebuilds `AXPosition` and `AXSize` MIG messages (`msgh_id` 860005) using standard HIServices
+/// `MAKE_SEND_ONCE` reply semantics. Returns NULL if the element layout/serialization is unsupported.
+miter_raw_ax_chan_t _Nullable miter_raw_ax_chan_create(void * _Nonnull axElementRef);
+
+/// Releases the channel's reply port receive right and buffers. Safe to call on any thread.
+void miter_raw_ax_chan_destroy(miter_raw_ax_chan_t _Nonnull ch);
+
+/// True when the channel belongs to the given live `AXUIElementRef` (`elemUID` still matches).
+bool miter_raw_ax_chan_matches(miter_raw_ax_chan_t _Nonnull ch, void * _Nonnull axElementRef);
+
+/// Sends one prebuilt `AXPosition` (kind 0) or `AXSize` (kind 1) value with `(a, b)`.
+/// Uses `MACH_SEND_MSG | MACH_SEND_TIMEOUT` with `timeout_ms` (pass 0 for pure non-blocking sends).
+/// Automatically drains already-arrived replies non-blockingly before sending.
+/// Returns the `mach_msg` return code (`0` = `MACH_MSG_SUCCESS`, `0x10000004` = timed out/full).
+int miter_raw_ax_chan_send(miter_raw_ax_chan_t _Nonnull ch, int kind, double a, double b, uint32_t timeout_ms);
+
+/// Non-blockingly drains completed replies on the channel's reply port. Updates `inFlight`
+/// (`sends - replies`), cumulative error-reply count, and last non-zero `AXError` (`0` when none).
+void miter_raw_ax_chan_poll(miter_raw_ax_chan_t _Nonnull ch,
+                            int32_t * _Nullable outInFlight,
+                            int32_t * _Nullable outErrorCount,
+                            int32_t * _Nullable outLastError);
+
+// MARK: WindowManager Space-membership assignment bridge (macOS 27.3+ private Space placement)
+
+/// True when `WindowManagement.framework` / `FrontBoard.framework` classes & selectors used by
+/// the `com.apple.windowmanager.server` transaction bridge are present. Cached/serialized.
+bool miter_space_bridge_available(void);
+
+/// Sets up (or reuses) the shared FrontBoard `BSServiceConnection` to `com.apple.windowmanager.server`.
+/// Returns 0 on success, negative error otherwise. Thread-safe; serialized internally.
+int miter_space_bridge_setup(void);
+
+/// Assigns `count` windows into `targetSid` in one `WMXPCWindowTransaction` via `WindowManager.app`,
+/// removing memberships from Spaces matching `mask` (`15` = managed + private Space types so window
+/// ends up ONLY in `targetSid`; `targetSid = 0` with `mask = 11` = remove ONLY private Spaces without
+/// adding any target Space and without stripping managed/fullscreen Spaces). Registers per-`wid` keys
+/// once per connection. Optionally polls WindowServer until all `wids` are confirmed in `targetSid`
+/// (up to `confirmTimeoutMs` ms). Returns 0 on verified success, `1` on confirmation timeout, negative on error.
+int miter_space_assign(const uint32_t * _Nonnull wids, uint32_t count, uint64_t targetSid,
+                       uint32_t mask, uint32_t confirmTimeoutMs);
+
+/// Drops cached lifecycle registration for `wid` (call when a window leaves Miter).
+void miter_space_bridge_forget(uint32_t wid);
 
 /// ABI struct for `MultitouchSupport.framework` contact frame callbacks (96 bytes on 64-bit macOS).
 typedef struct {

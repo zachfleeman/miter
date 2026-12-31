@@ -42,6 +42,9 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     // Queue-owned state.
     private var elements: [WindowID: AXUIElement] = [:]
     private var elementToWid: [AXUIElement: WindowID] = [:]
+    // Queue-owned raw AX channels (`deinit` runs only once `queue` blocks capturing `self` have drained).
+    private var rawChans: [WindowID: UnsafeMutableRawPointer] = [:]
+    private var rawFailedWids: Set<WindowID> = []
     private var lastApplied: [WindowID: Rect] = [:]
     private var generation: [WindowID: Int] = [:]
     private var landedGen: [WindowID: Int] = [:]
@@ -86,6 +89,33 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             }
             if let then { DispatchQueue.main.async { then() } }
         }
+    }
+
+    deinit {
+        for (_, ch) in rawChans { RawAX.destroyChannel(ch) }
+    }
+
+    /// Queue only. Returns a live raw AX channel for `wid` (or nil to use public sync AX).
+    private func rawChan(for wid: WindowID, el: AXUIElement) -> UnsafeMutableRawPointer? {
+        guard RawAX.isSupported, !rawFailedWids.contains(wid) else { return nil }
+        if let ch = rawChans[wid] {
+            if RawAX.matches(ch, el: el) {
+                return ch
+            }
+            RawAX.destroyChannel(ch)
+            rawChans.removeValue(forKey: wid)
+        }
+        guard let ch = RawAX.createChannel(for: el) else { return nil }
+        rawChans[wid] = ch
+        return ch
+    }
+
+    /// Queue only. Destroys any raw channel for a removed window.
+    private func dropRawChan(_ wid: WindowID, clearFailure: Bool = true) {
+        if let ch = rawChans.removeValue(forKey: wid) {
+            RawAX.destroyChannel(ch)
+        }
+        if clearFailure { rawFailedWids.remove(wid) }
     }
 
     /// Synchronously releases any held `AXEnhancedUserInterface = false` lease before Miter exits
@@ -291,6 +321,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     && (skipped[gone].map { !$0.hasSuffix(" fullscreen") } ?? false)
                 guard closed || (skipped[gone] != nil && !transientHiddenSkip) else { hadUnlisted = true; continue }
                 if let el = elements.removeValue(forKey: gone) { elementToWid[el] = nil }
+                dropRawChan(gone)
                 lock.lock(); axElementsCache[gone] = nil; lock.unlock()
                 lastApplied[gone] = nil
                 snappedSize[gone] = nil
@@ -594,10 +625,21 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         return (own, others, info.id)
     }
 
-    /// Sends a 1 px position nudge distinct from both `cur` and `target` (trying X then Y) to open
-    /// AppKit's `UpdateCycle` transaction on SDK 26+ windows. Returns the nudged rect when written.
-    @discardableResult
-    private func primeUpdateCycle(_ el: AXUIElement, cur: Rect, target: Rect) -> Rect? {
+    /// Synchronous per-window fallback order after parallel raw send: if prime failed (`bit 4`), replay
+    /// sync prime BEFORE `pos` and `size`; otherwise fall back only the failed steps (`bit 1` pos,
+    /// `bit 2` size) since prime already queued. Tested for all 8 status bit combinations.
+    static func applyParallelFallback(_ status: Int32, prime: () -> Void, pos: () -> Void, size: () -> Void) {
+        if (status & 4) != 0 {
+            prime()
+            pos()
+            size()
+            return
+        }
+        if (status & 1) != 0 { pos() }
+        if (status & 2) != 0 { size() }
+    }
+
+    private static func primeNudgeRect(cur: Rect, target: Rect) -> Rect? {
         let candidates: [(Double, Double)] = [
             (cur.x + 1, cur.y), (cur.x - 1, cur.y),
             (cur.x, cur.y + 1), (cur.x, cur.y - 1),
@@ -605,20 +647,91 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         for (px, py) in candidates {
             if abs(px - target.x) < 0.5 && abs(py - target.y) < 0.5 { continue }
             if AppWorker.fitsOnScreen(x: px, y: py, width: cur.width, height: cur.height) {
-                let nudged = Rect(x: px, y: py, width: cur.width, height: cur.height)
-                setPosition(el, nudged)
-                return nudged
+                return Rect(x: px, y: py, width: cur.width, height: cur.height)
             }
         }
         return nil
     }
 
-    /// Executes `plan` on `el` so no intermediate rect overhangs its display or clamps against an edge.
-    /// When `updateCycle` is true on SDK 26+ apps, `.via` primes `UpdateCycle` for free via its
-    /// first move; `.moveThenSize` / `.sizeThenMove` send a 1 px prime unless `alreadyPrimed`.
+    /// Sends a 1 px position nudge distinct from both `cur` and `target` (trying X then Y) to open
+    /// AppKit's `UpdateCycle` transaction on SDK 26+ windows. Returns the nudged rect when written.
+    @discardableResult
+    private func primeUpdateCycle(_ el: AXUIElement, cur: Rect, target: Rect) -> Rect? {
+        guard let nudged = AppWorker.primeNudgeRect(cur: cur, target: target) else { return nil }
+        setPosition(el, nudged)
+        return nudged
+    }
+
+    /// Orders same-batch resizes so vacating movers run before occupying movers (avoids stepping
+    /// onto a sibling's not-yet-vacated rect), breaking cycles (pure swaps) deterministically by index.
+    static func vacateOrdered<T>(_ items: [T], wid: (T) -> WindowID, target: (T) -> Rect,
+                                 current: (WindowID) -> Rect?) -> [T] {
+        guard items.count > 1 else { return items }
+        let n = items.count
+        var deps = [Set<Int>](repeating: [], count: n)   // j in deps[i] means j must precede i
+        for i in 0..<n {
+            let ti = target(items[i])
+            let ci = current(wid(items[i]))
+            for j in 0..<n where j != i {
+                guard let cj = current(wid(items[j])), ti.overlaps(cj) else { continue }
+                if let ci, target(items[j]).overlaps(ci) { continue }   // mutual swap -> cycle break below
+                deps[i].insert(j)
+            }
+        }
+        var out: [T] = []
+        out.reserveCapacity(n)
+        var done = [Bool](repeating: false, count: n)
+        while out.count < n {
+            var pick = -1
+            for i in 0..<n where !done[i] {
+                if deps[i].allSatisfy({ done[$0] }) { pick = i; break }
+            }
+            if pick < 0 {
+                for i in 0..<n where !done[i] { pick = i; break }
+            }
+            done[pick] = true
+            out.append(items[pick])
+        }
+        return out
+    }
+
+    /// Executes `plan` on `el`. On SDK 26+ with `updateCycle` true, primes THIS window's own
+    /// `UpdateCycle` with a 1 px `AXPosition` nudge immediately before its steps (never a shared
+    /// batch prime — priming window 1 does not open window 2's UpdateCycle; measured `halfVBL`
+    /// 0.00% vs 7.8–41.5% on 27.3.1). `useRawAX` dispatches steps as non-blocking `mach_msg` AX
+    /// writes with a bounded send timeout and per-step sync fallback; landing is verified async.
     private func applyPlannedMoveResize(_ el: AXUIElement, wid: WindowID, cur: Rect, target: Rect,
                                         plan: MovePlan, posChanged: Bool,
-                                        updateCycle: Bool, alreadyPrimed: Bool) {
+                                        updateCycle: Bool,
+                                        useRawAX: Bool = false) {
+        if useRawAX, let ch = rawChan(for: wid, el: el) {
+            let posStep: (Rect) -> Void = { r in
+                if RawAX.sendPos(ch, r.x, r.y, timeoutMs: 2) == 0 { return }
+                self.setPosition(el, r)
+            }
+            let sizeStep: (Rect) -> Void = { r in
+                if RawAX.sendSize(ch, r.width, r.height, timeoutMs: 2) == 0 { return }
+                self.timedSetSize(el, r)
+            }
+            if updateCycle, let nudge = AppWorker.primeNudgeRect(cur: cur, target: target) {
+                posStep(nudge)
+            }
+            switch plan {
+            case .via(let vx, let vy):
+                let via = Rect(x: vx, y: vy, width: cur.width, height: cur.height)
+                posStep(via)
+                sizeStep(target)
+                posStep(target)
+            case .moveThenSize:
+                if posChanged { posStep(target) }
+                sizeStep(target)
+            case .sizeThenMove:
+                sizeStep(target)
+                if posChanged { posStep(target) }
+            }
+            return
+        }
+        if updateCycle { _ = primeUpdateCycle(el, cur: cur, target: target) }
         switch plan {
         case .via(let vx, let vy):
             let via = Rect(x: vx, y: vy, width: cur.width, height: cur.height)
@@ -631,11 +744,9 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                                    target.x, target.y, target.width, target.height))
             }
         case .moveThenSize:
-            if updateCycle && !alreadyPrimed { primeUpdateCycle(el, cur: cur, target: target) }
             if posChanged { setPosition(el, target) }
             timedSetSize(el, target)
         case .sizeThenMove:
-            if updateCycle && !alreadyPrimed { primeUpdateCycle(el, cur: cur, target: target) }
             timedSetSize(el, target)
             if posChanged { setPosition(el, target) }
         }
@@ -744,16 +855,16 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         if !toRun.isEmpty {
             let isSDK26 = Workgroup.shared.sdkMajorVersion(for: pid) >= 26
             func applyBody() {
-                // Batch-level vblank headroom + UpdateCycle priming for SDK 26+ final resizes:
-                // wait out the tail of a refresh if the whole resize batch won't fit before vblank,
-                // and prime once before multi-window resizes so siblings commit on the same vblank.
-                var batchPrimed = false
+                // Batch-level vblank headroom for SDK 26+ resizes: wait out the tail of a refresh if
+                // the batch won't fit before vblank so writes land at a consistent post-vblank phase
+                // (`vbl + 2.0 ms` on 60 Hz; measured better ingest window than `vbl + 4.17 ms`).
+                // Each window primes its OWN UpdateCycle in `applyPlannedMoveResize` (never shared).
                 if isSDK26 {
                     var resizeCount = 0
+                    var hasPosResize = false
                     var hasSizeThenMove = false
-                    var primeCandidate: (wid: WindowID, el: AXUIElement, cur: Rect, target: Rect, startGen: Int, isVia: Bool)? = nil
                     var batchDispID: CGDirectDisplayID? = nil
-                    for (wid, rect, el, final, moveOnly, isPark, _, startGen) in toRun where final && !moveOnly && !isPark {
+                    for (wid, rect, _, final, moveOnly, isPark, _, _) in toRun where final && !moveOnly && !isPark {
                         let cur = lastApplied[wid] ?? SkyLight.bounds(wid).map {
                             Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height)
                         }
@@ -771,17 +882,13 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                         guard szChg else { continue }
                         resizeCount += 1
                         let posChg = abs(cur.x - rect.x) > 0.5 || abs(cur.y - rect.y) > 0.5
+                        if posChg { hasPosResize = true }
                         if let layout = AppWorker.displayLayout(for: rect) {
                             if batchDispID == nil { batchDispID = layout.id }
-                            if posChg {
-                                let p = MovePlan.make(from: cur, to: rect, on: layout.own, others: layout.others, allowOverhang: true)
-                                if case .sizeThenMove = p { hasSizeThenMove = true }
-                                if primeCandidate == nil {
-                                    let isVia: Bool
-                                    if case .via = p { isVia = true } else { isVia = false }
-                                    primeCandidate = (wid, el, cur, rect, startGen, isVia)
-                                }
-                            }
+                            let useDirect = layout.own.holds(rect)
+                            let p: MovePlan = useDirect ? .moveThenSize
+                                : MovePlan.make(from: cur, to: rect, on: layout.own, others: layout.others, allowOverhang: true)
+                            if !useDirect, case .sizeThenMove = p { hasSizeThenMove = true }
                         }
                     }
                     if resizeCount > 0, let dispID = batchDispID,
@@ -790,36 +897,92 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                         let perResizeMs = max(resizeCostMs > 0 ? resizeCostMs : 4.0, 3.0)
                         let estNS = UInt64(Double(resizeCount) * perResizeMs * 1e6) + UInt64(toRun.count) * 400_000
                         let maxFitNS = vbl.intervalNS &- 1_500_000
-                        // Golden-zone headroom for combined pos+size (live Ghostty sweep: 0/24 half-done
-                        // in [0.5..4.0 ms] for `.moveThenSize`, 0/8 at ~2.0 ms for `.sizeThenMove`).
-                        let phaseMinNeed: UInt64 = primeCandidate != nil
+                        let phaseMinNeed: UInt64 = hasPosResize
                             ? UInt64(Double(vbl.intervalNS) * (hasSizeThenMove ? 0.78 : 0.60))
                             : 0
                         let rawNeed = max(estNS &+ 1_500_000, phaseMinNeed)
                         let fallbackNeed = max(UInt64(1_500_000), min(maxFitNS, phaseMinNeed))
                         let needNS = (rawNeed <= maxFitNS) ? rawNeed : fallbackNeed
                         if vbl.remainingNS < needNS {
-                            let postVBLNS: UInt64 = hasSizeThenMove ? 1_800_000 : 1_500_000
+                            let postVBLNS: UInt64 = 2_000_000
                             let waitNS = vbl.remainingNS &+ postVBLNS
                             if waitNS > 100_000, waitNS <= vbl.intervalNS &+ 2_500_000 {
                                 SkyLight.sleepUntilUptimeNS(nowNS() &+ waitNS)
                             }
                         }
                     }
-                    if resizeCount >= 2, let cand = primeCandidate, !cand.isVia {
-                        runPriority()
+                }
+
+                let orderedRun = AppWorker.vacateOrdered(toRun, wid: { $0.0 }, target: { $0.1 },
+                                                         current: { lastApplied[$0] })
+
+                // Parallel raw send for `final: true` fast-resizer SDK 26+ resize groups only: sending
+                // A's primed pos+size and B's primed pos+size concurrently at one instant lets AppKit
+                // ingest them in one runloop turn (measured `halfVBL` 0.0% and `tornVBL` ~18–20% vs sync
+                // ~30%). Non-final (`final: false`) frames stay sequential per-window primed: parallel
+                // interleaved arrivals on non-final bursts had variable halfVBL (2.1–6.7%) in tests.
+                // Channels and nudges are precomputed on `queue`; threads touch ONLY thread-safe
+                // `RawAX.send*`. Prime failure marks bit 4 (skipping target sends) so sync prime replays
+                // before target pos+size on `queue`; all bookkeeping runs on `queue` after barrier.
+                var parallelDone = Set<WindowID>()
+                if isSDK26, resizeCostMs > 0, resizeCostMs < 12.0 {
+                    var group: [ParallelRawJob.Item] = []
+                    for (wid, rect, el, final, moveOnly, isPark, _, startGen) in orderedRun {
+                        guard final, !moveOnly, !isPark, elements[wid] != nil, (generation[wid] ?? 0) == startGen else { continue }
                         lock.lock()
-                        let stale = pending[cand.wid].map { !$0.moveOnly || $0.isPark } ?? false
+                        let superseded = pending[wid].map { !$0.moveOnly || $0.isPark } ?? false
                         lock.unlock()
-                        if !stale, elements[cand.wid] != nil, (generation[cand.wid] ?? 0) == cand.startGen,
-                           let nudged = primeUpdateCycle(cand.el, cur: cand.cur, target: cand.target) {
-                            lastApplied[cand.wid] = nudged
-                            batchPrimed = true
+                        if superseded { continue }
+                        guard let cur = lastApplied[wid] ?? SkyLight.bounds(wid).map({ Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }) else { continue }
+                        let sizeChanged = abs(cur.width - rect.width) > 0.5 || abs(cur.height - rect.height) > 0.5
+                        let posChanged = abs(cur.x - rect.x) > 0.5 || abs(cur.y - rect.y) > 0.5
+                        guard sizeChanged, posChanged else { continue }
+                        let srcDisp = AppWorker.displayInfo(for: cur), dstDisp = AppWorker.displayInfo(for: rect)
+                        if srcDisp != nil && dstDisp != nil && srcDisp!.index != dstDisp!.index { continue }
+                        guard let layout = AppWorker.displayLayout(for: rect), layout.own.holds(rect) else { continue }
+                        guard let ch = rawChan(for: wid, el: el) else { continue }
+                        group.append(ParallelRawJob.Item(wid: wid, el: el, rect: rect, cur: cur, nudge: AppWorker.primeNudgeRect(cur: cur, target: rect),
+                                                         ch: ch, final: final, startGen: startGen))
+                    }
+                    if group.count >= 2 {
+                        let job = ParallelRawJob(items: group)
+                        DispatchQueue.concurrentPerform(iterations: job.items.count) { idx in
+                            let it = job.items[idx]
+                            if let nudge = it.nudge, RawAX.sendPos(it.ch, nudge.x, nudge.y, timeoutMs: 2) != 0 {
+                                // Prime didn't queue (saturated port): NEVER send unprimed pos+size from
+                                // this thread — mark full sync-primed replay on `queue` (bit 4).
+                                job.status[idx] = 4
+                                return
+                            }
+                            let k1 = RawAX.sendPos(it.ch, it.rect.x, it.rect.y, timeoutMs: 2)
+                            let k2 = RawAX.sendSize(it.ch, it.rect.width, it.rect.height, timeoutMs: 2)
+                            job.status[idx] = (k1 != 0 ? 1 : 0) | (k2 != 0 ? 2 : 0)
+                        }
+                        for (i, it) in group.enumerated() {
+                            AppWorker.applyParallelFallback(job.status[i], prime: {
+                                _ = self.primeUpdateCycle(it.el, cur: it.cur, target: it.rect)
+                            }, pos: {
+                                self.setPosition(it.el, it.rect)
+                            }, size: {
+                                self.timedSetSize(it.el, it.rect)
+                            })
+                            parallelDone.insert(it.wid)
+                            guard elements[it.wid] != nil, (generation[it.wid] ?? 0) == it.startGen else { continue }
+                            lock.lock()
+                            let superseded = pending[it.wid].map { !$0.moveOnly || $0.isPark } ?? false
+                            lock.unlock()
+                            if superseded { continue }
+                            lastApplied[it.wid] = it.rect
+                            recentlyUnparkedAt[it.wid] = nowNS()
+                            let g = (generation[it.wid] ?? 0) + 1
+                            generation[it.wid] = g
+                            if it.final { finals.append((it.wid, it.rect, it.el, g, lastSeen[it.wid], false)); unverified.remove(it.wid) } else { unverified.insert(it.wid) }
                         }
                     }
                 }
 
-                for (wid, rect, el, final, moveOnly, isPark, _, startGen) in toRun {
+                for (wid, rect, el, final, moveOnly, isPark, _, startGen) in orderedRun {
+                    if parallelDone.contains(wid) { continue }
                     runPriority()
                     // Skip if urgent work mutated/removed `wid`, or if a newer resize/park superseded
                     // this frame in `pending` while we waited for vblank headroom.
@@ -830,6 +993,20 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     if superseded { continue }
                     let previous = lastApplied[wid]
                     if moveOnly {
+                        if !final, !isPark, let ch = rawChan(for: wid, el: el) {
+                            // Pure non-blocking send (timeout 0): when target's AX port is momentarily
+                            // saturated, skip this stale intermediate animation frame instead of queueing it.
+                            if RawAX.sendPos(ch, rect.x, rect.y, timeoutMs: 0) == 0 {
+                                lastApplied[wid] = Rect(x: rect.x, y: rect.y,
+                                                        width: previous?.width ?? rect.width,
+                                                        height: previous?.height ?? rect.height)
+                                let g = (generation[wid] ?? 0) + 1
+                                generation[wid] = g
+                                recentlyUnparkedAt[wid] = nowNS()
+                                unverified.insert(wid)
+                            }
+                            continue
+                        }
                         setPosition(el, rect)
                         lastApplied[wid] = Rect(x: rect.x, y: rect.y,
                                                 width: previous?.width ?? rect.width,
@@ -912,14 +1089,24 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                             setPosition(el, rect)
                         }
                     } else {
-                        let usesUpdateCycle = final && sizeChanged && posChanged && cur != nil && isSDK26
+                        // Per-window UpdateCycle prime applies to non-final combined resizes too
+                        // (`animate_resizes = false` up-front resize is `final: false` and was unprimed).
+                        let usesUpdateCycle = sizeChanged && posChanged && cur != nil && isSDK26
                         if let cur, let layout = AppWorker.displayLayout(for: rect) {
-                            let plan = MovePlan.make(from: cur, to: rect, on: layout.own, others: layout.others, allowOverhang: true)
+                            // With per-window UpdateCycle priming, target inside `own` lands atomically
+                            // via direct `.moveThenSize` — `.via` teleports the window for ~1 frame in
+                            // ~48% of refresh intervals even when `final: true` (measured on 27.3.1).
+                            let plan: MovePlan = (usesUpdateCycle && layout.own.holds(rect))
+                                ? .moveThenSize
+                                : MovePlan.make(from: cur, to: rect, on: layout.own, others: layout.others, allowOverhang: true)
+                            // Non-blocking back-to-back pos+size only coalesces atomically when the
+                            // app's `setSize` is fast (<12 ms): on 20 ms `setFrameSize` apps (`slow20`)
+                            // unblocked raw sends split pos+size (`31/72` half vs `2/72` with sync
+                            // `timedSetSize`), whereas per-window primed sync keeps `half` at 2/72.
+                            let allowRawResize = resizeCostMs > 0 && resizeCostMs < 12.0
                             applyPlannedMoveResize(el, wid: wid, cur: cur, target: rect, plan: plan,
                                                    posChanged: posChanged, updateCycle: usesUpdateCycle,
-                                                   alreadyPrimed: batchPrimed)
-                            if usesUpdateCycle { batchPrimed = true }
-                            else if case .via = plan { batchPrimed = true }
+                                                   useRawAX: allowRawResize)
                         } else {
                             let shrinking = cur.map { rect.width <= $0.width && rect.height <= $0.height } ?? false
                             let fitsHere = cur.map { AppWorker.fitsOnScreen(x: $0.x, y: $0.y, width: rect.width, height: rect.height) } ?? false
@@ -974,6 +1161,11 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         // if it isn't where asked (`settle`).
         let settled = finals
         queue.asyncAfter(deadline: .now() + 0.025) { [self] in
+            let badRawWids = rawChans.filter { RawAX.errorCount($0.value) >= 4 }.map(\.key)
+            for wid in badRawWids {
+                rawFailedWids.insert(wid)
+                dropRawChan(wid, clearFailure: false)
+            }
             var off: [(WindowID, Rect, AXUIElement, Int, Rect?, Rect)] = []
             for (wid, rect, el, g, before, crossed) in settled where generation[wid] == g {
                 // Fast path: WindowServer bounds (~12 µs, zero app IPC) confirm exact or cell-snapped landing.
@@ -1016,7 +1208,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                         if let layout = AppWorker.displayLayout(for: rect), !crossed {
                             let plan = MovePlan.make(from: actual, to: rect, on: layout.own, others: layout.others)
                             applyPlannedMoveResize(el, wid: wid, cur: actual, target: rect, plan: plan,
-                                                   posChanged: true, updateCycle: false, alreadyPrimed: true)
+                                                   posChanged: true, updateCycle: false)
                         } else if rect.width <= actual.width && rect.height <= actual.height {
                             setSize(el, rect)
                             setPosition(el, rect)
@@ -1084,7 +1276,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     if let layout = AppWorker.displayLayout(for: rect) {
                         let plan = MovePlan.make(from: actual, to: rect, on: layout.own, others: layout.others)
                         applyPlannedMoveResize(el, wid: wid, cur: actual, target: rect, plan: plan,
-                                               posChanged: true, updateCycle: false, alreadyPrimed: true)
+                                               posChanged: true, updateCycle: false)
                     } else if rect.width <= actual.width && rect.height <= actual.height {
                         setSize(el, rect)
                         setPosition(el, rect)
@@ -1172,7 +1364,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     if let layout = AppWorker.displayLayout(for: rect) {
                         let plan = MovePlan.make(from: now, to: rect, on: layout.own, others: layout.others)
                         applyPlannedMoveResize(el, wid: wid, cur: now, target: rect, plan: plan,
-                                               posChanged: true, updateCycle: false, alreadyPrimed: true)
+                                               posChanged: true, updateCycle: false)
                     } else if rect.width <= now.width && rect.height <= now.height {
                         setSize(el, rect)
                         setPosition(el, rect)
@@ -1503,6 +1695,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     func forget(_ wid: WindowID) {
         urgent { [self] in
             if let el = elements.removeValue(forKey: wid) { elementToWid[el] = nil }
+            dropRawChan(wid)
             lock.lock(); axElementsCache[wid] = nil; lock.unlock()
             lastApplied[wid] = nil
             snappedSize[wid] = nil
@@ -1935,5 +2128,33 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         var v: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success else { return nil }
         return (v as? NSNumber)?.boolValue
+    }
+}
+
+/// Scratch state for one parallel `RawAX` resize group: threads read immutable `items` and write
+/// only their own `status[i]` slot inside `concurrentPerform` (barrier before caller reads results).
+private final class ParallelRawJob: @unchecked Sendable {
+    struct Item {
+        let wid: WindowID
+        let el: AXUIElement
+        let rect: Rect
+        let cur: Rect
+        let nudge: Rect?
+        let ch: UnsafeMutableRawPointer
+        let final: Bool
+        let startGen: Int
+    }
+    let items: [Item]
+    let status: UnsafeMutablePointer<Int32>
+
+    init(items: [Item]) {
+        self.items = items
+        status = UnsafeMutablePointer<Int32>.allocate(capacity: max(1, items.count))
+        status.initialize(repeating: 0, count: max(1, items.count))
+    }
+
+    deinit {
+        status.deinitialize(count: max(1, items.count))
+        status.deallocate()
     }
 }

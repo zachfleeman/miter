@@ -1406,12 +1406,20 @@ extension WindowManager {
     /// across both checks on the same switch generation while responsive and settled, leaving busy/
     /// frozen apps and multi-monitor spill layouts untouched). Also updates dynamic cover heights.
     func checkParkedExposure(_ wids: [WindowID], attempt: Int = 1, gen: UInt64? = nil,
-                             firstBounds: [WindowID: CGRect] = [:]) {
+                             firstBounds: [WindowID: CGRect] = [:], settleRetries: Int = 0) {
         let checkGen = gen ?? parkCheckGen
         let delay = attempt == 1 ? 0.30 : 0.35
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
-            guard !self.screenUnreliable, nowNS() > self.settleUntil else { return }
+            guard !self.screenUnreliable else { return }
+            guard nowNS() > self.settleUntil else {
+                self.applyCovers(hideRemoved: self.coverClearGen == 0)
+                if settleRetries < 10 {
+                    self.checkParkedExposure(wids, attempt: attempt, gen: checkGen,
+                                             firstBounds: firstBounds, settleRetries: settleRetries + 1)
+                }
+                return
+            }
             let allDisplays = self.displays
             let checks: [(WindowID, pid_t, String, Display, CGPoint?, CGRect?)] = wids.compactMap { wid in
                 guard let m = self.windows[wid], !self.spaceHidden.contains(wid), !self.appHidden.contains(m.pid),
@@ -1447,8 +1455,16 @@ extension WindowManager {
                     for (did, h) in stripUpdates where h > (self.parkedStripHeight[did] ?? ParkingCovers.stripHeight) {
                         self.parkedStripHeight[did] = h
                     }
-                    guard !self.screenUnreliable, nowNS() > self.settleUntil else {
+                    guard !self.screenUnreliable else {
                         self.applyCovers(hideRemoved: self.coverClearGen == 0)
+                        return
+                    }
+                    guard nowNS() > self.settleUntil else {
+                        self.applyCovers(hideRemoved: self.coverClearGen == 0)
+                        if settleRetries < 10 {
+                            self.checkParkedExposure(wids, attempt: attempt, gen: checkGen,
+                                                     firstBounds: firstBounds, settleRetries: settleRetries + 1)
+                        }
                         return
                     }
                     let live = exposed.filter { item in

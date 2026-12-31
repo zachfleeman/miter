@@ -178,14 +178,14 @@ enum SkyLight {
         return RefreshTiming(priorVBLNS: priorNS, intervalNS: intervalNS)
     }
 
-    /// Optimal send phase offset after vblank (in nanoseconds) for a display's live refresh interval.
-    /// Empirically targets the ~7.0 ms pre-vblank sweet spot across refresh rates:
-    /// - 120 Hz (8.33 ms): `1.33 ms` (`2.6%` live / `0/160` in CLAUDE.md vs `9–18%` at `3.0–3.5 ms`)
-    /// - 100 Hz (10.0 ms): `3.00 ms` (`0/69` live Ghostty, `1/76` live helper vs `2.8–4.0%` at `0.5–2.0 ms`)
-    /// -  60 Hz (16.7 ms): `4.17 ms`; 144 Hz (6.94 ms): `1.00 ms`; 240 Hz (4.17 ms): `0.83 ms`.
+    /// Optimal send phase offset after vblank (in nanoseconds) for a display's live refresh interval:
+    /// - 120 Hz (8.33 ms): `1.33 ms`; 100 Hz (10.0 ms): `3.00 ms` (previously measured sweeps)
+    /// -  60 Hz (16.7 ms): `2.00 ms` (27.3.1 cross-app phase sweep: `4.17 ms` was worst with 31.9% tornVBL
+    ///   and 20.8% halfVBL vs 18.0% tornVBL at `vbl + 2 ms`, matching `AppWorker` golden ingest window).
+    /// - 144 Hz (6.94 ms): `1.00 ms`; 240 Hz (4.17 ms): `0.83 ms`.
     static func optimalSendPhaseNS(for intervalNS: UInt64) -> UInt64 {
         if intervalNS >= 13_000_000 {
-            return min(4_500_000, UInt64(Double(intervalNS) * 0.25))
+            return min(2_000_000, UInt64(Double(intervalNS) * 0.12))
         } else if intervalNS >= 9_000_000 {
             return intervalNS &- 7_000_000
         } else if intervalNS >= 6_500_000 {
@@ -530,5 +530,41 @@ final class NotifyState: @unchecked Sendable {
         guard token >= 0 else { return false }
         var state: UInt64 = 0
         return notify_get_state(token, &state) == 0 && state != 0
+    }
+}
+
+/// Non-blocking, reply-port-backed raw HIServices AX `SetAttributeValue` writes (`msgh_id` 860005).
+/// Speaks standard `MAKE_SEND_ONCE` MIG AX IPC asynchronously (caller never waits for replies), with
+/// runtime `LC_UUID` gating in `CMiterRuntime` so unsupported builds fall back to public AX calls.
+enum RawAX {
+    static let isSupported: Bool =
+        ProcessInfo.processInfo.environment["MITER_RAW_AX"] != "0" && miter_raw_ax_supported()
+
+    static func createChannel(for el: AXUIElement) -> UnsafeMutableRawPointer? {
+        guard isSupported else { return nil }
+        return miter_raw_ax_chan_create(Unmanaged.passUnretained(el).toOpaque())
+    }
+
+    static func destroyChannel(_ ch: UnsafeMutableRawPointer) {
+        miter_raw_ax_chan_destroy(ch)
+    }
+
+    static func matches(_ ch: UnsafeMutableRawPointer, el: AXUIElement) -> Bool {
+        miter_raw_ax_chan_matches(ch, Unmanaged.passUnretained(el).toOpaque())
+    }
+
+    /// Returns `mach_msg` return code (`0` = queued). `timeoutMs: 0` never blocks on a full AX queue.
+    static func sendPos(_ ch: UnsafeMutableRawPointer, _ x: Double, _ y: Double, timeoutMs: UInt32) -> Int32 {
+        Int32(miter_raw_ax_chan_send(ch, 0, x, y, timeoutMs))
+    }
+
+    static func sendSize(_ ch: UnsafeMutableRawPointer, _ w: Double, _ h: Double, timeoutMs: UInt32) -> Int32 {
+        Int32(miter_raw_ax_chan_send(ch, 1, w, h, timeoutMs))
+    }
+
+    static func errorCount(_ ch: UnsafeMutableRawPointer) -> Int {
+        var errs: Int32 = 0
+        miter_raw_ax_chan_poll(ch, nil, &errs, nil)
+        return Int(errs)
     }
 }
