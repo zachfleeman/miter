@@ -2037,6 +2037,11 @@ final class WindowManager {
     var lastSelfSize: [WindowID: (width: Double, height: Double)] = [:]
     var quickReturns: [WindowID: Int] = [:]
     var putBackPaused: [WindowID: UInt64] = [:]
+    var putBackBurst: [pid_t: (n: Int, at: UInt64)] = [:]
+    var putBackCooldownPID: [pid_t: UInt64] = [:]
+    /// Set when frontmost app focuses something Miter doesn't manage (Quick Look, dialog, nil focused
+    /// window): suppresses bright border without disturbing `focused` logical fallback for hotkeys.
+    var borderUntrackedFocus = false
     /// Last non-hotkey user keyDown or mouseUp (nanoseconds; no key data stored), so user-triggered
     /// app resizes (e.g. clicking between Zoom chats) aren't mistaken for an automated fight loop.
     var lastUserInputAt: UInt64 = 0
@@ -3061,19 +3066,28 @@ final class WindowManager {
     }
 
     func refreshFocus(pid: pid_t) {
-        workers[pid]?.readFocused { [weak self] wid, _ in self?.focusChanged(pid: pid, to: wid) }
+        // andFront: true — never apply a delayed `didActivate` focus read after another app took front.
+        workers[pid]?.readFocused(andFront: true) { [weak self] wid, front in
+            guard front else { return }
+            self?.focusChanged(pid: pid, to: wid)
+        }
     }
 
     /// The app in front says `wid` is its focused window.
     func focusChanged(pid: pid_t, to wid: WindowID?) {
-        guard let wid else { return }
-        // Focus moved to a window we don't know yet (a tab switch, a new tab): rescan the app
-        // unless `inspectCreated` is already adopting it.
+        guard let wid else {
+            if activeAppPID == pid { borderUntrackedFocus = true; updateBorder() }
+            return
+        }
+        // Focus moved to a window we don't manage (Quick Look, app dialog, sheet, tab not yet adopted):
+        // rescan if new, and never leave a bright border lit on a background window of another app.
         guard let m = windows[wid] else {
+            if activeAppPID == pid { borderUntrackedFocus = true; updateBorder() }
             if !inspectInFlight.contains(pid) { scheduleRescan(pid) }
             return
         }
         guard !isClosing(wid) else { return }
+        borderUntrackedFocus = false
         let now = nowNS()
         // Scratchpad window (`workspace == -1`): accept when visible; never call `switchWorkspace(to: -1)`.
         if m.workspace == WindowManager.scratchpad {

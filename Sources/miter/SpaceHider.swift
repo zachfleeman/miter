@@ -352,20 +352,37 @@ final class SpaceHider {
             if let onArrived { DispatchQueue.main.async { MainActor.assumeIsolated { onArrived([]) } } }
             return
         }
-        let stillHidden = wids.filter { w in
-            if privateSpaceOf[w] == space { return true }
-            if space == 0 { return false }
-            if pinnedFloat.contains(w) || scratchWindows.contains(w) || clipSpaces[w] != nil
-                || animSpaces[w] != nil || wsWindows[w] != nil { return false }
-            return SpaceHider.inSpace(cid, spacesFor, w, space)
+        var stillHidden: [CGWindowID] = []
+        var extraCheck: [CGWindowID] = []
+        for w in wids {
+            if privateSpaceOf[w] == space {
+                stillHidden.append(w)
+            } else if space != 0, !pinnedFloat.contains(w), !scratchWindows.contains(w), clipSpaces[w] == nil,
+                      animSpaces[w] == nil, wsWindows[w] == nil {
+                extraCheck.append(w)
+            }
         }
-        guard !stillHidden.isEmpty else {
+        if !stillHidden.isEmpty { move(stillHidden, to: target, isPrivateTarget: false) }
+        if !extraCheck.isEmpty {
+            // Physical membership check runs OFF main on serial txnQueue (queued after earlier moves
+            // and before any later hide on FIFO, so a newer hide still wins). Never run
+            // SLSCopySpacesForWindows on @MainActor here (measured up to 8.82 ms switch `flush` stall).
+            let hiddenSid = space, sFn = spacesFor, c = cid
+            txnQueue.async {
+                guard SpaceHider.failHides.load() == 0 else { return }
+                let stranded = extraCheck.filter { SpaceHider.inSpace(c, sFn, $0, hiddenSid) }
+                guard !stranded.isEmpty else { return }
+                stranded.withUnsafeBufferPointer { buf in
+                    if let base = buf.baseAddress { _ = miter_space_assign(base, UInt32(buf.count), target, 15, 0) }
+                }
+            }
+        }
+        guard !stillHidden.isEmpty || !extraCheck.isEmpty else {
             if let onArrived { DispatchQueue.main.async { MainActor.assumeIsolated { onArrived(Set(wids)) } } }
             return
         }
-        move(stillHidden, to: target, isPrivateTarget: false)
         guard let onArrived else { return }
-        let toCheck = stillHidden
+        let toCheck = wids
         let sFn = spacesFor, c = cid
         DispatchQueue.global(qos: .userInitiated).async {
             let deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &+ 60_000_000

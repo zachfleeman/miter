@@ -41,7 +41,8 @@ extension WindowManager {
             updateInactiveBorders()
             return
         }
-        guard let f = focused, borderShows(f), !NSApp.isActive else {
+        guard let f = focused, let fm = windows[f], borderShows(f), !NSApp.isActive,
+              activeAppPID == fm.pid, !borderUntrackedFocus else {
             cancelBorderGlide()
             borderDrawnAt = nil
             border.show(around: nil); followBorder(nil, around: nil); updateInactiveBorders(); return
@@ -235,6 +236,7 @@ extension WindowManager {
         if spaceRevealHold != nil && spaceRevealHold != target { spaceRevealHold = nil }
         let epoch = WindowManager.appSwitch.nextFocusEpoch()
         focused = target
+        borderUntrackedFocus = false
         // Dispatch focus BEFORE border glide/XPC so `_SLPSSetFrontProcessWithOptions` + `AXMain`
         // enter WindowServer ahead of `SLSWMBridgedWindow` ordering and border commits.
         if let m = windows[target] {
@@ -522,6 +524,11 @@ extension WindowManager {
         guard let m = windows[wid], !m.floating, isShowing(m), let rest = restingFrame(wid),
               abs(frame.x - rest.x) > 4 || abs(frame.y - rest.y) > 4
                 || abs(frame.width - rest.width) > 4 || abs(frame.height - rest.height) > 4 else { return false }
+        // Never yank a window back while the user still holds the mouse button (mid drag/resize).
+        guard NSEvent.pressedMouseButtons & 1 == 0 else { return false }
+        if let until = putBackCooldownPID[m.pid], now < until {
+            actualFrames[wid] = frame; updateBorder(); return false
+        }
         // Not where we last put it: the next write isn't skipped as done, whatever happens here.
         // (Zoom narrowed itself, was let be, and moved to another workspace at the same tile size
         // it got no write at all: 1669 px wide, the border around 2040, 2026-12-19.)
@@ -551,6 +558,24 @@ extension WindowManager {
             syncCompositorSpaces()
             log("  \(wid) \(name) keeps taking its window back from its tile (3 times within 1.2 s): left where it is for 30 s")
             actualFrames[wid] = frame; updateBorder()
+            return false
+        }
+        // Per-app burst backoff: tab promotion replaces `wid` mid-fight (e.g. Finder 16411 → 16413),
+        // resetting per-`wid` counters and size checks (660x400 ↔ 650x390) while Miter keeps yanking.
+        var burst = putBackBurst[m.pid] ?? (n: 0, at: now)
+        if now &- burst.at > 6_000_000_000 { burst = (n: 0, at: now) }
+        burst.n += 1
+        putBackBurst[m.pid] = burst
+        if burst.n >= 4 {
+            putBackCooldownPID[m.pid] = now + 20_000_000_000
+            putBackBurst[m.pid] = nil
+            putBackPaused[wid] = now + 20_000_000_000
+            if clippedTiles.contains(wid) {
+                clippedTiles.remove(wid)
+                SpaceHider.shared.unclip(CGWindowID(wid), to: homeSpace(m.display))
+            }
+            actualFrames[wid] = frame; updateBorder()
+            log("  \(name) put back \(burst.n)x in 6 s (keeps moving it): backing off put-backs for 20 s")
             return false
         }
         lastPutBack[wid] = now
