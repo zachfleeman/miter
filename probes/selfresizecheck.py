@@ -42,8 +42,10 @@ try:
 
     # The app widens A by itself, kept on screen: back in its tile within ~0.6 s.
     time.sleep(1.2)                                   # past the 1 s that guards Miter's own writes
+    mark = len(log())
     t0 = time.time(); open(cmd, "a").write("grow 0 400\n")
-    grew = wait(lambda: frame(a) != tile, 1)
+    # A ~110 ms grow+put-back fits between wmtool polls: also trust Miter's own detector line (as below).
+    grew = wait(lambda: frame(a) != tile or "left its tile by itself" in log()[mark:], 1)
     back = wait(lambda: frame(a) == tile, 2)
     took = time.time() - t0
     check("the app widens its tiled window: back in its tile, promptly", grew and back and took < 1.0, f"after {took:.2f} s; {frame(a)} (tile {tile})")
@@ -51,8 +53,9 @@ try:
 
     # Not focused: B is, and A's app widens A all the same (Miter hears of every tile's moves).
     daemon.ctl("focus", b); time.sleep(1.5)
+    mark = len(log())
     t0 = time.time(); open(cmd, "a").write("grow 0 400\n")
-    grew = wait(lambda: frame(a) != tile, 1)
+    grew = wait(lambda: frame(a) != tile or "left its tile by itself" in log()[mark:], 1)
     back = wait(lambda: frame(a) == tile, 2)
     took = time.time() - t0
     check("...and when it isn't the focused window", grew and back and took < 1.0, f"after {took:.2f} s; {frame(a)} (tile {tile})")

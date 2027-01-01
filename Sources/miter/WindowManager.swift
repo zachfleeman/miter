@@ -159,7 +159,7 @@ final class WindowManager {
     /// shield goes up at display sleep too (counted as locked, it could outlast a wake).
     static let lockShield = ["com.apple.sessionagent.shieldWindowIsShowing", "com.apple.sessionagent.screenIsLocked"].map(NotifyState.init)
     var mouseRejected: (wid: WindowID, at: UInt64)?
-    static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
+    static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri", "Screenshot"]
     let covers = ParkingCovers()
     var dragging = Set<WindowID>()
     lazy var border: Border? = makeBorder()
@@ -1998,6 +1998,7 @@ final class WindowManager {
                         // None went: the operation doesn't work here (an update?). Fall back for the rest of this run.
                         self.log("  hiding in a Space of ours isn't working: parking at corners for the rest of this run")
                         self.hidesInSpace = false
+                        self.config.hideApps = false   // fallback is corner parking, never NSRunningApplication.hide()
                         self.usesWorkspaceSpaces = false
                         self.clippedTiles.removeAll()
                         let stillHidden = Array(self.spaceHidden)

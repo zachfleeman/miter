@@ -134,6 +134,7 @@ daemon.TEST_SETTINGS["animate"] = "true"
 daemon.TEST_SETTINGS["animate_resizes"] = "true"
 daemon.TEST_SETTINGS["floating_on_top"] = "true"
 daemon.TEST_SETTINGS["clip_self_resizing"] = "true"
+daemon.TEST_SETTINGS["native_dim"] = "false"     # GPUDimSurface overlay test, not native window_brightness dim
 
 daemon.stop()
 assert daemon.start(LOG1), "daemon didn't start"
@@ -153,13 +154,13 @@ try:
     daemon.ctl("focus", a); time.sleep(0.4)
     daemon.wmtool("raise", apid, a); time.sleep(0.3)
     order = [w for w, _, _, _ in daemon.stack()]
-    if has_spaces:
+    if "floating_on_top=true" in dump():
         check("floating_on_top: F stays above focused+raised T & borders stay directly above each",
               b in order and a in order and order.index(b) < order.index(a) and wait(lambda: daemon.border_right(a), 2),
               f"order={[w for w in order if w in (a, b)]}; {daemon.border_of(a)}")
     else:
-        check("runtime fallback (bridged Spaces unavailable): floating_on_top disabled cleanly & border intact",
-              "floating_on_top=false" in dump() and "hiding: hiding off-workspace apps" in dump() and wait(lambda: daemon.border_right(a), 2),
+        check("floating_on_top disabled cleanly (off or unavailable): 0 pinned & border intact",
+              "floating_on_top=false" in dump() and "(0 pinned)" in dump() and wait(lambda: daemon.border_right(a), 2),
               next((l for l in dump().splitlines() if l.startswith("hiding")), ""))
 
     # 2. Live BorderFollower on floating move (self-glide + title-bar drag) & corner drag resizes (BR + TL)
