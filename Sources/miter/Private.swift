@@ -302,15 +302,19 @@ enum SkyLight {
         return true
     }
 
-    typealias RoutingRecordsFn = @convention(c) (Int32, CGPoint) -> Unmanaged<CFArray>?
-    private static let routingRecords = sym("SLSCopyWindowRoutingRecordsForScreenLocation", RoutingRecordsFn.self)
+    typealias HitTestWindowFn = @convention(c) (Int32, CGPoint) -> Unmanaged<AnyObject>?
+    private static let routingRecords = sym("SLSCopyWindowRoutingRecordsForScreenLocation", HitTestWindowFn.self)
 
-    /// WindowServer's true hit-test window ID stack under `point`, seeing right through click-through
-    /// overlays (~48–141 µs; call off-main or avoid hot-path loops due to occasional ms tails).
-    static func routingWindowIDs(at point: CGPoint) -> [CGWindowID]? {
+    /// WindowServer's click-through-aware hit-test target window ID at `point` (~37 µs measured).
+    /// Verified 27.3.1: `SLSCopyWindowRoutingRecordsForScreenLocation` returns a CFDictionary
+    /// `{"WindowID": <number>, "Routing Records": [...]}` (NOT a CFArray — casting to CFArray fails).
+    /// Excludes click-through overlays (returns the underlying window's `wid`) and returns the
+    /// overlay's own `wid` when that overlay receives mouse events at `point`.
+    static func hitTestWindowID(at point: CGPoint) -> CGWindowID? {
         guard let routingRecords, cid != 0,
-              let arr = routingRecords(cid, point)?.takeRetainedValue() as? [[String: Any]] else { return nil }
-        return arr.compactMap { ($0["WindowID"] as? NSNumber)?.uint32Value }
+              let obj = routingRecords(cid, point)?.takeRetainedValue(),
+              let dict = obj as? [String: Any] else { return nil }
+        return (dict["WindowID"] as? NSNumber)?.uint32Value
     }
 
     typealias SetBrightnessFn = @convention(c) (Int32, UnsafePointer<UInt32>, UnsafePointer<Float>, Int) -> Int32

@@ -451,6 +451,8 @@ extension WindowManager {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] else { return (nil, "no window list") }
         let cursorLevel = Int(CGWindowLevelForKey(.cursorWindow))
+        var routingChecked = false
+        var routingTarget: CGWindowID? = nil
         for w in list {
             guard let b = w[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: b as CFDictionary), rect.contains(p) else { continue }
@@ -459,11 +461,23 @@ extension WindowManager {
             let layer = w[kCGWindowLayer as String] as? Int ?? 0
             // The software cursor is a window too; it never takes clicks.
             if layer >= cursorLevel { continue }
-            // Notification Center/Siri banners sit in a full-screen click-through overlay.
-            if layer != 0, let owner = w[kCGWindowOwnerName as String] as? String,
-               WindowManager.screenWideOverlayOwners.contains(owner),
+            // Full-screen non-layer-0 overlays (Notification Center, Screenshot UI, etc.): skip ONLY when
+            // WindowServer's hit-test routing sends hits at `p` to a DIFFERENT window (overlay doesn't
+            // receive mouse events here). If the overlay IS the routing target (interactive capture or
+            // banner), don't skip it -> it blocks focus-follows-mouse below. Fallback on API failure.
+            if layer != 0,
                displays.contains(where: { rect.width >= $0.frame.width * 0.9 && rect.height >= $0.frame.height * 0.9 }) {
-                continue
+                let widNum = w[kCGWindowNumber as String] as? WindowID
+                if !routingChecked {
+                    routingChecked = true
+                    routingTarget = SkyLight.hitTestWindowID(at: p)
+                }
+                if let routed = routingTarget, let widNum {
+                    if routed != widNum { continue }   // overlay not receiving hits here -> skip it
+                } else if let owner = w[kCGWindowOwnerName as String] as? String,
+                          WindowManager.screenWideOverlayOwners.contains(owner) {
+                    continue
+                }
             }
             if let wid = w[kCGWindowNumber as String] as? WindowID,
                layer == 0 || (WindowManager.appLayers.contains(layer) && windows[wid] != nil) {

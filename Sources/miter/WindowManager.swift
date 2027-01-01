@@ -159,7 +159,7 @@ final class WindowManager {
     /// shield goes up at display sleep too (counted as locked, it could outlast a wake).
     static let lockShield = ["com.apple.sessionagent.shieldWindowIsShowing", "com.apple.sessionagent.screenIsLocked"].map(NotifyState.init)
     var mouseRejected: (wid: WindowID, at: UInt64)?
-    static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri", "Screenshot"]
+    static let screenWideOverlayOwners: Set<String> = ["Notification Center", "Siri"]
     let covers = ParkingCovers()
     var dragging = Set<WindowID>()
     lazy var border: Border? = makeBorder()
