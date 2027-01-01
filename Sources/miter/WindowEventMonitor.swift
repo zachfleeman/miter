@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Darwin
 
 /// Dedicated WindowServer lifecycle notification listener on its own SkyLight connection (`cid3`)
@@ -62,7 +63,7 @@ final class WindowEventMonitor: @unchecked Sendable {
     private var coalescedFastWids: Set<UInt32> = []
     private var coalescedRemovedWids: Set<UInt32> = []
     private var mappedWids: Set<UInt32> = []
-    private var _secureInputActive = false
+    private var _secureInputActive: Bool = IsSecureEventInputEnabled()
     private let coalesceQueue = DispatchQueue(label: "miter.window-events-coalesce", qos: .utility)
 
     /// True while macOS Secure Text Input is active (`752`/`753`), during which `CGEventTap` cannot see keys.
@@ -105,7 +106,10 @@ final class WindowEventMonitor: @unchecked Sendable {
             for ev: UInt32 in [1325, 1326, 804, 1329, 752, 753] {
                 _ = api.register(c, { ev, data, len, _ in WindowEventMonitor.shared.event(ev, data, len) }, ev, nil)
             }
-            os_unfair_lock_lock(&lock); cid3 = c; runLoop = rl; os_unfair_lock_unlock(&lock)
+            os_unfair_lock_lock(&lock)
+            _secureInputActive = IsSecureEventInputEnabled()   // re-seed after registration to close init gap
+            cid3 = c; runLoop = rl
+            os_unfair_lock_unlock(&lock)
             ready.signal()
             rerequest(api)
             CFRunLoopRun()

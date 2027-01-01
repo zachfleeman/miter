@@ -17,6 +17,8 @@ final class ParkingCovers {
     private var paintedGeom: [CGDirectDisplayID: String] = [:]  // geometry of last completed paint
     private var wantGeom: [CGDirectDisplayID: String] = [:]      // geometry currently placed on cover
     private var paintGen: [CGDirectDisplayID: UInt64] = [:]
+    private var paintingGeom: [CGDirectDisplayID: String] = [:]  // geometry currently painting off-main
+    private var cachedScale: [CGDirectDisplayID: CGFloat] = [:]  // last known backingScaleFactor per display
 
     nonisolated private static let imageCacheLock = NSLock()
     nonisolated(unsafe) private static var imageCache: [String: CGImage] = [:]
@@ -74,6 +76,8 @@ final class ParkingCovers {
                 paintedGeom[id] = nil
                 wantGeom[id] = nil
                 paintGen[id] = nil
+                paintingGeom[id] = nil
+                cachedScale[id] = nil
                 heights[id] = nil
             }
             return
@@ -120,6 +124,14 @@ final class ParkingCovers {
         } else {
             for (id, h) in normalized { lastParked[id] = h }
         }
+        // Repaint anything placed whose strip content hasn't landed yet (e.g. an earlier paint attempt
+        // hit a transient missing NSScreen during display hotplug), deduplicating in-flight paints.
+        for d in displays where normalized[d.id] != nil {
+            if painted[d.id] == nil || paintedGeom[d.id] != wantGeom[d.id] {
+                let h = heights[d.id] ?? Self.stripHeight
+                paintWallpaper(d, left: leftCorner(d), height: h)
+            }
+        }
         for (id, w) in covers where !displays.contains(where: { $0.id == id }) {
             w.orderOut(nil)
             covers[id] = nil
@@ -127,6 +139,8 @@ final class ParkingCovers {
             paintedGeom[id] = nil
             wantGeom[id] = nil
             paintGen[id] = nil
+            paintingGeom[id] = nil
+            cachedScale[id] = nil
             heights[id] = nil
         }
     }
@@ -151,8 +165,12 @@ final class ParkingCovers {
         if let screen = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.id
         }) {
-            wantGeom[d.id] = geomKey(d, left: left, height: height, scale: screen.backingScaleFactor)
+            cachedScale[d.id] = screen.backingScaleFactor
         }
+        // Always advance wantGeom on geometry change (using last-known scale if NSScreen transiently
+        // missing) so `show` never reveals stretched/stale strip contents at alpha 1.
+        let scale = cachedScale[d.id] ?? 2.0
+        wantGeom[d.id] = geomKey(d, left: left, height: height, scale: scale)
         // Paint immediately off `@MainActor` (zero main-thread stall); cover alpha rises on completion.
         paintWallpaper(d, left: left, height: height)
     }
@@ -160,16 +178,24 @@ final class ParkingCovers {
     private struct SendableScreen: @unchecked Sendable { let value: NSScreen }
 
     private func paintWallpaper(_ d: Display, left: Bool, height: Double) {
-        guard covers[d.id] != nil,
-              let screen = NSScreen.screens.first(where: {
-                  ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.id
-              }) else { return }
+        let id = d.id
+        guard covers[id] != nil else { paintingGeom[id] = nil; return }
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+        }) else {
+            // Transiently missing NSScreen: clear in-flight marker so `update` retries once it returns.
+            paintingGeom[id] = nil
+            return
+        }
+        cachedScale[id] = screen.backingScaleFactor
         let scale = screen.backingScaleFactor
         let strip = stripRect(d, left: left, height: height)
         let display = d.frame
-        let id = d.id
         let geom = geomKey(d, left: left, height: height, scale: scale)
         wantGeom[id] = geom
+        // Deduplicate identical in-flight paints while allowing re-paint once completed geom is stale.
+        if paintingGeom[id] == geom { return }
+        paintingGeom[id] = geom
         let previousKey = painted[id]
         let alreadyPaintedGeom = paintedGeom[id] == geom
         paintGen[id] = (paintGen[id] ?? 0) &+ 1
@@ -181,12 +207,16 @@ final class ParkingCovers {
             let wpOpts = NSWorkspace.shared.desktopImageOptions(for: box.value) ?? [:]
             let wpFill = (wpOpts[.fillColor] as? NSColor)?.usingColorSpace(.sRGB)?.cgColor
                 ?? CGColor(gray: 0.08, alpha: 1)
-            if ParkingCovers.usesDynamicWallpaperProvider() {
-                let key = "dynamic|\(geom)|\(wpFill)"
+            // Stable float components, never `CGColor` object description (which embeds an address).
+            let fillStr = (wpFill.components ?? []).map { String(format: "%.4f", Double($0)) }.joined(separator: ",")
+            if ParkingCovers.usesDynamicWallpaperProvider(forDisplayID: id) {
+                let key = "dynamic|\(geom)|\(fillStr)"
                 if previousKey == key && alreadyPaintedGeom {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            guard let self, self.paintGen[id] == gen, let cover = self.covers[id] else { return }
+                            guard let self, self.paintGen[id] == gen else { return }
+                            if self.paintingGeom[id] == geom { self.paintingGeom[id] = nil }
+                            guard let cover = self.covers[id] else { return }
                             if self.lastParked[id] != nil { cover.alphaValue = 1 }
                         }
                     }
@@ -194,7 +224,9 @@ final class ParkingCovers {
                 }
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, self.paintGen[id] == gen, let cover = self.covers[id] else { return }
+                        guard let self, self.paintGen[id] == gen else { return }
+                        if self.paintingGeom[id] == geom { self.paintingGeom[id] = nil }
+                        guard let cover = self.covers[id] else { return }
                         self.painted[id] = key
                         self.paintedGeom[id] = geom
                         cover.contentView?.layer?.contents = nil
@@ -208,7 +240,9 @@ final class ParkingCovers {
                 // Fall back to the wallpaper fill color rather than ever flashing pure black.
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, self.paintGen[id] == gen, let cover = self.covers[id] else { return }
+                        guard let self, self.paintGen[id] == gen else { return }
+                        if self.paintingGeom[id] == geom { self.paintingGeom[id] = nil }
+                        guard let cover = self.covers[id] else { return }
                         let key = "fill|\(geom)"
                         self.painted[id] = key
                         self.paintedGeom[id] = geom
@@ -228,7 +262,9 @@ final class ParkingCovers {
             if previousKey == key && alreadyPaintedGeom {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, self.paintGen[id] == gen, let cover = self.covers[id] else { return }
+                        guard let self, self.paintGen[id] == gen else { return }
+                        if self.paintingGeom[id] == geom { self.paintingGeom[id] = nil }
+                        guard let cover = self.covers[id] else { return }
                         if self.lastParked[id] != nil { cover.alphaValue = 1 }
                     }
                 }
@@ -237,7 +273,9 @@ final class ParkingCovers {
             let image = ParkingCovers.renderStrip(url: url, layout: layout, display: display, strip: strip, scale: scale)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.paintGen[id] == gen, let cover = self.covers[id] else { return }
+                    guard let self, self.paintGen[id] == gen else { return }
+                    if self.paintingGeom[id] == geom { self.paintingGeom[id] = nil }
+                    guard let cover = self.covers[id] else { return }
                     self.painted[id] = key
                     self.paintedGeom[id] = geom
                     cover.contentView?.layer?.contents = image
@@ -248,29 +286,48 @@ final class ParkingCovers {
         }
     }
 
-    /// Inspects `Index.plist` off-main for aerial/video/dynamic providers under `Desktop` entries.
-    /// On macOS 27.3.1 `AllSpacesAndDisplays` no longer has a `"Desktop"` key — per-Space/display
-    /// desktop configs live under `Spaces` / `Displays` / `SystemDefault` (`...Desktop.Content.Choices`).
-    nonisolated static func usesDynamicWallpaperProvider() -> Bool {
+    /// Inspects `Index.plist` off-main for THIS display's active aerial/video providers only.
+    /// Never scans other displays or `SystemDefault`/`AllSpacesAndDisplays` templates first (which
+    /// would paint solid fallback bars over a static wallpaper merely because `SystemDefault` uses aerials).
+    nonisolated static func usesDynamicWallpaperProvider(forDisplayID displayID: CGDirectDisplayID) -> Bool {
         let path = NSString(string: "~/Library/Application Support/com.apple.wallpaper/Store/Index.plist").expandingTildeInPath
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return false }
-        var providers: [String] = []
-        func collect(_ node: Any) {
-            guard let dict = node as? [String: Any] else { return }
-            for (k, v) in dict {
-                if k == "Desktop", let d = v as? [String: Any],
-                   let content = d["Content"] as? [String: Any],
-                   let choices = content["Choices"] as? [[String: Any]] {
-                    for c in choices {
-                        if let p = c["Provider"] as? String { providers.append(p.lowercased()) }
+        let uuid = CGDisplayCreateUUIDFromDisplayID(displayID).map { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String } ?? ""
+        return hasDynamicWallpaperProvider(root: root, displayUUID: uuid)
+    }
+
+    nonisolated static func hasDynamicWallpaperProvider(root: [String: Any], displayUUID uuid: String) -> Bool {
+        func providers(in node: Any?) -> [String] {
+            guard let node else { return [] }
+            var out: [String] = []
+            func walk(_ n: Any) {
+                if let dict = n as? [String: Any] {
+                    for (k, v) in dict {
+                        if k == "Provider", let p = v as? String { out.append(p.lowercased()) }
+                        else { walk(v) }
                     }
+                } else if let arr = n as? [Any] {
+                    for v in arr { walk(v) }
                 }
-                collect(v)
             }
+            walk(node)
+            return out
         }
-        collect(root)
-        return providers.contains { $0.contains("aerials") || $0.contains("video") || $0.contains("macintosh") }
+        func isDynamic(_ p: String) -> Bool {
+            p.contains("aerial") || p.contains("video") || p.contains("macintosh")
+        }
+        // `Index.plist` `Displays` is keyed by display UUID and holds `Desktop.Content.Choices` /
+        // `Idle...Choices`; `SystemDefault` and `AllSpacesAndDisplays` are templates. Only consult a
+        // template when this display has no user-specific entry with providers.
+        var userProviders: [String] = []
+        if !uuid.isEmpty, let displays = root["Displays"] as? [String: Any], let entry = displays[uuid] {
+            userProviders = providers(in: entry)
+        }
+        if !userProviders.isEmpty { return userProviders.contains(where: isDynamic) }
+        let fallback = providers(in: root["SystemDefault"])
+        if !fallback.isEmpty { return fallback.contains(where: isDynamic) }
+        return providers(in: root["AllSpacesAndDisplays"]).contains(where: isDynamic)
     }
 
     /// Render the wallpaper strip as macOS lays it out on `display`.

@@ -11,6 +11,16 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     let model = SettingsModel()
 
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive(_:)),
+                                               name: NSApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @objc private func appDidBecomeActive(_ note: Notification) {
+        if window?.isVisible == true { model.refreshSystemStatus() }
+    }
+
     func show(config: Config, pane: SettingsPane? = nil) {
         model.refresh(config)
         if let pane { model.pane = pane }
@@ -45,6 +55,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     var isOpen: Bool { window?.isVisible == true }
+    var windowNumber: Int? { window?.windowNumber }
 
     func close() { window?.performClose(nil) }
 
@@ -152,6 +163,9 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var macOSEdgeTiling = SystemShortcuts.macOSEdgeTilingEnabled
     @Published private(set) var screenshotsRemapped = SystemShortcuts.screenshotsRemapped
     @Published private(set) var hasScreenshotBackup = SystemShortcuts.hasScreenshotBackup
+    @Published private(set) var compositorAvailable = false
+    @Published private(set) var transformAvailable = false
+    @Published private(set) var floatSpaceAvailable = false
     @Published var pendingPreset: KeyPreset?
     @Published var error: String?
     @Published var pane: SettingsPane = .general { didSet { SettingsWindow.shared.paneChanged(pane) } }
@@ -257,6 +271,9 @@ final class SettingsModel: ObservableObject {
         if c.borderGlowRadius > 0.1 { lastBorderGlow = c.borderGlowRadius }
         if c.dimInactive > 0.005 { lastDimInactive = c.dimInactive }
         startAtLogin = Service.installed
+        compositorAvailable = SpaceHider.shared.compositorAvailable
+        transformAvailable = SpaceHider.shared.transformAvailable
+        floatSpaceAvailable = SpaceHider.shared.floatSpaceAvailable
         refreshSystemStatus()
     }
 
@@ -295,7 +312,8 @@ final class SettingsModel: ObservableObject {
     }
 
     /// Writes to the file and reloads now (sooner than the watcher).
-    func set(_ changes: [(section: String, key: String, value: TOMLEdit.Value)]) {
+    @discardableResult
+    func set(_ changes: [(section: String, key: String, value: TOMLEdit.Value)]) -> Bool {
         pending?.cancel(); pending = nil
         var all = changes
         if let dc = draftColors, !changes.contains(where: { $0.section == "settings.border" && $0.key == "active_colors" }) {
@@ -307,12 +325,15 @@ final class SettingsModel: ObservableObject {
         draftColors = nil; draftInactive = nil
         if ConfigFile.set(all, in: config.file) {
             error = nil
-            manager.run(.reload)
+            manager?.run(.reload)
+            return true
         } else {
             error = "Couldn't write \(config.file)"
+            return false
         }
     }
-    func set(_ section: String, _ key: String, _ value: TOMLEdit.Value) { set([(section, key, value)]) }
+    @discardableResult
+    func set(_ section: String, _ key: String, _ value: TOMLEdit.Value) -> Bool { set([(section, key, value)]) }
 
     /// Writes `[settings] native_dim` and removes any legacy `[settings.border] native_dim` so it can't shadow the setting.
     func setNativeDim(_ on: Bool) {
@@ -365,7 +386,8 @@ final class SettingsModel: ObservableObject {
     @Published var editingKey: KeyDraft?
 
     /// Saves a shortcut, replacing its old entry and any other for the same keys.
-    func saveKey(original: String?, combo: String, value: TOMLEdit.Value) {
+    @discardableResult
+    func saveKey(original: String?, combo: String, value: TOMLEdit.Value) -> Bool {
         let others = config.rawKeys.map(\.combo).filter {
             $0 != original && (original != nil || $0 != combo) && KeyCombo.same($0, combo)
         }
@@ -373,11 +395,15 @@ final class SettingsModel: ObservableObject {
             for o in others { text = TOMLEdit.remove(text, section: "keys", key: o) }
             text = TOMLEdit.rename(text, section: "keys", key: original ?? combo, to: combo, value: value)
         }
-        if ok { error = nil; manager.run(.reload) } else { error = "Couldn't write \(config.file)" }
+        if ok { error = nil; manager?.run(.reload) } else { error = "Couldn't write \(config.file)" }
+        return ok
     }
 
-    func deleteKey(_ combo: String) {
-        if ConfigFile.edit(config.file, { $0 = TOMLEdit.remove($0, section: "keys", key: combo) }) { manager.run(.reload) }
+    @discardableResult
+    func deleteKey(_ combo: String) -> Bool {
+        let ok = ConfigFile.edit(config.file, { $0 = TOMLEdit.remove($0, section: "keys", key: combo) })
+        if ok { error = nil; manager?.run(.reload) } else { error = "Couldn't write \(config.file)" }
+        return ok
     }
 
     func applyKeyPreset(_ preset: KeyPreset, adjustSystemShortcuts: Bool = false) {
@@ -390,7 +416,7 @@ final class SettingsModel: ObservableObject {
                     _ = SystemShortcuts.restoreScreenshots()
                 }
             }
-            manager.run(.reload)
+            manager?.run(.reload)
             refreshSystemStatus()
         } else {
             error = "Couldn't write \(config.file)"
@@ -398,22 +424,25 @@ final class SettingsModel: ObservableObject {
     }
 
     /// Rewrites app_rules, one rule per line, keeping unknown fields.
-    private func writeRules(_ rules: [[String: TOMLValue]]) {
+    @discardableResult
+    private func writeRules(_ rules: [[String: TOMLValue]]) -> Bool {
         let order = ["app_id", "app_name", "title_regex", "ax_role", "ax_subrole", "workspace", "floating", "focus"]
-        set("virtual_workspaces", "app_rules", .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: order) }, multiline: true))
+        return set("virtual_workspaces", "app_rules", .list(rules.map { TOMLEdit.Value(.table($0), keyOrder: order) }, multiline: true))
     }
 
-    func saveRule(_ d: RuleDraft) {
+    @discardableResult
+    func saveRule(_ d: RuleDraft) -> Bool {
         var rules = config.rawAppRules.compactMap(\.table)
         if let i = d.index, rules.indices.contains(i) { rules[i] = d.table } else { rules.append(d.table) }
-        writeRules(rules)
+        return writeRules(rules)
     }
 
-    func deleteRule(_ i: Int) {
+    @discardableResult
+    func deleteRule(_ i: Int) -> Bool {
         var rules = config.rawAppRules.compactMap(\.table)
-        guard rules.indices.contains(i) else { return }
+        guard rules.indices.contains(i) else { return false }
         rules.remove(at: i)
-        writeRules(rules)
+        return writeRules(rules)
     }
 
     nonisolated static func resolveWorkspaceIndex(_ v: TOMLValue?, names: [String]) -> Int? {
@@ -601,6 +630,8 @@ private struct GeneralPane: View {
                         Text("4 fingers").tag(4)
                         Text("5 fingers").tag(5)
                     }
+                    Text("macOS Mission Control also uses 3- and 4-finger swipes. If they overlap, choose 5 fingers or adjust Mission Control in System Settings → Trackpad.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -648,11 +679,14 @@ private struct AppearancePane: View {
                                         model.setColors(cs, soon: true)
                                     }),
                                     supportsOpacity: true).labelsHidden()
+                                .accessibilityLabel("Border color stop \(i + 1)")
                             }
                             Button { if let last = model.colors.last { model.setColors(model.colors + [last], soon: false) } } label: { Image(systemName: "plus") }
                                 .disabled(model.colors.count >= 4).buttonStyle(.borderless).help("Add a color stop")
+                                .accessibilityLabel("Add a color stop")
                             Button { model.setColors(Array(model.colors.dropLast()), soon: false) } label: { Image(systemName: "minus") }
                                 .disabled(model.colors.count <= 1).buttonStyle(.borderless).help("Remove the last color stop")
+                                .accessibilityLabel("Remove the last color stop")
                         }
                     }
                     NumberRow(label: "Gradient angle", value: c.borderAngle, range: 0...360, step: 15, unit: "°") {
@@ -676,6 +710,7 @@ private struct AppearancePane: View {
                         ColorPicker("", selection: Binding(get: { model.inactiveColors[0].swiftUI },
                                                            set: { model.setInactiveColors([HexColor($0)]) }),
                                     supportsOpacity: true).labelsHidden()
+                        .accessibilityLabel("Other windows' border color")
                     }
                     .disabled(!c.inactiveBorder)
                     LabeledContent("Presets") {
@@ -687,6 +722,8 @@ private struct AppearancePane: View {
                                         .overlay(Capsule().strokeBorder(.primary.opacity(model.colors == p.colors ? 0.8 : 0.15), lineWidth: 1.5))
                                 }
                                 .buttonStyle(.plain).help(p.name)
+                                .accessibilityLabel("Color preset \(p.name)")
+                                .accessibilityAddTraits(model.colors == p.colors ? [.isSelected] : [])
                             }
                         }
                     }
@@ -708,8 +745,8 @@ private struct AppearancePane: View {
                         model.set("settings", "dim_inactive", .number(v))
                     }
                     Toggle(isOn: Binding(get: { c.nativeDim }, set: { model.setNativeDim($0) })) {
-                        Text("Native WindowServer dimming")
-                        Text("Uses WindowServer per-window brightness with crash recovery instead of overlay windows.")
+                        Text("Built-in window dimming")
+                        Text("Dims unfocused windows directly instead of placing dark overlay windows over them.")
                     }
                 }
             }
@@ -751,10 +788,10 @@ private struct LayoutPane: View {
                         Text("Slide").tag("slide")
                     } label: {
                         Text("Workspace transition")
-                        if SpaceHider.shared.transformAvailable {
-                            Text("Any transition also enables per-workspace private Spaces (note: Chromium menus/popups expect Desktop Space 1).")
+                        if model.transformAvailable {
+                            Text("Also turns on a separate virtual space for each workspace.")
                         } else {
-                            Text("Requires private compositor Spaces (restricted on this macOS version); on macOS 26–27.2 it also enables per-workspace Spaces.")
+                            Text("Separate workspace spaces are unavailable on this Mac; transitions still animate windows.")
                         }
                     }
                     NumberRow(label: "Duration", value: c.animationDuration, range: 0.05...1.0, step: 0.01, unit: "s", decimals: 2) {
@@ -791,15 +828,15 @@ private struct LayoutPane: View {
                     .padding(.vertical, 4)
                     Toggle(isOn: model.bool("settings", "gpu_translations", \.gpuTranslations)) {
                         Text("GPU swap translations")
-                        Text("Hardware-composited equal-size swaps when private Spaces are available.")
+                        Text("Hardware-composited equal-size swaps when virtual space support is available.")
                     }
                     Toggle(isOn: model.bool("settings", "scratchpad_animation", \.scratchpadAnimation)) {
                         Text("Scratchpad slide animation")
-                        Text("Smooth GPU slide and fade for the scratchpad when private Spaces are available.")
+                        Text("Smooth GPU slide and fade for the scratchpad when virtual space support is available.")
                     }
                     Toggle(isOn: model.bool("settings", "close_animation", \.closeAnimation)) {
                         Text("Close pop-out animation")
-                        Text("Brief shrink and fade before closing a window (requires private Spaces).")
+                        Text("Brief shrink and fade before closing a window (requires virtual space support).")
                     }
                 }
                 .disabled(!c.animate)
@@ -815,8 +852,14 @@ private struct LayoutPane: View {
             Section {
                 Toggle(isOn: model.bool("settings", "floating_on_top", \.floatingOnTop)) {
                     Text("Keep floating windows on top")
-                    Text("Pins showing floating windows above tiles in a level-1 private Space.")
+                    if !model.floatSpaceAvailable {
+                        Text("Currently inactive on this Mac. Your setting is kept and applies where supported.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Keeps floating windows above tiled windows.")
+                    }
                 }
+                .disabled(!model.floatSpaceAvailable)
                 Toggle(isOn: model.bool("settings", "clip_self_resizing", \.clipSelfResizing)) {
                     Text("Clip self-resizing tiles")
                     Text("Hard-clips tiles that resize themselves to their exact tile bounds.")
@@ -824,8 +867,8 @@ private struct LayoutPane: View {
             } header: {
                 Text("Compositor Effects")
             } footer: {
-                if !SpaceHider.shared.compositorAvailable {
-                    Text("This macOS version restricts private compositor Spaces, so Space-based effects are saved to your config file and activate automatically on macOS versions that allow them.")
+                if !model.compositorAvailable {
+                    Text("Separate virtual spaces are unavailable on this Mac, so Space-based effects are saved to your config file and apply automatically on macOS versions that allow them.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -865,12 +908,16 @@ private struct WorkspacesPane: View {
                     Text("Applies only when private Spaces are unavailable or disabled. Off keeps off-workspace windows available in Zoom and screen-share pickers (apps that refuse to park cleanly still hide automatically).")
                 }
                 Toggle(isOn: model.bool("settings", "hide_in_space", \.hideInSpace)) {
-                    Text("Hide in a private compositor Space")
-                    Text("Takes effect when Miter restarts (macOS 26–27.2; falls back automatically when restricted by macOS).")
+                    Text("Hide in a separate virtual space")
+                    if model.compositorAvailable {
+                        Text("Takes effect when Miter restarts. Falls back automatically when unavailable.")
+                    } else {
+                        Text("Virtual space support is inactive on this Mac. Your setting is kept. Takes effect when Miter restarts.")
+                    }
                 }
                 Toggle(isOn: model.bool("settings", "workspace_spaces", \.workspaceSpaces)) {
-                    Text("Dedicated Space per workspace")
-                    Text("Opt-in: keeps each workspace in its own private Space (note: Chromium popups expect Desktop Space 1).")
+                    Text("Dedicated virtual space per workspace")
+                    Text("Opt-in: keeps each workspace in its own virtual space. Some apps (like Chromium) expect the main macOS Space for popups.")
                 }
             }
             Section {
@@ -904,12 +951,13 @@ private struct WorkspacesPane: View {
                             Image(systemName: "sidebar.left").help("Master and stack").tag(LayoutMode.master)
                         }
                         .pickerStyle(.segmented).labelsHidden().frame(width: 90)
+                        .accessibilityLabel("Workspace \(i + 1) layout")
                     }
                 }
             } header: {
                 Text("Names and starting layouts")
             } footer: {
-                Text("Names: app rules can refer to a workspace by its name (press Return to save). Layout: dwindle or master and stack; cycle_layout switches it while you work.")
+                Text("Names: app rules can refer to a workspace by its name (saves when you leave the field or press Return). Layout: dwindle or master and stack; cycle_layout switches it while you work.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -949,6 +997,23 @@ private struct KeysPane: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if model.activePreset == nil {
+                        HStack(spacing: 10) {
+                            Image(systemName: "circle.fill").font(.system(size: 8)).foregroundStyle(.secondary.opacity(0.45))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Custom").foregroundStyle(.primary)
+                                Text("Shortcuts differ from the built-in schemes (for example, individual customizations).").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("Current").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            } else if rows.isEmpty {
+                Section {
+                    Text("No shortcuts match “\(search)”.")
+                        .foregroundStyle(.secondary)
                 }
             }
             ForEach(KeyGroup.allCases, id: \.self) { group in
@@ -983,19 +1048,6 @@ private struct KeysPane: View {
         .formStyle(.grouped)
         .searchable(text: $search, placement: .toolbar, prompt: "Search shortcuts")
         .toolbar {
-            Menu {
-                ForEach(KeyPreset.allCases) { preset in
-                    Button {
-                        model.pendingPreset = preset
-                    } label: {
-                        Text(preset.title)
-                        Text(preset.subtitle)
-                    }
-                }
-            } label: {
-                Label("Presets", systemImage: "keyboard")
-            }
-            .help("Apply a shortcut scheme")
             Button { model.editingKey = KeyDraft(original: nil, value: nil) } label: { Label("Add Shortcut", systemImage: "plus") }
                 .help("Add a shortcut")
         }
@@ -1091,10 +1143,11 @@ private struct KeyEditor: View {
                 }
                 Section("Action") {
                     if let u = draft.unknown {
-                        Text("This shortcut's action isn't one Miter runs (\(describeAction(u))). Choosing an action here replaces it.")
+                        Text("This shortcut's action isn't one Miter recognizes (\(describeAction(u))). It is kept as-is unless you pick another action below.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                    Picker("Do", selection: Binding(get: { draft.action.name }, set: { newName in
+                    Picker("Do", selection: Binding(get: { draft.unknown != nil ? "" : draft.action.name }, set: { newName in
+                        guard !newName.isEmpty else { return }
                         draft.action.name = newName
                         draft.action.wrapAround = nil
                         if newName != "focus_display", !["left", "right", "up", "down"].contains(draft.action.direction) {
@@ -1102,6 +1155,9 @@ private struct KeyEditor: View {
                         }
                         draft.unknown = nil
                     })) {
+                        if draft.unknown != nil {
+                            Text("Keep current action").tag("")
+                        }
                         ForEach(KeyGroup.allCases, id: \.self) { g in
                             let actions = KeyAction.all.filter { KeyGroup(action: .string($0.name)) == g }
                             if !actions.isEmpty {
@@ -1110,18 +1166,23 @@ private struct KeyEditor: View {
                         }
                     }
                     ArgEditor(value: $draft.action, workspaceCount: model.config.workspaceCount)
+                        .disabled(draft.unknown != nil)
                 }
             }
             .formStyle(.grouped)
             HStack {
                 if let o = draft.original {
-                    Button("Delete Shortcut", role: .destructive) { model.deleteKey(o); model.editingKey = nil }
+                    Button("Delete Shortcut", role: .destructive) {
+                        if model.deleteKey(o) { model.editingKey = nil }
+                    }
                 }
                 Spacer()
                 Button("Cancel", role: .cancel) { model.editingKey = nil }.keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    model.saveKey(original: draft.original, combo: draft.combo, value: draft.action.toml)
-                    model.editingKey = nil
+                    let value = draft.unknown.map { TOMLEdit.Value($0) } ?? draft.action.toml
+                    if model.saveKey(original: draft.original, combo: draft.combo, value: value) {
+                        model.editingKey = nil
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(draft.combo.isEmpty || draft.unknown != nil && draft.original != nil && draft.combo == draft.original)
@@ -1272,16 +1333,28 @@ private struct ShortcutRecorder: View {
 
 private struct RulesPane: View {
     @ObservedObject var model: SettingsModel
+    @State private var search = ""
     private var editing: RuleDraft? {
         get { model.editingRule }
         nonmutating set { model.editingRule = newValue }
     }
 
     var body: some View {
+        // Keep each rule's original rawAppRules index so search never edits/deletes the wrong rule.
+        let indexed: [(i: Int, d: RuleDraft)] = model.config.rawAppRules.enumerated().map { (i: $0.offset, d: RuleDraft(index: $0.offset, $0.element.table ?? [:], names: model.config.workspaceNames)) }
+        let rows = indexed.filter { _, d in
+            search.isEmpty || d.displayName.localizedCaseInsensitiveContains(search)
+                || d.appID.localizedCaseInsensitiveContains(search)
+                || d.appName.localizedCaseInsensitiveContains(search)
+                || d.title.localizedCaseInsensitiveContains(search)
+        }
         Form {
             Section {
-                ForEach(Array(model.config.rawAppRules.enumerated()), id: \.offset) { i, rule in
-                    let d = RuleDraft(index: i, rule.table ?? [:], names: model.config.workspaceNames)
+                if rows.isEmpty {
+                    Text(search.isEmpty ? "No app rules yet. Click + to add one." : "No rules match “\(search)”.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(rows, id: \.i) { i, d in
                     Button { editing = d } label: {
                         HStack(spacing: 12) {
                             AppIcon(bundleID: d.appID, size: 28)
@@ -1306,22 +1379,25 @@ private struct RulesPane: View {
                     }
                 }
             } header: {
-                HStack {
-                    Text("\(model.config.rawAppRules.count) rules")
-                    Spacer()
-                    Button { editing = RuleDraft(index: nil, [:], names: model.config.workspaceNames) } label: { Label("Add Rule", systemImage: "plus") }
-                        .buttonStyle(.borderless)
-                }
+                let count = model.config.rawAppRules.count
+                Text(count == 1 ? "1 rule" : "\(count) rules")
             } footer: {
                 Text("A rule matches an app (and optionally a window title) and makes its windows float, or opens them on a workspace. Rules are written to app_rules in the config file.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+        .searchable(text: $search, placement: .toolbar, prompt: "Search rules")
+        .toolbar {
+            Button { editing = RuleDraft(index: nil, [:], names: model.config.workspaceNames) } label: {
+                Label("Add Rule", systemImage: "plus")
+            }
+            .help("Add an app rule")
+        }
         .sheet(item: $model.editingRule) { draft in
             RuleEditor(draft: draft, workspaceCount: model.config.workspaceCount, names: model.config.workspaceNames,
-                       onSave: { model.saveRule($0); editing = nil },
-                       onDelete: { if let i = $0.index { model.deleteRule(i) }; editing = nil },
+                       onSave: { if model.saveRule($0) { editing = nil } },
+                       onDelete: { if let i = $0.index { if model.deleteRule(i) { editing = nil } } else { editing = nil } },
                        onCancel: { editing = nil })
         }
     }
@@ -1524,7 +1600,7 @@ private struct FilePane: View {
                     Button("Open in Editor") { SettingsWindow.openInEditor(c.file) }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: c.file)]) }
                     Spacer()
-                    Button("Reload") { manager.run(.reload) }
+                    Button("Reload") { manager?.run(.reload) }
                 }
                 Toggle(isOn: model.bool("settings", "hot_reload", \.hotReload)) {
                     Text("Apply changes as soon as the file is saved")
@@ -1709,7 +1785,7 @@ private struct AboutPane: View {
                 }
                 HStack {
                     Button(copiedDiag ? "Diagnostics Copied" : "Copy Diagnostics") {
-                        copy(manager.doctor())
+                        copy(manager?.doctor() ?? "Miter is waiting for Accessibility permission.")
                         copiedDiag = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedDiag = false }
                     }
@@ -1965,10 +2041,12 @@ private struct NumberRow: View {
                     if !editing, let d = draft { draft = nil; if d != value { commit(d) } }
                 }
                 .frame(minWidth: 160, maxWidth: 240)
+                .accessibilityLabel(label)
                 Text(String(format: "%.\(decimals)f", shown) + (unit == "%" || unit == "°" ? unit : " " + unit))
                     .monospacedDigit().foregroundStyle(.secondary).frame(width: 58, alignment: .trailing)
                 Stepper("", value: Binding(get: { value }, set: { commit(min(max($0, range.lowerBound), range.upperBound)) }),
                         in: range, step: step).labelsHidden()
+                .accessibilityLabel(label)
             }
         }
     }
@@ -1979,19 +2057,26 @@ private struct NameField: View {
     let names: [String]
     let commit: ([String]) -> Void
     @State private var text = ""
+    @FocusState private var focused: Bool
 
     private var current: String { index < names.count ? names[index] : "" }
 
+    private func commitIfNeeded() {
+        guard text != current else { return }
+        var all = names
+        while all.count <= index { all.append("\(all.count + 1)") }
+        all[index] = text.isEmpty ? "\(index + 1)" : text
+        commit(all)
+    }
+
     var body: some View {
         TextField("", text: $text, prompt: Text("Workspace \(index + 1)"))
+            .focused($focused)
             .onAppear { text = current }
             .onChange(of: current) { text = $0 }
-            .onSubmit {
-                guard text != current else { return }
-                var all = names
-                while all.count <= index { all.append("\(all.count + 1)") }
-                all[index] = text.isEmpty ? "\(index + 1)" : text
-                commit(all)
-            }
+            .onChange(of: focused) { isFocused in if !isFocused { commitIfNeeded() } }
+            .onSubmit { commitIfNeeded() }
+            .onDisappear { commitIfNeeded() }
+            .accessibilityLabel("Workspace \(index + 1) name")
     }
 }

@@ -70,8 +70,8 @@ final class StatusBar: NSObject {
     private var replicantDelegate: ReplicantDelegate?
     private var last: State?
 
-    /// Right-click menu (left-click on a number switches to that workspace).
-    private var menu = NSMenu()
+    /// Right-click menu (built fresh on open so Secure Input and workspaces stay current).
+    private var replicantLabeled = Set<ObjectIdentifier>()
     private var tiling = false
     private var tilingSet = false
     /// Per-display rendered titles (keyed by display ID and display UUID); click segments computed lazily.
@@ -142,7 +142,9 @@ final class StatusBar: NSObject {
     // MARK: Click handling
 
     @objc private func clicked() {
-        guard let button = item.button, let e = NSApp.currentEvent else { return }
+        guard let button = item.button else { return }
+        // VoiceOver AXPress / non-mouse activations open the popup menu rather than hit-testing pixels.
+        guard let e = NSApp.currentEvent, e.type == .leftMouseUp || e.type == .rightMouseUp else { return popMenu() }
         let wantsMenu = e.type == .rightMouseUp || e.modifierFlags.contains(.control) || !tiling
         guard !wantsMenu, let win = button.window else { return popMenu() }
         let mouse = NSEvent.mouseLocation
@@ -153,7 +155,7 @@ final class StatusBar: NSObject {
             let group = clickDisplay.flatMap { renderedByDisplay[$0] } ?? fallbackRendered
             if let group, let ws = StatusBar.hitWorkspace(at: localX, width: button.bounds.width,
                                                           title: group.title, segments: segments(for: group.group)) {
-                manager.run(.switchWorkspaceOnDisplay(group.display, ws), from: "menu bar")
+                manager?.run(.switchWorkspaceOnDisplay(group.display, ws), from: "menu bar")
                 syncReplicantViews()
                 return
             }
@@ -162,7 +164,7 @@ final class StatusBar: NSObject {
         guard let state = last, let g = state.groups.first,
               let ws = StatusBar.hitWorkspace(at: localX, width: button.bounds.width,
                                               title: button.attributedTitle, segments: segments(for: g)) else { return popMenu() }
-        manager.run(.switchWorkspace(ws), from: "menu bar")
+        manager?.run(.switchWorkspace(ws), from: "menu bar")
     }
 
     /// The workspace whose number is at `x` in the button (nearest, within the gaps).
@@ -175,9 +177,71 @@ final class StatusBar: NSObject {
     }
 
     private func popMenu() {
-        item.menu = menu
+        let m = buildMenu()
+        item.menu = m
         item.button?.performClick(nil)
         item.menu = nil
+    }
+
+    private func buildMenu() -> NSMenu {
+        let m = NSMenu()
+        @discardableResult func add(_ title: String, _ sel: Selector, _ key: String = "") -> NSMenuItem {
+            let it = m.addItem(withTitle: title, action: sel, keyEquivalent: key)
+            if !key.isEmpty { it.keyEquivalentModifierMask = [.command] }
+            it.target = self
+            return it
+        }
+        if !tiling {
+            let why = m.addItem(withTitle: "Not tiling: Miter needs Accessibility permission", action: nil, keyEquivalent: "")
+            why.isEnabled = false
+            add("Open Accessibility Settings…", #selector(openAccessibility))
+            m.addItem(.separator())
+            add("Settings…", #selector(settings), ",")
+            add("About Miter", #selector(about))
+            m.addItem(.separator())
+            add("Quit Miter", #selector(quit))
+            return m
+        }
+
+        if WindowEventMonitor.shared.secureInputActive {
+            let sec = m.addItem(withTitle: "Secure Text Input is active — Miter hotkeys are paused", action: nil, keyEquivalent: "")
+            sec.isEnabled = false
+            m.addItem(.separator())
+        }
+
+        if let state = last ?? manager?.barState(), !state.groups.isEmpty {
+            let wsRoot = NSMenuItem(title: "Workspaces", action: nil, keyEquivalent: "")
+            let sub = NSMenu(title: "Workspaces")
+            for (gi, g) in state.groups.enumerated() {
+                if state.groups.count > 1 {
+                    if gi > 0 { sub.addItem(.separator()) }
+                    let hdr = sub.addItem(withTitle: g.name, action: nil, keyEquivalent: "")
+                    hdr.isEnabled = false
+                }
+                for ws in g.workspaces {
+                    let it = NSMenuItem(title: "\(ws + 1)", action: #selector(switchWorkspaceFromMenu(_:)), keyEquivalent: "")
+                    it.target = self
+                    it.tag = ws
+                    if state.perDisplay { it.representedObject = NSNumber(value: g.display) }
+                    it.state = ws == g.active ? .on : .off
+                    sub.addItem(it)
+                }
+            }
+            wsRoot.submenu = sub
+            m.addItem(wsRoot)
+            m.addItem(.separator())
+        }
+
+        add("Settings…", #selector(settings), ",")
+        add("About Miter", #selector(about))
+        add("Check for Updates…", #selector(checkUpdates))
+        m.addItem(.separator())
+        add("Open Config File", #selector(openConfig))
+        add("Reload Config", #selector(reload))
+        add("Retile", #selector(retile))
+        m.addItem(.separator())
+        add("Quit Miter", #selector(quit))
+        return m
     }
 
     /// Tiling: the workspace numbers and the full menu. Not tiling (waiting for or
@@ -186,21 +250,12 @@ final class StatusBar: NSObject {
         guard !tilingSet || on != tiling else { return }   // called again whenever an app's AX recovers
         tilingSet = true
         tiling = on
-        let menu = NSMenu()
         if on {
-            menu.addItem(withTitle: "Settings…", action: #selector(settings), keyEquivalent: ",").target = self
-            menu.addItem(withTitle: "About & Updates…", action: #selector(about), keyEquivalent: "").target = self
-            menu.addItem(withTitle: "Open Config File", action: #selector(openConfig), keyEquivalent: "").target = self
-            menu.addItem(withTitle: "Reload Config", action: #selector(reload), keyEquivalent: "").target = self
-            menu.addItem(withTitle: "Retile", action: #selector(retile), keyEquivalent: "").target = self
             item.button?.image = nil
             item.button?.imagePosition = .noImage
             last = nil
-            item.button?.toolTip = nil
+            item.button?.toolTip = "Miter workspaces"
         } else {
-            let why = menu.addItem(withTitle: "Not tiling: Miter needs Accessibility permission", action: nil, keyEquivalent: "")
-            why.isEnabled = false
-            menu.addItem(withTitle: "Open Accessibility Settings…", action: #selector(openAccessibility), keyEquivalent: "").target = self
             item.length = NSStatusItem.variableLength
             item.button?.image = StatusBar.glyph
             item.button?.imagePosition = .imageOnly
@@ -211,11 +266,17 @@ final class StatusBar: NSObject {
             fallbackRendered = nil
             syncReplicantViews()
         }
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Miter", action: #selector(quit), keyEquivalent: "").target = self
-        self.menu = menu
+        item.button?.setAccessibilityLabel("Miter")
         item.menu = nil
         if on, manager != nil { show(manager.barState()) }
+    }
+
+    func setSecureInputIndicator(_ on: Bool) {
+        if on {
+            item.button?.toolTip = "Secure Text Input is active — Miter hotkeys are paused"
+        } else if !tiling {
+            item.button?.toolTip = "Miter isn't tiling: it needs Accessibility permission"
+        }
     }
 
     private static let regularFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
@@ -305,7 +366,13 @@ final class StatusBar: NSObject {
 
         let title = state.groups.first.map(buildGroupTitle) ?? NSAttributedString()
         if let btn = item.button { applyTitle(title, to: btn) }
-        item.button?.toolTip = nil
+        let tip = state.groups.first.map { g in g.name + ": " + g.workspaces.map { "\($0 + 1)" }.joined(separator: " ") } ?? "Miter workspaces"
+        let fullTip = WindowEventMonitor.shared.secureInputActive
+            ? "Secure Text Input is active — Miter hotkeys are paused" : tip
+        if item.button?.toolTip != fullTip {
+            item.button?.toolTip = fullTip
+            item.button?.setAccessibilityValue(tip)
+        }
         syncReplicantViews()
     }
 
@@ -326,6 +393,8 @@ final class StatusBar: NSObject {
                 btn.image = StatusBar.glyph
                 btn.imagePosition = .imageOnly
                 btn.attributedTitle = NSAttributedString()
+                btn.toolTip = "Miter isn't tiling: it needs Accessibility permission"
+                btn.setAccessibilityLabel("Miter")
             }
             return
         }
@@ -336,12 +405,18 @@ final class StatusBar: NSObject {
             if let g = mainGroup, let btn = item.button {
                 applyTitle(g.title, to: btn)
                 btn.toolTip = g.toolTip
+                btn.setAccessibilityValue(g.toolTip)
             }
             for rep in StatusBar.replicants(of: item) {
                 guard let btn = StatusBar.replicantButton(of: rep) else { continue }
                 let uuid = StatusBar.displayUUID(of: rep)
                 if let g = (uuid.flatMap { renderedByUUID[$0] }) ?? fallbackRendered {
                     applyTitle(g.title, to: btn)
+                    if btn.toolTip != g.toolTip { btn.toolTip = g.toolTip; btn.setAccessibilityValue(g.toolTip) }
+                    if !replicantLabeled.contains(ObjectIdentifier(btn)) {
+                        btn.setAccessibilityLabel("Miter workspaces")
+                        replicantLabeled.insert(ObjectIdentifier(btn))
+                    }
                 }
             }
             return
@@ -351,6 +426,14 @@ final class StatusBar: NSObject {
         for rep in StatusBar.replicants(of: item) {
             guard let btn = StatusBar.replicantButton(of: rep) else { continue }
             applyTitle(shared, to: btn)
+            if btn.toolTip != item.button?.toolTip {
+                btn.toolTip = item.button?.toolTip
+                if let tip = item.button?.toolTip { btn.setAccessibilityValue(tip) }
+            }
+            if !replicantLabeled.contains(ObjectIdentifier(btn)) {
+                btn.setAccessibilityLabel("Miter workspaces")
+                replicantLabeled.insert(ObjectIdentifier(btn))
+            }
         }
     }
 
@@ -371,14 +454,32 @@ final class StatusBar: NSObject {
         return img
     }()
 
-    @objc private func reload() { manager.run(.reload) }
-    @objc private func settings() { manager.run(.openSettings) }
+    @objc private func reload() { manager?.run(.reload) }
+    @objc private func settings() {
+        if let m = manager { m.run(.openSettings) }
+        else { SettingsWindow.shared.show(config: Config.load(fallbackMod: .maskAlternate), pane: .general) }
+    }
     @objc private func about() {
-        SettingsWindow.shared.show(config: manager.config, pane: .about)
+        SettingsWindow.shared.show(config: manager?.config ?? Config.load(fallbackMod: .maskAlternate), pane: .about)
+    }
+    @objc private func checkUpdates() {
+        SettingsWindow.shared.show(config: manager?.config ?? Config.load(fallbackMod: .maskAlternate), pane: .about)
         SettingsWindow.shared.model.checkForUpdates()
     }
-    @objc private func openConfig() { SettingsWindow.openInEditor(manager.config.file) }
-    @objc private func retile() { manager.run(.retile) }
+    @objc private func openConfig() {
+        SettingsWindow.openInEditor(manager?.config.file ?? Config.defaultPath)
+    }
+    @objc private func retile() { manager?.run(.retile) }
+
+    @objc private func switchWorkspaceFromMenu(_ sender: NSMenuItem) {
+        guard let m = manager else { return }
+        if let d = sender.representedObject as? NSNumber {
+            m.run(.switchWorkspaceOnDisplay(d.uint32Value, sender.tag), from: "menu bar")
+        } else {
+            m.run(.switchWorkspace(sender.tag), from: "menu bar")
+        }
+        syncReplicantViews()
+    }
 
     /// For `dump`: what the menu bar shows (and clickable coordinates on the active display).
     var summary: String {

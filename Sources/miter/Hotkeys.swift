@@ -187,6 +187,11 @@ final class Hotkeys {
         return "key delivery to the tap: hardware \(stats(hw)); posted \(stats(posted))"
     }
 
+    /// Clears cached modifier bits when Secure Text Input may have swallowed `.flagsChanged` releases.
+    func clearModifierFlags() {
+        Hotkeys.state.withLock { $0.lastFlags = 0 }
+    }
+
     fileprivate nonisolated static func handleKeyOffMain(_ type: CGEventType, _ event: CGEvent, ctx: KeyTapContext) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = ctx.tap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -202,14 +207,14 @@ final class Hotkeys {
                 guard s.hasPrewarmTargets, mods != 0, (mods & ~prev) != 0,
                       !(s.paused && s.appActive), s.prewarmMods.contains(mods) else { return false }
                 let now = nowNS()
-                guard now &- s.lastPrewarmAt >= 300_000_000 else { return false }
+                guard now &- s.lastPrewarmAt >= 400_000_000 else { return false }
                 s.lastPrewarmAt = now
                 return true
             }
             if shouldPrewarm {
-                Workgroup.shared.beginBurst(deadlineMs: 4.0, tailMs: 80.0)
+                // Workgroup burst starts inside prewarmHiddenWorkers only when non-warm targets exist.
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { manager.prewarmHiddenWorkers() }
+                    MainActor.assumeIsolated { if manager != nil { manager.prewarmHiddenWorkers() } }
                 }
             }
             return false

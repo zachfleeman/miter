@@ -28,6 +28,7 @@ struct FastMoveSyncState: Sendable {
     let shown: Rect
     let spring: SpringRect?
     let lastStepNS: UInt64
+    var landed: Bool = false
 }
 
 /// Real-Time (`THREAD_TIME_CONSTRAINT_POLICY` + `mach_wait_until`) display-synced animation clock.
@@ -238,6 +239,7 @@ final class DisplayLinkTicker: NSObject {
                     // later tracks would skip their final RT step and main would rewind to `preSnap`).
                     var stepped = fastTracks
                     var anyLanded = false
+                    var landedIDs = Set<WindowID>()
                     var byWorker: [pid_t: (AppWorker, [(WindowID, Rect)])] = [:]
 
                     for i in stepped.indices {
@@ -263,12 +265,14 @@ final class DisplayLinkTicker: NSObject {
                         let toSubmit: Rect?
                         if done {
                             anyLanded = true
+                            landedIDs.insert(tr.wid)
                             tr.shown = tr.to
                             toSubmit = tr.to
                         } else if !cfg.overshooting {
                             let q = Rect.quantizeMoveOnly(raw: cur, shown: tr.shown, target: tr.to)
                             if q.done {
                                 anyLanded = true
+                                landedIDs.insert(tr.wid)
                                 tr.shown = tr.to
                                 toSubmit = tr.to
                             } else if q.rect != tr.shown {
@@ -286,7 +290,8 @@ final class DisplayLinkTicker: NSObject {
                                 toSubmit = nil
                             }
                         }
-                        if let r = toSubmit {
+                        // Landed tracks are submitted once as `final: true` by `onFastLandedSync` on main.
+                        if let r = toSubmit, !landedIDs.contains(tr.wid) {
                             var entry = byWorker[tr.pid] ?? (tr.worker, [])
                             entry.1.append((tr.wid, r))
                             byWorker[tr.pid] = entry
@@ -295,7 +300,8 @@ final class DisplayLinkTicker: NSObject {
                     }
 
                     let postSnap = stepped.map {
-                        FastMoveSyncState(wid: $0.wid, shown: $0.shown, spring: $0.spring, lastStepNS: $0.lastStepNS)
+                        FastMoveSyncState(wid: $0.wid, shown: $0.shown, spring: $0.spring, lastStepNS: $0.lastStepNS,
+                                          landed: landedIDs.contains($0.wid))
                     }
                     // Submit while still holding `cond` so a racing `takeFastTracks()` + park
                     // on `@MainActor` can never be overwritten by this step.
@@ -420,20 +426,19 @@ final class DisplayLinkTicker: NSObject {
             }
         }
         lastPresentNS = initialPresentNS ?? 0
-        boundDisplayID = resolvedID
+        let targetScreen = DisplayLinkTicker.screen(for: resolvedID)
+        // Bind to the live screen actually resolved (an unplugged `resolvedID` must not stick).
+        boundDisplayID = (targetScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? resolvedID
 
         // Attach `CADisplayLink` so ProMotion promotes cleanly to native Hz while animating.
-        if #available(macOS 14.0, *), let screen = DisplayLinkTicker.screen(for: resolvedID) {
+        if #available(macOS 14.0, *), let screen = targetScreen {
             let p = Proxy(self)
             let dl = screen.displayLink(target: p, selector: #selector(Proxy.tick(_:)))
-            dl.preferredFrameRateRange = DisplayLinkTicker.frameRateRange(for: resolvedID)
+            dl.preferredFrameRateRange = DisplayLinkTicker.frameRateRange(for: boundDisplayID)
             dl.add(to: .main, forMode: .common)
             proxy = p
             linkObj = dl
             boundMaxFPS = Double(max(60, screen.maximumFramesPerSecond))
-            if boundDisplayID == nil {
-                boundDisplayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-            }
         }
 
         // Prefer our dedicated Real-Time (`THREAD_TIME_CONSTRAINT_POLICY` + `mach_wait_until`) pacer

@@ -42,13 +42,41 @@ static dispatch_queue_t gSBCBQueue = nil;
 static void *gSBQueueKey = (void *)&gSBQueueKey;
 
 static Class gWmxpcCls = Nil, gBSConnCls = Nil, gSnapCls = Nil, gTxCls = Nil, gActCls = Nil, gInfoCls = Nil;
-static int gSBClassState = 0;   // 0 = unprobed, 1 = all classes/selectors verified, -1 = unavailable
 static id gBSConn = nil;
 static id gBSProxy = nil;
 static MiterSpaceCBTarget *gCBTarget = nil;
 static NSMutableSet<NSNumber *> *gRegisteredWids = nil;
 static os_unfair_lock gSBStateLock = OS_UNFAIR_LOCK_INIT;
 static _Atomic bool gSBInvalidated = false;
+static _Atomic uint64_t gSBConnGen = 0;
+
+// Typed init-family declarations so ARC emits ObjCMessageExpr (+1 init convention) instead of
+// casted objc_msgSend C calls, which mis-balance ARC's temporary `alloc` release when `init` replaces/returns nil.
+@interface NSObject (MiterSpaceBridgeInits)
+- (id)initWithWindowIdentifier:(id)windowIdentifier;
+- (id)initLifecycleActionWithType:(int64_t)type properties:(id)properties fences:(id)fences;
+- (id)initWithWindowID:(id)windowID spaces:(id)spaces removingFromSpacesMatching:(unsigned int)mask;
+- (id)initWithAssignToSpacesActionInfo:(id)info fences:(id)fences;
+@end
+
+static void sb_safe_invalidate(id conn) {
+    if (!conn) return;
+    @try { [(id)conn invalidate]; } @catch (__unused NSException *e) {}
+}
+
+static void sb_mark_invalidated_for_gen(uint64_t gen) {
+    os_unfair_lock_lock(&gSBStateLock);
+    if (gen == atomic_load_explicit(&gSBConnGen, memory_order_acquire)) {
+        atomic_store(&gSBInvalidated, true);
+    }
+    os_unfair_lock_unlock(&gSBStateLock);
+}
+
+static void sb_invalidate_current_connection(void) {
+    os_unfair_lock_lock(&gSBStateLock);
+    atomic_store(&gSBInvalidated, true);
+    os_unfair_lock_unlock(&gSBStateLock);
+}
 
 typedef int (*SLSMainConnFn)(void);
 typedef CFArrayRef (*SLSCopySpacesForWindowsFn)(int, int, CFArrayRef);
@@ -77,31 +105,29 @@ static void sb_run_on_bridge_sync(void (^work)(void)) {
 }
 
 static bool sb_classes_present(void) {
-    // Only set gSBClassState after ALL required classes and selectors pass so a partial lookup
-    // failure never turns into a later false "available" from one non-nil cached Class.
-    if (gSBClassState != 0) return gSBClassState == 1;
-    dlopen("/System/Library/PrivateFrameworks/WindowManagement.framework/WindowManagement", RTLD_NOW);
-    dlopen("/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard", RTLD_NOW);
-    gWmxpcCls = NSClassFromString(@"WMXPCInterface");
-    gBSConnCls = NSClassFromString(@"BSServiceConnection");
-    gSnapCls = NSClassFromString(@"WMWindowPropertySnapshot");
-    gTxCls = NSClassFromString(@"WMXPCWindowTransaction");
-    gActCls = NSClassFromString(@"WMXPCWindowTransactionAction");
-    gInfoCls = NSClassFromString(@"_WMAssignToSpacesActionInfo");
-    bool ok = gWmxpcCls && gBSConnCls && gSnapCls && gTxCls && gActCls && gInfoCls
-        && [gWmxpcCls respondsToSelector:@selector(appServiceEndpoint)]
-        && [gWmxpcCls respondsToSelector:@selector(serviceInterface)]
-        && [gBSConnCls respondsToSelector:@selector(connectionWithEndpoint:)];
-    gSBClassState = ok ? 1 : -1;
+    // Immutable once cached: classes never disappear at runtime, and this must never hop to
+    // gSBBridgeQ (main-actor callers read `available` on hot paths).
+    static dispatch_once_t once;
+    static BOOL ok = NO;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/PrivateFrameworks/WindowManagement.framework/WindowManagement", RTLD_NOW);
+        dlopen("/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard", RTLD_NOW);
+        gWmxpcCls = NSClassFromString(@"WMXPCInterface");
+        gBSConnCls = NSClassFromString(@"BSServiceConnection");
+        gSnapCls = NSClassFromString(@"WMWindowPropertySnapshot");
+        gTxCls = NSClassFromString(@"WMXPCWindowTransaction");
+        gActCls = NSClassFromString(@"WMXPCWindowTransactionAction");
+        gInfoCls = NSClassFromString(@"_WMAssignToSpacesActionInfo");
+        ok = gWmxpcCls && gBSConnCls && gSnapCls && gTxCls && gActCls && gInfoCls
+            && [gWmxpcCls respondsToSelector:@selector(appServiceEndpoint)]
+            && [gWmxpcCls respondsToSelector:@selector(serviceInterface)]
+            && [gBSConnCls respondsToSelector:@selector(connectionWithEndpoint:)];
+    });
     return ok;
 }
 
 bool miter_space_bridge_available(void) {
-    __block BOOL ok = NO;
-    sb_run_on_bridge_sync(^{
-        @try { ok = sb_classes_present(); } @catch (__unused NSException *e) { ok = NO; }
-    });
-    return ok;
+    @try { return sb_classes_present(); } @catch (__unused NSException *e) { return false; }
 }
 
 @interface SBSemBox : NSObject
@@ -113,8 +139,11 @@ bool miter_space_bridge_available(void) {
 @end
 
 static int sb_send_actions(NSArray *acts) {
-    if (!gBSProxy) return -1;
-    id txn = [[gTxCls alloc] init];
+    os_unfair_lock_lock(&gSBStateLock);
+    id proxy = gBSProxy;
+    os_unfair_lock_unlock(&gSBStateLock);
+    if (!proxy) return -3;
+    id txn = [(id)[gTxCls alloc] init];
     ((void (*)(id, SEL, id))objc_msgSend)(txn, @selector(setActions:), acts);
     SBSemBox *box = [SBSemBox new];
     box.sem = dispatch_semaphore_create(0);
@@ -124,31 +153,29 @@ static int sb_send_actions(NSArray *acts) {
         dispatch_semaphore_signal(box.sem);
     };
     @try {
-        ((void (*)(id, SEL, id, id))objc_msgSend)(gBSProxy, @selector(handleXPCWindowTransaction:completionHandler:), txn, cb);
+        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, @selector(handleXPCWindowTransaction:completionHandler:), txn, cb);
     } @catch (__unused NSException *e) {
         return -3;
     }
-    dispatch_semaphore_wait(box.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)));
-    if (!box.done) return -4;
+    // Successful semaphore wait synchronizes-with callback writes; on timeout never touch box flags.
+    if (dispatch_semaphore_wait(box.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC))) != 0) return -4;
     return box.hasErr ? -5 : 0;
 }
 
 static id sb_build_life_action(uint32_t wid) {
     NSString *key = [NSString stringWithFormat:@"miter.space.wid.%u", wid];
-    id snap = ((id (*)(id, SEL, id))objc_msgSend)([gSnapCls alloc], @selector(initWithWindowIdentifier:), key);
+    id snap = [(id)[gSnapCls alloc] initWithWindowIdentifier:key];
     ((void (*)(id, SEL, uint32_t))objc_msgSend)(snap, @selector(setCGWindowID:), wid);
     ((void (*)(id, SEL, uint64_t))objc_msgSend)(snap, @selector(setValidProperties:), (uint64_t)0x40);
-    return ((id (*)(id, SEL, int64_t, id, id))objc_msgSend)([gActCls alloc], @selector(initLifecycleActionWithType:properties:fences:), (int64_t)2, snap, nil);
+    return [(id)[gActCls alloc] initLifecycleActionWithType:(int64_t)2 properties:snap fences:nil];
 }
 
 static id sb_build_assign_action(uint32_t wid, uint64_t targetSid, uint32_t mask) {
     NSString *key = [NSString stringWithFormat:@"miter.space.wid.%u", wid];
     NSMutableSet<NSNumber *> *ss = [NSMutableSet set];
     if (targetSid != 0) [ss addObject:[NSNumber numberWithUnsignedLongLong:targetSid]];
-    id info = ((id (*)(id, SEL, id, id, unsigned int))objc_msgSend)([gInfoCls alloc],
-        @selector(initWithWindowID:spaces:removingFromSpacesMatching:), key, ss, mask);
-    return ((id (*)(id, SEL, id, id))objc_msgSend)([gActCls alloc],
-        @selector(initWithAssignToSpacesActionInfo:fences:), info, nil);
+    id info = [(id)[gInfoCls alloc] initWithWindowID:key spaces:ss removingFromSpacesMatching:(unsigned int)mask];
+    return [(id)[gActCls alloc] initWithAssignToSpacesActionInfo:info fences:nil];
 }
 
 static int sb_setup_locked(void) {
@@ -163,38 +190,53 @@ static int sb_setup_locked(void) {
         id iface = ((id (*)(Class, SEL))objc_msgSend)(gWmxpcCls, @selector(serviceInterface));
         if (!ep || !iface) return -2;
 
-        // Tear down previous connection state on the old bridge (if any) and build fresh.
+        // Bump generation and install clean flags BEFORE activate so old handlers can never poison
+        // the new connection and handlers firing during activate are not clobbered afterwards.
         os_unfair_lock_lock(&gSBStateLock);
-        if (gBSConn) {
-            @try { ((void (*)(id, SEL))objc_msgSend)(gBSConn, @selector(invalidate)); } @catch (__unused NSException *e) {}
-        }
+        id oldConn = gBSConn;
         gBSConn = nil; gBSProxy = nil;
+        uint64_t myGen = atomic_load_explicit(&gSBConnGen, memory_order_relaxed) + 1;
+        atomic_store_explicit(&gSBConnGen, myGen, memory_order_release);
         atomic_store(&gSBInvalidated, false);
+        gRegisteredWids = [NSMutableSet set];
         os_unfair_lock_unlock(&gSBStateLock);
+        sb_safe_invalidate(oldConn);   // outside gSBStateLock
 
         MiterSpaceCBTarget *target = [MiterSpaceCBTarget new];
-        id conn = ((id (*)(Class, SEL, id))objc_msgSend)(gBSConnCls, @selector(connectionWithEndpoint:), ep);
-        if (!conn) return -2;
-        dispatch_queue_t cbq = gSBCBQueue;
-        ((void (*)(id, SEL, id))objc_msgSend)(conn, @selector(configureConnection:), ^(id cfg){
-            ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setInterface:), iface);
-            ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setInterfaceTarget:), target);
-            ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setTargetQueue:), cbq);
-            ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setInvalidationHandler:), ^{ atomic_store(&gSBInvalidated, true); });
-            ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setInterruptionHandler:), ^{ atomic_store(&gSBInvalidated, true); });
-        });
-        ((void (*)(id, SEL))objc_msgSend)(conn, @selector(activate));
-        id proxy = ((id (*)(id, SEL))objc_msgSend)(conn, @selector(remoteTarget));
-        if (!proxy) return -2;
+        id conn = nil;
+        @try {
+            conn = ((id (*)(Class, SEL, id))objc_msgSend)(gBSConnCls, @selector(connectionWithEndpoint:), ep);
+            if (!conn) return -2;
+            dispatch_queue_t cbq = gSBCBQueue;
+            uint64_t gen = myGen;
+            ((void (*)(id, SEL, id))objc_msgSend)(conn, @selector(configureConnection:), ^(id cfg){
+                ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setInterface:), iface);
+                ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setInterfaceTarget:), target);
+                ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setTargetQueue:), cbq);
+                ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setInvalidationHandler:), ^{ sb_mark_invalidated_for_gen(gen); });
+                ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setInterruptionHandler:), ^{ sb_mark_invalidated_for_gen(gen); });
+            });
+            ((void (*)(id, SEL))objc_msgSend)(conn, @selector(activate));
+            id proxy = ((id (*)(id, SEL))objc_msgSend)(conn, @selector(remoteTarget));
+            if (!proxy) { sb_safe_invalidate(conn); return -2; }
 
-        os_unfair_lock_lock(&gSBStateLock);
-        gCBTarget = target;
-        gBSConn = conn;
-        gBSProxy = proxy;
-        gRegisteredWids = [NSMutableSet set];
-        atomic_store(&gSBInvalidated, false);
-        os_unfair_lock_unlock(&gSBStateLock);
-        return 0;
+            os_unfair_lock_lock(&gSBStateLock);
+            if (gen != atomic_load_explicit(&gSBConnGen, memory_order_acquire) || atomic_load(&gSBInvalidated)) {
+                os_unfair_lock_unlock(&gSBStateLock);
+                sb_safe_invalidate(conn);
+                return -2;
+            }
+            gCBTarget = target;
+            gBSConn = conn;
+            gBSProxy = proxy;
+            gRegisteredWids = [NSMutableSet set];
+            os_unfair_lock_unlock(&gSBStateLock);
+            return 0;
+        } @catch (__unused NSException *e) {
+            // Never let an activated BSServiceConnection dealloc without invalidate (BRK #0 in dealloc).
+            sb_safe_invalidate(conn);
+            return -2;
+        }
     } @catch (__unused NSException *e) {
         return -2;
     }
@@ -241,9 +283,14 @@ int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
             }
             if (lifeActs.count > 0) {
                 int lrc = sb_send_actions(lifeActs);
-                if (lrc != 0) { result = lrc; return; }
+                if (lrc != 0) {
+                    // Only -3 (thrown exception / broken proxy) invalidates. -4 is a 250 ms timeout on a live
+                    // connection (WindowManager.app slow after wake): keep it to avoid reconnect storms.
+                    if (lrc == -3) sb_invalidate_current_connection();
+                    result = lrc; return;
+                }
                 os_unfair_lock_lock(&gSBStateLock);
-                [gRegisteredWids addObjectsFromArray:pendingWidNums];
+                if (gRegisteredWids) [gRegisteredWids addObjectsFromArray:pendingWidNums];
                 os_unfair_lock_unlock(&gSBStateLock);
             }
 
@@ -255,7 +302,10 @@ int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
             }
             if (assignActs.count == 0) { result = 0; return; }
             rc = sb_send_actions(assignActs);
-            if (rc != 0) { result = rc; return; }
+            if (rc != 0) {
+                if (rc == -3) sb_invalidate_current_connection();
+                result = rc; return;
+            }
 
             if (confirmTimeoutMs == 0 || targetSid == 0 || !pSLSCopySpaces || !pSLSMainConn) { result = 0; return; }
             int cid = pSLSMainConn();
@@ -300,10 +350,13 @@ int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
 }
 
 void miter_space_bridge_forget(uint32_t wid) {
-    sb_run_on_bridge_sync(^{
+    // Async and serialized after prior miter_space_assign blocks on gSBBridgeQ: callers schedule this
+    // after final evacuation moves so a later assign never re-registers a forgotten window.
+    sb_init_queues_once();
+    dispatch_async(gSBBridgeQ, ^{
         NSNumber *wn = [NSNumber numberWithUnsignedInt:wid];
         os_unfair_lock_lock(&gSBStateLock);
-        [gRegisteredWids removeObject:wn];
+        if (gRegisteredWids) [gRegisteredWids removeObject:wn];
         os_unfair_lock_unlock(&gSBStateLock);
     });
 }

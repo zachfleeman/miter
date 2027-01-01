@@ -61,12 +61,16 @@ final class TrackpadGestures: @unchecked Sendable {
         var requiredFingers: Int = 3
         var onSwipe: (@Sendable (Bool) -> Void)?
 
-        // Per-gesture recognizer state (normalized trackpad coordinates 0...1)
-        var tracking = false
-        var startX: Float = 0
-        var startY: Float = 0
-        var triggered = false
-        var lastTriggerNS: UInt64 = 0
+        // Per-device recognizer state so built-in + Bluetooth trackpads never interleave frames
+        // into one shared gesture (normalized trackpad coordinates 0...1).
+        struct Gesture: Sendable {
+            var tracking = false
+            var startX: Float = 0
+            var startY: Float = 0
+            var triggered = false
+        }
+        var gestureByDevice: [UInt: Gesture] = [:]
+        var lastTriggerNS: UInt64 = 0   // global cooldown so two trackpads cannot double-trigger
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -97,8 +101,7 @@ final class TrackpadGestures: @unchecked Sendable {
             s.devices = devices
             s.requiredFingers = clamped
             s.onSwipe = onSwipe
-            s.tracking = false
-            s.triggered = false
+            s.gestureByDevice.removeAll()
             s.running = true
         }
 
@@ -117,21 +120,21 @@ final class TrackpadGestures: @unchecked Sendable {
             s.devices.removeAll()
             s.running = false
             s.onSwipe = nil
-            s.tracking = false
-            s.triggered = false
+            s.gestureByDevice.removeAll()
             return devs
         }
         guard !toStop.isEmpty, let api = API.loaded else { return }
         for box in toStop {
             let ptr = Unmanaged.passUnretained(box.obj).toOpaque()
-            api.unregisterCb(ptr, TrackpadGestures.contactCallback)
             api.stop(ptr)
+            api.unregisterCb(ptr, TrackpadGestures.contactCallback)
         }
     }
 
-    private static let contactCallback: ContactCallback = { _, touches, count, _, _ in
+    private static let contactCallback: ContactCallback = { dev, touches, count, _, _ in
+        let key = dev.map { UInt(bitPattern: $0) } ?? 0
         guard let touches, count > 0 else {
-            TrackpadGestures.shared.handleFrame(activeCount: 0, centroidX: 0, centroidY: 0)
+            TrackpadGestures.shared.handleFrame(deviceKey: key, activeCount: 0, centroidX: 0, centroidY: 0)
             return 0
         }
         var active = 0
@@ -149,43 +152,45 @@ final class TrackpadGestures: @unchecked Sendable {
         }
         if active > 0 {
             let inv = 1.0 / Float(active)
-            TrackpadGestures.shared.handleFrame(activeCount: active, centroidX: sumX * inv, centroidY: sumY * inv)
+            TrackpadGestures.shared.handleFrame(deviceKey: key, activeCount: active, centroidX: sumX * inv, centroidY: sumY * inv)
         } else {
-            TrackpadGestures.shared.handleFrame(activeCount: 0, centroidX: 0, centroidY: 0)
+            TrackpadGestures.shared.handleFrame(deviceKey: key, activeCount: 0, centroidX: 0, centroidY: 0)
         }
         return 0
     }
 
-    private func handleFrame(activeCount: Int, centroidX: Float, centroidY: Float) {
+    private func handleFrame(deviceKey: UInt, activeCount: Int, centroidX: Float, centroidY: Float) {
         let now = nowNS()
         let fired: (forward: Bool, cb: @Sendable (Bool) -> Void)? = state.withLock { s in
             guard s.running, let cb = s.onSwipe else { return nil }
+            var g = s.gestureByDevice[deviceKey] ?? State.Gesture()
+            defer { s.gestureByDevice[deviceKey] = g }
             if activeCount > s.requiredFingers {
                 // Extra fingers cancel the gesture until the finger count drops below `requiredFingers`
                 // so a 4-finger Mission Control swipe (3→4→3 landing/lift) never triggers a 3-finger switch.
-                s.tracking = true
-                s.triggered = true
+                g.tracking = true
+                g.triggered = true
                 return nil
             }
             if activeCount < s.requiredFingers {
-                s.tracking = false
-                s.triggered = false
+                g.tracking = false
+                g.triggered = false
                 return nil
             }
-            if !s.tracking {
-                s.tracking = true
-                s.startX = centroidX
-                s.startY = centroidY
-                s.triggered = false
+            if !g.tracking {
+                g.tracking = true
+                g.startX = centroidX
+                g.startY = centroidY
+                g.triggered = false
                 return nil
             }
-            guard !s.triggered else { return nil }
+            guard !g.triggered else { return nil }
             // Cooldown prevents double-triggering on rapid lift/settle bounces.
             guard now &- s.lastTriggerNS > 280_000_000 else { return nil }
-            let dx = centroidX - s.startX
-            let dy = centroidY - s.startY
+            let dx = centroidX - g.startX
+            let dy = centroidY - g.startY
             if abs(dx) >= 0.14 && abs(dx) >= abs(dy) * 1.8 {
-                s.triggered = true
+                g.triggered = true
                 s.lastTriggerNS = now
                 // Natural direction: swiping fingers left advances to next workspace.
                 return (dx < 0, cb)

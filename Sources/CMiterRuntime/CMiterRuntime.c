@@ -15,6 +15,7 @@
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <os/workgroup.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -22,13 +23,17 @@
 _Static_assert(sizeof(os_workgroup_join_token_s) <= sizeof(miter_wg_token_t), "miter_wg_token_t too small");
 _Static_assert(sizeof(miter_mt_touch_t) == 96, "miter_mt_touch_t must match MultitouchSupport 96-byte ABI");
 
+static mach_timebase_info_data_t gMachTimebase = {0, 0};
+static pthread_once_t gMachTimebaseOnce = PTHREAD_ONCE_INIT;
+
+static void init_mach_timebase(void) {
+    mach_timebase_info(&gMachTimebase);
+}
+
 static uint64_t ns_to_mach_ticks(uint64_t ns) {
-    static mach_timebase_info_data_t tb = {0, 0};
-    if (tb.denom == 0) {
-        mach_timebase_info(&tb);
-    }
-    if (tb.numer == 0) return ns;
-    return (uint64_t)((__uint128_t)ns * tb.denom / tb.numer);
+    pthread_once(&gMachTimebaseOnce, init_mach_timebase);
+    if (gMachTimebase.numer == 0 || gMachTimebase.denom == 0) return ns;
+    return (uint64_t)((__uint128_t)ns * gMachTimebase.denom / gMachTimebase.numer);
 }
 
 static _Thread_local bool miter_wg_thread_joined = false;
@@ -105,10 +110,10 @@ static uint32_t parse_macho_sdk_major(int fd, off_t slice_off) {
     uint32_t sdk_major = 0;
     if (pread(fd, buf, sz, slice_off + (off_t)sizeof(hdr)) == (ssize_t)sz) {
         uint32_t off = 0;
-        for (uint32_t i = 0; i < hdr.ncmds && off + sizeof(struct load_command) <= sz; i++) {
+        for (uint32_t i = 0; i < hdr.ncmds && off <= sz - sizeof(struct load_command); i++) {
             struct load_command lc;
             memcpy(&lc, buf + off, sizeof(lc));
-            if (lc.cmdsize < sizeof(lc) || off + lc.cmdsize > sz) break;
+            if (lc.cmdsize < sizeof(lc) || lc.cmdsize > sz - off) break;
             if (lc.cmd == LC_BUILD_VERSION && lc.cmdsize >= sizeof(struct build_version_command)) {
                 struct build_version_command bv;
                 memcpy(&bv, buf + off, sizeof(bv));
@@ -251,7 +256,12 @@ bool miter_raw_ax_supported(void) {
 
 typedef struct {
     os_unfair_lock lock;
+    uint32_t pid;
     uint32_t elemUID;
+    uint32_t tokLen;
+    uint8_t tokBytes[512];
+    mach_port_t serverPort;
+    mach_port_t clientPort;
     mach_port_t replyPort;
     uint32_t inFlight;
     int32_t errorCount;
@@ -295,7 +305,7 @@ static bool raw_ax_build_template(RawAXChannel *c, bool isSize, mach_port_t serv
     if (sendLen > 1024) return false;
 
     memset(msg, 0, 1024);
-    *(uint32_t *)(msg + 0x00) = 0x80150013u; // MACH_MSGH_BITS(COPY_SEND, MAKE_SEND_ONCE) | COMPLEX
+    *(uint32_t *)(msg + 0x00) = (uint32_t)(MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) | MACH_MSGH_BITS_COMPLEX);
     *(uint32_t *)(msg + 0x04) = (uint32_t)sendLen;
     *(uint32_t *)(msg + 0x08) = serverPort;
     *(uint32_t *)(msg + 0x0c) = c->replyPort;
@@ -320,7 +330,7 @@ static bool raw_ax_build_template(RawAXChannel *c, bool isSize, mach_port_t serv
 
 static void raw_ax_drain_locked(RawAXChannel *c) {
     uint8_t buf[4096];
-    int drained = 0;
+    uint32_t replies = 0;
     for (int i = 0; i < 128; i++) {
         mach_msg_return_t kr = mach_msg((mach_msg_header_t *)buf, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
                                         0, sizeof(buf), c->replyPort, 0, MACH_PORT_NULL);
@@ -333,11 +343,11 @@ static void raw_ax_drain_locked(RawAXChannel *c) {
                 c->errorCount++;
                 c->lastError = axErr;
             }
+            replies++;
         }
         mach_msg_destroy(h);
-        drained++;
     }
-    if (c->inFlight >= (uint32_t)drained) c->inFlight -= (uint32_t)drained;
+    if (c->inFlight >= replies) c->inFlight -= replies;
     else c->inFlight = 0;
 }
 
@@ -359,17 +369,31 @@ miter_raw_ax_chan_t miter_raw_ax_chan_create(void *axElementRef) {
     mach_port_t cp = gRawAXGetClientPort();
     if (!sp || !cp) return NULL;
 
+    // Hold our own +1 send reference on serverPort so HIServices's cache invalidation cannot
+    // deallocate the port name and let XNU recycle it to an unrelated port (DEAD_NAME stays pinned).
+    if (mach_port_mod_refs(mach_task_self(), sp, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS) return NULL;
+
     RawAXChannel *c = (RawAXChannel *)calloc(1, sizeof(RawAXChannel));
-    if (!c) return NULL;
+    if (!c) {
+        mach_port_mod_refs(mach_task_self(), sp, MACH_PORT_RIGHT_SEND, -1);
+        return NULL;
+    }
+    c->pid = pid;
     c->elemUID = elemUID;
+    c->tokLen = tokLen;
+    memcpy(c->tokBytes, tokCopy, tokLen);
+    c->serverPort = sp;
+    c->clientPort = cp;
     c->replyPort = MACH_PORT_NULL;
     if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &c->replyPort) != KERN_SUCCESS) {
+        mach_port_mod_refs(mach_task_self(), c->serverPort, MACH_PORT_RIGHT_SEND, -1);
         free(c);
         return NULL;
     }
     if (!raw_ax_build_template(c, false, sp, cp, pid, elemUID, tokCopy, tokLen, c->posMsg, &c->posLen, &c->posValOff) ||
         !raw_ax_build_template(c, true, sp, cp, pid, elemUID, tokCopy, tokLen, c->sizeMsg, &c->sizeLen, &c->sizeValOff)) {
         mach_port_mod_refs(mach_task_self(), c->replyPort, MACH_PORT_RIGHT_RECEIVE, -1);
+        mach_port_mod_refs(mach_task_self(), c->serverPort, MACH_PORT_RIGHT_SEND, -1);
         free(c);
         return NULL;
     }
@@ -384,6 +408,9 @@ void miter_raw_ax_chan_destroy(miter_raw_ax_chan_t ch) {
     c->replyPort = MACH_PORT_NULL;
     os_unfair_lock_unlock(&c->lock);
     if (rp != MACH_PORT_NULL) mach_port_mod_refs(mach_task_self(), rp, MACH_PORT_RIGHT_RECEIVE, -1);
+    if (c->serverPort != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), c->serverPort);
+    }
     free(c);
 }
 
@@ -391,29 +418,55 @@ bool miter_raw_ax_chan_matches(miter_raw_ax_chan_t ch, void *axElementRef) {
     RawAXChannel *c = (RawAXChannel *)ch;
     if (!c || !axElementRef) return false;
     if (CFGetTypeID((CFTypeRef)axElementRef) != AXUIElementGetTypeID()) return false;
-    uint32_t elemUID = *(const uint32_t *)((const uint8_t *)axElementRef + 0x18);
-    return elemUID == c->elemUID;
+    const uint8_t *eb = (const uint8_t *)axElementRef;
+    uint32_t pid = *(const uint32_t *)(eb + 0x10);
+    uint32_t elemUID = *(const uint32_t *)(eb + 0x18);
+    if (pid != c->pid || elemUID != c->elemUID) return false;
+    CFDataRef tok = *(CFDataRef *)(eb + 0x20);
+    if (!tok || CFGetTypeID(tok) != CFDataGetTypeID()) return false;
+    if (CFDataGetLength(tok) != (CFIndex)c->tokLen) return false;
+    return memcmp(CFDataGetBytePtr(tok), c->tokBytes, c->tokLen) == 0;
 }
 
 int miter_raw_ax_chan_send(miter_raw_ax_chan_t ch, int kind, double a, double b, uint32_t timeout_ms) {
     RawAXChannel *c = (RawAXChannel *)ch;
     if (!c) return -1;
     os_unfair_lock_lock(&c->lock);
-    if (c->replyPort == MACH_PORT_NULL) {
+    if (c->replyPort == MACH_PORT_NULL || c->serverPort == MACH_PORT_NULL) {
         os_unfair_lock_unlock(&c->lock);
         return -1;
     }
     raw_ax_drain_locked(c);
-    uint8_t *msg = kind == 1 ? c->sizeMsg : c->posMsg;
+    const uint8_t *tmpl = kind == 1 ? c->sizeMsg : c->posMsg;
     size_t ml = kind == 1 ? c->sizeLen : c->posLen;
     size_t vo = kind == 1 ? c->sizeValOff : c->posValOff;
+    // mach_msg pseudo-copyout mutates the caller buffer on timeout/interrupt; never send from templates.
+    _Alignas(8) uint8_t tx[1024];
+    memcpy(tx, tmpl, ml);
     double ds[2] = {a, b};
-    memcpy(msg + vo, ds, 16);
-    *(uint32_t *)(msg + 0x00) = (uint32_t)(MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) | MACH_MSGH_BITS_COMPLEX);
-    *(uint32_t *)(msg + 0x0c) = c->replyPort;
-    mach_msg_return_t kr = mach_msg((mach_msg_header_t *)msg, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+    memcpy(tx + vo, ds, 16);
+    mach_msg_header_t *h = (mach_msg_header_t *)tx;
+    h->msgh_bits = (uint32_t)(MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) | MACH_MSGH_BITS_COMPLEX);
+    h->msgh_size = (mach_msg_size_t)ml;
+    h->msgh_remote_port = c->serverPort;
+    h->msgh_local_port = c->replyPort;
+    *(uint32_t *)(tx + 0x18) = 2;
+    *(uint32_t *)(tx + 0x1c) = c->clientPort;
+    tx[0x26] = MACH_MSG_TYPE_COPY_SEND;
+    mach_msg_return_t kr = mach_msg(h, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
                                     (mach_msg_size_t)ml, 0, MACH_PORT_NULL, timeout_ms, MACH_PORT_NULL);
-    if (kr == MACH_MSG_SUCCESS) c->inFlight++;
+    if (kr == MACH_MSG_SUCCESS) {
+        c->inFlight++;
+    } else {
+        // mach_msg pseudo-copyout replaces msgh_local_port with a send-once right and moves descriptor rights.
+        // mach_msg_destroy frees moved body descriptors but leaves header ports to us.
+        mach_port_t lp = h->msgh_local_port;
+        uint32_t localDisp = (h->msgh_bits >> 8) & 0xffu;
+        mach_msg_destroy(h);
+        if (lp != MACH_PORT_NULL && lp != c->replyPort && localDisp == MACH_MSG_TYPE_MOVE_SEND_ONCE) {
+            mach_port_mod_refs(mach_task_self(), lp, MACH_PORT_RIGHT_SEND_ONCE, -1);
+        }
+    }
     os_unfair_lock_unlock(&c->lock);
     return (int)kr;
 }

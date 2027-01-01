@@ -15,10 +15,12 @@ final class NativeDimmer: @unchecked Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     private struct State: Sendable {
-        var dimmed: Set<CGWindowID> = []
-        var intended: Set<CGWindowID> = []
-        var strength: Float = 0
+        var dimmed: Set<CGWindowID> = []        // physically dimmed by last applied reconcile on queue
+        var intended: Set<CGWindowID> = []      // desired state written ONLY by sync/clear/restoreAll
+        var strength: Float = 0                 // last applied strength
+        var intendedStrength: Float = 0         // desired strength
         var pids: [CGWindowID: pid_t] = [:]
+        var reconcileGen: UInt64 = 0
     }
 
     private struct DimJournalEntry: Codable, Sendable {
@@ -60,34 +62,89 @@ final class NativeDimmer: @unchecked Sendable {
             restoreAll()
             return
         }
-        state.withLock { $0.intended = targets }
-        queue.async { [self] in
-            let (prev, prevStrength, stillIntended) = state.withLock { ($0.dimmed, $0.strength, $0.intended) }
-            // Skip if a newer `restoreAll()` already cleared intended targets while this block waited.
-            guard stillIntended == targets else { return }
-            let strengthChanged = abs(clamped - prevStrength) > 0.005
-            let toRestore = prev.subtracting(targets)
-            let toDim = strengthChanged ? targets : targets.subtracting(prev)
-            guard !toRestore.isEmpty || !toDim.isEmpty else { return }
+        state.withLock { $0.intended = targets; $0.intendedStrength = clamped }
+        enqueueReconcile()
+    }
+
+    /// Restores specific closed/hidden windows without touching others (removes them from `intended`).
+    func clear(windowIDs: [CGWindowID]) {
+        guard !windowIDs.isEmpty else { return }
+        state.withLock { s in
+            for wid in windowIDs { s.intended.remove(wid) }
+        }
+        enqueueReconcile()
+    }
+
+    /// Restores every natively dimmed window to neutral brightness (`0.0`) and removes the journal.
+    func restoreAll(sync: Bool = false) {
+        let gen = state.withLock { s -> UInt64 in
+            s.intended.removeAll()
+            s.intendedStrength = 0
+            s.reconcileGen &+= 1
+            return s.reconcileGen
+        }
+        if sync {
+            queue.sync { [self] in reconcile() }
+        } else {
+            queue.async { [self] in reconcile(expectedGen: gen) }
+        }
+    }
+
+    private func enqueueReconcile() {
+        let gen = state.withLock { s -> UInt64 in
+            s.reconcileGen &+= 1
+            return s.reconcileGen
+        }
+        queue.async { [self] in reconcile(expectedGen: gen) }
+    }
+
+    /// Serial `queue` only. Reconciles `dimmed` → latest `intended` read atomically under lock.
+    /// Never writes `intended`/`intendedStrength` from queue blocks so intervening `sync`/`clear`
+    /// calls can never be clobbered by a stale queued `restoreAll` or partial `clear`.
+    private func reconcile(expectedGen: UInt64? = nil) {
+        for _ in 0..<4 {
+            let snap = state.withLock { s -> (prev: Set<CGWindowID>, prevStrength: Float, target: Set<CGWindowID>, strength: Float)? in
+                if let expectedGen, s.reconcileGen != expectedGen { return nil }
+                return (s.dimmed, s.strength, s.intended, s.intendedStrength)
+            }
+            guard let (prev, prevStrength, target, strength) = snap else { return }
+            let strengthChanged = abs(strength - prevStrength) > 0.005
+            let toRestore = prev.subtracting(target)
+            let toDim = strengthChanged ? target : target.subtracting(prev)
+
+            if toRestore.isEmpty && toDim.isEmpty {
+                let (rem, pids, cleanDone) = state.withLock { s -> (Set<CGWindowID>, [CGWindowID: pid_t], Bool) in
+                    if let expectedGen, s.reconcileGen != expectedGen { return (s.dimmed, s.pids, false) }
+                    s.pids = s.pids.filter { s.dimmed.contains($0.key) }
+                    return (s.dimmed, s.pids, true)
+                }
+                if cleanDone {
+                    if rem.isEmpty {
+                        try? FileManager.default.removeItem(atPath: Self.journalPath)
+                    } else {
+                        _ = Self.writeJournal(rem, pids: pids)
+                    }
+                    return
+                }
+                continue
+            }
 
             // Fail-closed: persist the union BEFORE applying darkness; if the journal write fails,
-            // restore anything leaving but NEVER darken unjournaled windows. `pids` is keyed exactly
-            // by `journalSet` with each window's real owner PID (never dropped to default `pid = -1`).
-            let journalSet = prev.union(targets)
+            // restore anything leaving but NEVER darken unjournaled windows.
+            let journalSet = prev.union(target)
             var pids: [CGWindowID: pid_t] = [:]
             let cachedPids = state.withLock { $0.pids }
             for w in journalSet {
                 if let p = cachedPids[w] ?? SkyLight.ownerPID(w) { pids[w] = p }
             }
-            let targetPids = pids.filter { targets.contains($0.key) }
-            let journalOK = Self.writeJournal(journalSet, pids: pids)
-            if !journalOK {
+            let targetPids = pids.filter { target.contains($0.key) }
+            if !Self.writeJournal(journalSet, pids: pids) {
                 if !toRestore.isEmpty {
                     _ = SkyLight.setWindowListBrightness(toRestore.map { ($0, 0.0) })
-                    let remaining = prev.subtracting(toRestore)
-                    let remPids = pids.filter { remaining.contains($0.key) }
-                    state.withLock { $0.dimmed = remaining; $0.intended = remaining; $0.pids = remPids }
-                    _ = Self.writeJournal(remaining, pids: remPids)
+                    let rem = prev.subtracting(toRestore)
+                    let remPids = pids.filter { rem.contains($0.key) }
+                    state.withLock { s in s.dimmed = rem; s.pids = remPids }   // never touch s.intended
+                    _ = Self.writeJournal(rem, pids: remPids)
                 }
                 return
             }
@@ -95,65 +152,26 @@ final class NativeDimmer: @unchecked Sendable {
             var batch: [(CGWindowID, Float)] = []
             batch.reserveCapacity(toRestore.count + toDim.count)
             for wid in toRestore { batch.append((wid, 0.0)) }
-            for wid in toDim { batch.append((wid, -clamped)) }
+            for wid in toDim { batch.append((wid, -strength)) }
             _ = SkyLight.setWindowListBrightness(batch)
 
             state.withLock {
-                $0.dimmed = targets
-                $0.strength = clamped
+                $0.dimmed = target
+                $0.strength = strength
                 $0.pids = targetPids
             }
-            // When `toRestore` is empty, `journalSet` already equals `targets` with `targetPids`.
             if !toRestore.isEmpty {
-                _ = Self.writeJournal(targets, pids: targetPids)
+                _ = Self.writeJournal(target, pids: targetPids)
             }
-        }
-    }
 
-    /// Restores specific closed/hidden windows without touching others.
-    func clear(windowIDs: [CGWindowID]) {
-        guard !windowIDs.isEmpty else { return }
-        state.withLock { s in
-            for wid in windowIDs { s.intended.remove(wid) }
+            // Loop again only if desired state changed while we applied this batch (bounded by loop count).
+            let latest = state.withLock { ($0.intended, $0.intendedStrength, $0.reconcileGen) }
+            if latest.0 == target && abs(latest.1 - strength) <= 0.005 { return }
+            if let expectedGen, latest.2 != expectedGen { return }   // a newer reconcile is queued behind us
         }
-        queue.async { [self] in
-            let (toRestore, remaining, remPids) = state.withLock { s -> ([CGWindowID], Set<CGWindowID>, [CGWindowID: pid_t]) in
-                var out: [CGWindowID] = []
-                for wid in windowIDs where s.dimmed.remove(wid) != nil {
-                    out.append(wid)
-                }
-                let rem = s.dimmed
-                s.pids = s.pids.filter { rem.contains($0.key) }
-                return (out, rem, s.pids)
-            }
-            guard !toRestore.isEmpty else { return }
-            _ = SkyLight.setWindowListBrightness(toRestore.map { ($0, 0.0) })
-            _ = Self.writeJournal(remaining, pids: remPids)
-        }
-    }
-
-    /// Restores every natively dimmed window to neutral brightness (`0.0`) and removes the journal.
-    func restoreAll(sync: Bool = false) {
-        state.withLock { $0.intended.removeAll() }
-        let work: @Sendable () -> Void = { [self] in
-            let prev = state.withLock { s -> Set<CGWindowID> in
-                let old = s.dimmed
-                s.dimmed.removeAll()
-                s.intended.removeAll()
-                s.strength = 0
-                s.pids.removeAll()
-                return old
-            }
-            if !prev.isEmpty {
-                _ = SkyLight.setWindowListBrightness(prev.map { ($0, 0.0) })
-            }
-            try? FileManager.default.removeItem(atPath: Self.journalPath)
-        }
-        if sync {
-            queue.sync(execute: work)
-        } else {
-            queue.async(execute: work)
-        }
+        // Still churning after bounded passes: schedule one trailing reconcile so latest state lands.
+        let tailGen = state.withLock { s -> UInt64 in s.reconcileGen &+= 1; return s.reconcileGen }
+        queue.async { [self] in reconcile(expectedGen: tailGen) }
     }
 
     @discardableResult

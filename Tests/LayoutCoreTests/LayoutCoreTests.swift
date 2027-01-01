@@ -794,3 +794,49 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     let widerRight = Rect(x: 1508, y: 38, width: 1492, height: 1646)
     #expect(MovePlan.make(from: smallRight, to: widerRight, on: single, allowOverhang: true) == .moveThenSize)
 }
+
+@Test func primedResizePlanPreservesSizeThenMoveAndSafeDirectOnly() {
+    let own = Rect(x: 0, y: 0, width: 1500, height: 1000)
+    let right = Rect(x: 1500, y: 0, width: 1000, height: 1000)
+    // Target tile fits own, but move-first old size spills 600 px onto the sibling display.
+    // Must stay .sizeThenMove (old code bypassed MovePlan.make with own.holds(target) and chose .moveThenSize).
+    // tile fits own AND newHere (cur.origin with tile.size) fits own, while oldThere (cur.size at tile.origin)
+    // spills 600 px onto right — so MovePlan.make returns .sizeThenMove (old bypass forced .moveThenSize).
+    let cur = Rect(x: 100, y: 60, width: 1200, height: 700)
+    let tile = Rect(x: 900, y: 60, width: 580, height: 880)
+    #expect(own.holds(tile))
+    #expect(own.holds(Rect(x: cur.x, y: cur.y, width: tile.width, height: tile.height)))
+    #expect(MovePlan.make(from: cur, to: tile, on: own, others: [right], allowOverhang: true) == .sizeThenMove)
+    #expect(MovePlan.resizePlan(from: cur, to: tile, on: own, others: [right], allowDirect: true) == .sizeThenMove)
+    #expect(MovePlan.resizePlan(from: cur, to: tile, on: own, others: [right], allowDirect: false) == .sizeThenMove)
+
+    // Mixed-axis resize where newHere doesn't fit own -> .via. Primed conversion allowed only when
+    // oldThere has no `others` overlap and >=50% visible on own; never converted when allowDirect is false
+    // or when oldThere spills onto `others`.
+    let wide = Rect(x: 100, y: 800, width: 1400, height: 200)
+    let tall = Rect(x: 800, y: 500, width: 700, height: 480)
+    let base = MovePlan.make(from: wide, to: tall, on: own, others: [], allowOverhang: true)
+    if case .via = base {
+        #expect(MovePlan.resizePlan(from: wide, to: tall, on: own, others: [], allowDirect: false) == base)
+        #expect(MovePlan.resizePlan(from: wide, to: tall, on: own, others: [], allowDirect: true) == .moveThenSize)
+        #expect(MovePlan.resizePlan(from: wide, to: tall, on: own, others: [right], allowDirect: true) == base)
+    } else {
+        Issue.record("expected .via base plan for mixed-axis resize")
+    }
+}
+
+@Test func vacateOrderKeepsLowerTiersFromWaitingOnHigherTiers() {
+    let tileA = Rect(x: 0, y: 0, width: 700, height: 1000)
+    let tileB = Rect(x: 0, y: 0, width: 700, height: 1000)
+    // B is an incoming unpark (rank 0, current = nil); A is an outgoing corner park (rank 2) currently over B.
+    let targets = [tileB, Rect(x: 3900, y: 2100, width: 300, height: 200)]
+    let currents: [Rect?] = [nil, tileA]
+    #expect(VacateOrder.indices(targets: targets, currents: currents, ranks: [0, 2]) == [0, 1])
+
+    // Within the same tier, a non-mutual overlap still runs vacator first, and mutual swaps break by index.
+    let cur0 = Rect(x: 0, y: 0, width: 500, height: 500)
+    let cur1 = Rect(x: 600, y: 0, width: 500, height: 500)
+    // Item 0 moves onto item 1's current spot; item 1 moves far away -> item 1 vacates first.
+    let t2 = [Rect(x: 600, y: 0, width: 500, height: 500), Rect(x: 1200, y: 0, width: 500, height: 500)]
+    #expect(VacateOrder.indices(targets: t2, currents: [cur0, cur1], ranks: [1, 1]) == [1, 0])
+}

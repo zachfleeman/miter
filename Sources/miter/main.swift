@@ -110,6 +110,80 @@ if !config.unsupported.isEmpty {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+
+/// Minimal standard main menu so Settings text fields get ⌘C/⌘V/⌘X/⌘A/⌘Z and `⌘,`/`⌘W` work via AppKit.
+@MainActor
+private final class MainMenuTarget: NSObject {
+    @objc func openSettings(_ sender: Any?) {
+        if let m = manager { m.run(.openSettings) }
+        else { SettingsWindow.shared.show(config: Config.load(fallbackMod: .maskAlternate), pane: .general) }
+    }
+    @objc func openAbout(_ sender: Any?) {
+        SettingsWindow.shared.show(config: manager?.config ?? Config.load(fallbackMod: .maskAlternate), pane: .about)
+    }
+}
+private let mainMenuTarget = MainMenuTarget()
+
+@MainActor private func installMainMenu() {
+    let main = NSMenu()
+    let appItem = NSMenuItem()
+    main.addItem(appItem)
+    let appMenu = NSMenu(title: "Miter")
+    appItem.submenu = appMenu
+
+    let about = NSMenuItem(title: "About Miter", action: #selector(MainMenuTarget.openAbout(_:)), keyEquivalent: "")
+    about.target = mainMenuTarget
+    appMenu.addItem(about)
+    let settings = NSMenuItem(title: "Settings…", action: #selector(MainMenuTarget.openSettings(_:)), keyEquivalent: ",")
+    settings.keyEquivalentModifierMask = [.command]
+    settings.target = mainMenuTarget
+    appMenu.addItem(settings)
+    appMenu.addItem(.separator())
+    let hide = NSMenuItem(title: "Hide Miter", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    hide.keyEquivalentModifierMask = [.command]
+    hide.target = NSApp
+    appMenu.addItem(hide)
+    // No ⌘Q key equivalent: Quit stays menu-only and restores parked windows via AppDelegate.
+    let quit = NSMenuItem(title: "Quit Miter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+    quit.target = NSApp
+    appMenu.addItem(quit)
+
+    let editItem = NSMenuItem()
+    main.addItem(editItem)
+    let editMenu = NSMenu(title: "Edit")
+    editItem.submenu = editMenu
+    let editSpecs: [(String, Selector, String, NSEvent.ModifierFlags)] = [
+        ("Undo", Selector(("undo:")), "z", [.command]),
+        ("Redo", Selector(("redo:")), "z", [.command, .shift]),
+        ("Cut", #selector(NSText.cut(_:)), "x", [.command]),
+        ("Copy", #selector(NSText.copy(_:)), "c", [.command]),
+        ("Paste", #selector(NSText.paste(_:)), "v", [.command]),
+        ("Select All", #selector(NSText.selectAll(_:)), "a", [.command]),
+    ]
+    for (i, (title, sel, key, mask)) in editSpecs.enumerated() {
+        if i == 2 { editMenu.addItem(.separator()) }
+        let item = NSMenuItem(title: title, action: sel, keyEquivalent: key)
+        item.keyEquivalentModifierMask = mask
+        item.target = nil
+        editMenu.addItem(item)
+    }
+
+    let winItem = NSMenuItem()
+    main.addItem(winItem)
+    let winMenu = NSMenu(title: "Window")
+    winItem.submenu = winMenu
+    let closeItem = NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    closeItem.keyEquivalentModifierMask = [.command]
+    closeItem.target = nil
+    winMenu.addItem(closeItem)
+    let minItem = NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    minItem.keyEquivalentModifierMask = [.command]
+    minItem.target = nil
+    winMenu.addItem(minItem)
+    app.mainMenu = main
+}
+
+installMainMenu()
 // `.accessory` apps with no visible `NSWindow`s get throttled into App Nap (10-22 ms runloop/IPC
 // wakeup stalls). Keep App Nap and timer coalescing off while allowing normal idle system sleep.
 let wmActivity = ProcessInfo.processInfo.beginActivity(
@@ -205,6 +279,12 @@ manager.onTilingChanged = { bar.setTiling($0) }
 manager.onBarChanged = { bar.show($0) }
 let keys = Hotkeys(bindings: config.bindings)
 hotkeys = keys
+WindowEventMonitor.shared.onSecureInputChanged = { [weak bar] on in
+    MainActor.assumeIsolated {
+        keys.clearModifierFlags()
+        bar?.setSecureInputIndicator(on)
+    }
+}
 manager.onConfigReload = {
     keys.update($0.bindings)
     keys.setFocusFollowsMouse($0.focusFollowsMouse)

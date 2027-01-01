@@ -73,11 +73,12 @@ miter_raw_ax_chan_t _Nullable miter_raw_ax_chan_create(void * _Nonnull axElement
 /// send/poll operations to the owning `AppWorker.queue` after any parallel batch's `concurrentPerform` barrier).
 void miter_raw_ax_chan_destroy(miter_raw_ax_chan_t _Nonnull ch);
 
-/// True when the channel belongs to the given live `AXUIElementRef` (`elemUID` still matches).
+/// True when the channel belongs to the given live `AXUIElementRef` (`pid`, `elemUID`, and element token bytes match).
 bool miter_raw_ax_chan_matches(miter_raw_ax_chan_t _Nonnull ch, void * _Nonnull axElementRef);
 
 /// Sends one prebuilt `AXPosition` (kind 0) or `AXSize` (kind 1) value with `(a, b)`.
-/// Uses `MACH_SEND_MSG | MACH_SEND_TIMEOUT` with `timeout_ms` (pass 0 for pure non-blocking sends).
+/// Uses `MACH_SEND_MSG | MACH_SEND_TIMEOUT` with `timeout_ms` (pass 0 for pure non-blocking sends) on a
+/// stack copy of the template (so pseudo-copyout on timeout never mutates persistent templates).
 /// Automatically drains already-arrived replies non-blockingly before sending.
 /// Returns the `mach_msg` return code (`0` = `MACH_MSG_SUCCESS`, `0x10000004` = timed out/full).
 int miter_raw_ax_chan_send(miter_raw_ax_chan_t _Nonnull ch, int kind, double a, double b, uint32_t timeout_ms);

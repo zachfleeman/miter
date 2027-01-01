@@ -86,7 +86,13 @@ enum RawWindowAPI {
     /// or layers land in T1 and `SLSTxn` in a separate unfenced T2). `method 4` (unlike `method 3`)
     /// never sets `conn->lastSLSCATransaction`, so `SLSWindowIsOrderedIn` never waits on it.
     /// `method 0/1/2` must never be used with `TxnFencingContext` (`__assert_rtn` on `fencingRequested`).
+    nonisolated(unsafe) private static var commitLock = os_unfair_lock()
+
     static func commitFenced(_ txn: CFTypeRef, caContext: AnyObject) {
+        // Connection-global caContext + addFence + method(txn, 4) enqueue must be mutually exclusive
+        // across main (init), Border.queue, cid2 (liveResizeAndMove), and dimQueue (dim overlays).
+        os_unfair_lock_lock(&commitLock)
+        defer { os_unfair_lock_unlock(&commitLock) }
         let fence = createFence()
         if let fence, let fc = txnFencingContext?(txn)?.takeUnretainedValue() {
             addFence(fence, to: fc)
@@ -386,6 +392,14 @@ final class GPUBorderSurface: @unchecked Sendable {
 
     func syncSpace(_ sid: UInt64) {
         os_unfair_lock_lock(&stateLock); currentSpace = sid; os_unfair_lock_unlock(&stateLock)
+    }
+
+    /// Invalidates a cancelled glide's queued `startServerGlide` (`placeToken` check). Call only
+    /// from `cancelBorderGlide()` when `borderGlide != nil` — never on a no-op cancel.
+    func invalidateGlide() {
+        os_unfair_lock_lock(&stateLock)
+        placeToken &+= 1
+        os_unfair_lock_unlock(&stateLock)
     }
 
     func syncSpaceIfMatching(_ expected: UInt64, to newSpace: UInt64) {

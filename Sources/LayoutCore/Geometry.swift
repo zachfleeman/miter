@@ -73,6 +73,23 @@ public enum MovePlan: Equatable, Sendable {
         let vy = min(max(own.y, min(c.y, t.y)), max(own.y, own.maxY - max(c.height, t.height)))
         return .via(x: vx, y: vy)
     }
+
+    /// SDK 26 primed path keeps `MovePlan`'s seam-safe `.sizeThenMove` intact, and only upgrades `.via`
+    /// to a primed `.moveThenSize` when `oldThere` cannot touch `others` and keeps titlebar/visible area on `own`.
+    public static func resizePlan(from c: Rect, to t: Rect, on own: Rect, others: [Rect] = [],
+                                  allowDirect: Bool) -> MovePlan {
+        let base = make(from: c, to: t, on: own, others: others, allowOverhang: true)
+        guard allowDirect, case .via = base else { return base }
+        let oldThere = Rect(x: t.x, y: t.y, width: c.width, height: c.height)
+        if oldThere.x >= own.x - 1.0, oldThere.y >= own.y - 1.0,
+           oldThere.y + 40.0 <= own.maxY + 1.0,
+           min(oldThere.maxX, own.maxX) - max(oldThere.x, own.x) >= max(64.0, 0.5 * c.width),
+           min(oldThere.maxY, own.maxY) - max(oldThere.y, own.y) >= max(64.0, 0.5 * c.height),
+           !others.contains(where: { $0.overlaps(oldThere) }) {
+            return .moveThenSize
+        }
+        return base
+    }
 }
 
 public enum Direction: Sendable {

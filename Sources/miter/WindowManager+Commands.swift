@@ -483,9 +483,11 @@ extension WindowManager {
 
     func handleReload() -> String {
         let old = config
+        let oldEffDim = effectiveDimInactive
         let wasScratchAnim = usesScratchpadAnimation
         let wasFloatingOnTop = floatingOnTop
         config = Config.load(path: config.file, fallbackMod: fallbackMod)
+        let newEffDim = effectiveDimInactive
         configStamp = Config.stamp(config.file)
         resolvedApps = [:]
         newWindowMenus = [:]
@@ -503,8 +505,8 @@ extension WindowManager {
             if border != nil { BorderFollower.shared.start() }
             updateBorder()
         }
-        if abs(old.dimInactive - config.dimInactive) > 0.001 || old.nativeDim != config.nativeDim {
-            if !config.nativeDim || config.dimInactive <= 0.005 {
+        if abs(oldEffDim - newEffDim) > 0.001 || old.nativeDim != config.nativeDim {
+            if !config.nativeDim || newEffDim <= 0.005 {
                 NativeDimmer.shared.restoreAll()
             }
             let dims = Array(dimOverlays.values)
@@ -608,6 +610,7 @@ extension WindowManager {
             }
         }
         let t0 = nowNS()
+        resetHotMarks(at: t0)
         commandAt = t0
         let prevFocused = focused
         let prevDisplay = commandDisplay()
@@ -641,6 +644,13 @@ extension WindowManager {
             what = handleFullscreen()
 
         case .close:
+            if NSApp.isActive && SettingsWindow.shared.isOpen {
+                // ⌘W while Settings (or a Settings sheet) is key closes it, never the app window behind it.
+                if let kw = NSApp.keyWindow, kw.isSheet { kw.performClose(nil) }
+                else { SettingsWindow.shared.close() }
+                what = "closed Settings window"
+                break
+            }
             guard let f = focused, let m = windows[f] else { break }
             guard mayClose(f, m) else { what = "close \(f): refused (open before this test daemon started)"; break }
             askToClose(f, m)
@@ -840,8 +850,12 @@ extension WindowManager {
             restoreAndExit()
         }
         warpCursorIfNeeded(prevFocused: prevFocused, prevDisplay: prevDisplay, source: source)
+        hotMark("warp")
         applyBorder()          // with the key press, not behind the events the command causes
-        log(String(format: "%@  [%@%.0f µs hot path]", what, source.isEmpty ? "" : source + ", ", Double(nowNS() - t0) / 1e3))
+        hotMark("border")
+        let totalNs = nowNS() - t0
+        let hotDetail = (source == "key" && totalNs > 1_500_000) ? "; hot: \(hotBreakdownText(totalNS: totalNs))" : ""
+        log(String(format: "%@  [%@%.0f µs hot path%@]", what, source.isEmpty ? "" : source + ", ", Double(totalNs) / 1e3, hotDetail))
         return what
     }
 
@@ -897,7 +911,7 @@ extension WindowManager {
     func handleFullscreen() -> String {
         var what = ""
         let front = activeAppPID
-        if let f = focused, let m = windows[f], m.pid == front, !awayOn(m.display) {
+        if let f = focused, let m = windows[f], m.pid == front, m.workspace != WindowManager.scratchpad, !awayOn(m.display) {
             // Leaving native fullscreen makes a new window; this puts it back in place.
             // Move `f` out of any private Space back to desktop Space first so macOS enters fullscreen cleanly.
             let h = homeSpace(m.display)

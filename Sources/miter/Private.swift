@@ -220,7 +220,8 @@ enum SkyLight {
         )
         return withUnsafeMutablePointer(to: &policy) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: 4) { ip in
-                thread_policy_set(mach_thread_self(), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), ip, 4) == KERN_SUCCESS
+                // pthread_mach_thread_np returns a non-owned cached send right (mach_thread_self would leak +1).
+                thread_policy_set(pthread_mach_thread_np(pthread_self()), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), ip, 4) == KERN_SUCCESS
             }
         }
     }
@@ -543,6 +544,8 @@ final class NotifyState: @unchecked Sendable {
 enum RawAX {
     static let isSupported: Bool =
         ProcessInfo.processInfo.environment["MITER_RAW_AX"] != "0" && miter_raw_ax_supported()
+    /// `MACH_SEND_TIMED_OUT` (target AX port momentarily full). `-1` from send means closed channel.
+    static let sendTimedOut: Int32 = 0x10000004
 
     static func createChannel(for el: AXUIElement) -> UnsafeMutableRawPointer? {
         guard isSupported else { return nil }

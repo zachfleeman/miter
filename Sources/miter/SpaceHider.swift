@@ -1,5 +1,6 @@
 import AppKit
 import CMiterRuntime
+import Darwin
 import QuartzCore
 
 /// An Int any thread can read.
@@ -129,6 +130,15 @@ final class SpaceHider {
     private func allSpaces(of wid: CGWindowID) -> [UInt64] {
         guard let spacesFor, let a = spacesFor(cid, 0xf, [wid] as CFArray)?.takeRetainedValue() as? [NSNumber] else { return [] }
         return a.map(\.uint64Value)
+    }
+
+    nonisolated private static func spaceListContains(_ cid: Int32, _ fn: SpacesForFn?, _ wid: CGWindowID, _ sid: UInt64) -> Bool {
+        guard sid != 0, let fn, let a = fn(cid, 0xf, [wid] as CFArray)?.takeRetainedValue() as? [NSNumber] else { return false }
+        return a.contains { $0.uint64Value == sid }
+    }
+
+    nonisolated private static func inSpace(_ cid: Int32, _ fn: SpacesForFn?, _ wid: CGWindowID, _ sid: UInt64) -> Bool {
+        spaceListContains(cid, fn, wid, sid)
     }
 
     /// Probes once on an invisible 1×1 raw SkyLight window owned by Miter (`alpha = 0`, never an
@@ -332,13 +342,43 @@ final class SpaceHider {
         scheduleCleanup(clips: clips, anims: anims)
     }
 
-    /// Puts `wids` on `target` (a display's desktop Space). Only moves windows still in our hidden `space`
-    /// so a deferred reveal can never evict a window already placed in `floatSpace`/`clipSpaces`/`wsSpaces`/`scratchSpace`/`animSpaces`.
-    func show(_ wids: [CGWindowID], on target: UInt64) {
-        guard available, !wids.isEmpty, target != 0 else { return }
-        let stillHidden = space != 0 ? wids.filter { privateSpaceOf[$0] == space } : wids
-        guard !stillHidden.isEmpty else { return }
+    /// Puts `wids` on `target` (a display's desktop Space). Never evicts a window placed in another role
+    /// Space (`floatSpace`/`clipSpaces`/`wsSpaces`/`scratchSpace`/`animSpaces`), and never filters out a
+    /// window still physically inside our hidden `space` just because optimistic `privateSpaceOf` differed.
+    /// Optional `onArrived` fires once on main (early when all confirmed on `target`, else after 60 ms cap),
+    /// polled off `txnQueue` on a global thread so pending Space moves never queue behind confirmation.
+    func show(_ wids: [CGWindowID], on target: UInt64, onArrived: (@MainActor @Sendable (Set<CGWindowID>) -> Void)? = nil) {
+        guard available, !wids.isEmpty, target != 0 else {
+            if let onArrived { DispatchQueue.main.async { MainActor.assumeIsolated { onArrived([]) } } }
+            return
+        }
+        let stillHidden = wids.filter { w in
+            if privateSpaceOf[w] == space { return true }
+            if space == 0 { return false }
+            if pinnedFloat.contains(w) || scratchWindows.contains(w) || clipSpaces[w] != nil
+                || animSpaces[w] != nil || wsWindows[w] != nil { return false }
+            return SpaceHider.inSpace(cid, spacesFor, w, space)
+        }
+        guard !stillHidden.isEmpty else {
+            if let onArrived { DispatchQueue.main.async { MainActor.assumeIsolated { onArrived(Set(wids)) } } }
+            return
+        }
         move(stillHidden, to: target, isPrivateTarget: false)
+        guard let onArrived else { return }
+        let toCheck = stillHidden
+        let sFn = spacesFor, c = cid
+        DispatchQueue.global(qos: .userInitiated).async {
+            let deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &+ 60_000_000
+            while true {
+                var arrived = Set<CGWindowID>()
+                for w in toCheck where SpaceHider.inSpace(c, sFn, w, target) { arrived.insert(w) }
+                if arrived.count == toCheck.count || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline {
+                    DispatchQueue.main.async { MainActor.assumeIsolated { onArrived(arrived) } }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.003)
+            }
+        }
     }
 
     /// The Spaces `wid` is on (empty while in a private Space).
@@ -384,6 +424,7 @@ final class SpaceHider {
         guard pinnedFloat.remove(wid) != nil else { return }
         updateCount()
         if home != 0 { move([wid], to: home, isPrivateTarget: false) }
+        else { removeFromPrivateSpaceOnly(wid) }
     }
 
     /// Drops tracking when a window leaves Miter; returns it to `home` if it lived ONLY in a private
@@ -391,17 +432,21 @@ final class SpaceHider {
     /// If `wid` is already on a managed macOS Space (e.g. native fullscreen `type = 4`), strips ONLY our
     /// private Space so mask-7 never yanks a fullscreen window back to Desktop Space 1.
     func forget(_ wid: CGWindowID, returningTo home: UInt64 = 0, borderSurface: GPUBorderSurface? = nil) {
-        miter_space_bridge_forget(UInt32(wid))
         let oldPrivate = privateSpaceOf[wid]
         if oldPrivate != nil, !spaces(of: wid).isEmpty {
-            removeFromPrivateSpaceOnly(wid, borderReturn: home, borderSurface: borderSurface)
+            removeFromPrivateSpaceOnly(wid, borderReturn: home, borderSurface: borderSurface, forgetAfter: true)
             return
         }
         let ev = evictOtherSets(wid, keep: .none, borderReturn: home, borderSurface: borderSurface)
         if oldPrivate != nil, home != 0 {
-            move([wid], to: home, isPrivateTarget: false)
+            move([wid], to: home, isPrivateTarget: false, forgetAfter: true)
+        } else if oldPrivate != nil {
+            removeFromPrivateSpaceOnly(wid, borderReturn: home, borderSurface: borderSurface, forgetAfter: true)
+            scheduleCleanup(clips: ev.clips, anims: ev.anims)
+            return
         } else {
             privateSpaceOf[wid] = nil
+            txnQueue.async { miter_space_bridge_forget(UInt32(wid)) }
         }
         updateCount()
         scheduleCleanup(clips: ev.clips, anims: ev.anims)
@@ -411,13 +456,17 @@ final class SpaceHider {
     /// while never touching managed desktop or native fullscreen `type = 4` Space memberships, and
     /// placing private-only windows back onto Space 1).
     func removeFromPrivateSpaceOnly(_ wid: CGWindowID, borderReturn: UInt64 = 0,
-                                    borderSurface: GPUBorderSurface? = nil) {
+                                    borderSurface: GPUBorderSurface? = nil, forgetAfter: Bool = false) {
         let old = privateSpaceOf.removeValue(forKey: wid)
         let ev = evictOtherSets(wid, keep: .none, borderReturn: borderReturn, borderSurface: borderSurface)
-        if let old, old != 0 {
+        if old != nil || forgetAfter {
             txnQueue.async {
-                var w = wid
-                _ = miter_space_assign(&w, 1, 0, 11, 0)
+                if old != nil {
+                    var w = wid
+                    _ = miter_space_assign(&w, 1, 0, 11, 0)
+                }
+                // Scheduled on txnQueue AFTER the final assign so it can never be re-registered by that assign.
+                if forgetAfter { miter_space_bridge_forget(UInt32(wid)) }
             }
         }
         updateCount()
@@ -470,6 +519,7 @@ final class SpaceHider {
         clipRects[wid] = nil
         updateCount()
         if home != 0 { move([wid], to: home, isPrivateTarget: false) }
+        else { removeFromPrivateSpaceOnly(wid) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [self] in
             destroyAsync(sid)
         }
@@ -484,7 +534,7 @@ final class SpaceHider {
     /// distortion), also places the border window inside the exact same Space for 0.000 ms lockstep!
     @discardableResult
     func beginTransform(_ wid: CGWindowID, level: Int32 = 0, includeBorder borderWid: UInt32 = 0,
-                        borderFromSpace: UInt64 = 0) -> UInt64 {
+                        borderFromSpace: UInt64 = 0, borderSurface: GPUBorderSurface? = nil) -> UInt64 {
         guard transformAvailable, SpaceHider.failHides.load() == 0 else { return 0 }
         os_unfair_lock_lock(&SpaceHider.pendingClearLock)
         SpaceHider.pendingClear[wid] = nil
@@ -493,7 +543,11 @@ final class SpaceHider {
         if let existing = animSpaces[wid] {
             if borderWid != 0, animBorderWindows[wid] != borderWid {
                 animBorderWindows[wid] = borderWid
-                RawWindowAPI.moveOwnWindows([borderWid], from: borderFromSpace, to: existing)
+                txnQueue.async {
+                    RawWindowAPI.moveOwnWindows([borderWid], from: borderFromSpace, to: existing)
+                }
+                borderSurface?.syncSpace(existing)
+                BorderFollower.shared.updateSpace(existing)
             }
             return existing
         }
@@ -503,7 +557,12 @@ final class SpaceHider {
         animSpaces[wid] = sid
         if borderWid != 0 {
             animBorderWindows[wid] = borderWid
-            RawWindowAPI.moveOwnWindows([borderWid], from: borderFromSpace, to: sid)
+            // Enqueued after acquireSpace's show txn on serial txnQueue so border never lands in a hidden Space.
+            txnQueue.async {
+                RawWindowAPI.moveOwnWindows([borderWid], from: borderFromSpace, to: sid)
+            }
+            borderSurface?.syncSpace(sid)
+            BorderFollower.shared.updateSpace(sid)
         }
         updateCount()
         move([wid], to: sid, isPrivateTarget: true)
@@ -520,14 +579,15 @@ final class SpaceHider {
         os_unfair_lock_unlock(&SpaceHider.pendingClearLock)
         let inv = CGAffineTransform(translationX: -dx, y: -dy)
         txnQueue.async { [self] in
+            // Hold pendingClearLock across stale check AND commit so clearTransformIfLanded's
+            // identity reset cannot land between our check and our commit.
             os_unfair_lock_lock(&SpaceHider.pendingClearLock)
             let stale = SpaceHider.clearedEpoch[wid] == epoch && epoch != 0
-            os_unfair_lock_unlock(&SpaceHider.pendingClearLock)
-            guard !stale else { return }
-            if let txn = txnCreate?(cid)?.takeRetainedValue() {
+            if !stale, let txn = txnCreate?(cid)?.takeRetainedValue() {
                 txnSpaceTransform?(txn, sid, 0, inv)
                 _ = txnCommit?(txn, 0)
             }
+            os_unfair_lock_unlock(&SpaceHider.pendingClearLock)
         }
     }
 
@@ -592,12 +652,9 @@ final class SpaceHider {
         let sizedW = dwNeed <= 2 || abs(bounds.width - entry.target.width) < max(4, dwNeed * 0.5)
         let sizedH = dhNeed <= 2 || abs(bounds.height - entry.target.height) < max(4, dhNeed * 0.5)
         let matched = exact || (movedX && movedY && sizedW && sizedH)
-        if matched {
-            pendingClear[wid] = nil
-            if entry.epoch != 0 { clearedEpoch[wid] = entry.epoch }
-        }
-        os_unfair_lock_unlock(&pendingClearLock)
-        guard matched else { return false }
+        guard matched else { os_unfair_lock_unlock(&pendingClearLock); return false }
+        pendingClear[wid] = nil
+        if entry.epoch != 0 { clearedEpoch[wid] = entry.epoch }
         if let txn = staticTxnCreate?(staticCid)?.takeRetainedValue() {
             staticTxnSpaceTransform?(txn, entry.sid, 0, .identity)
             staticTxnSpaceShape?(txn, entry.sid, nil)
@@ -607,6 +664,7 @@ final class SpaceHider {
             }
             _ = staticTxnCommit?(txn, 0)
         }
+        os_unfair_lock_unlock(&pendingClearLock)
         return true
     }
 
@@ -623,11 +681,18 @@ final class SpaceHider {
         }
         updateCount()
         if restoreBorder != 0, returnSpace != 0 {
-            RawWindowAPI.moveOwnWindows([restoreBorder], from: sid, to: returnSpace)
-        } else if let animBorder, returnSpace != 0 {
-            if RawWindowAPI.evacuateOwnWindowIfIn(animBorder, space: sid, to: returnSpace) {
-                borderSurface?.syncSpaceIfMatching(sid, to: returnSpace)
+            txnQueue.async {
+                RawWindowAPI.moveOwnWindows([restoreBorder], from: sid, to: returnSpace)
             }
+            borderSurface?.syncSpace(returnSpace)
+            BorderFollower.shared.updateSpace(returnSpace)
+        } else if let animBorder, returnSpace != 0 {
+            txnQueue.async {
+                if RawWindowAPI.evacuateOwnWindowIfIn(animBorder, space: sid, to: returnSpace) {
+                    DispatchQueue.main.async { borderSurface?.syncSpaceIfMatching(sid, to: returnSpace) }
+                }
+            }
+            BorderFollower.shared.updateSpace(returnSpace)
         }
         txnQueue.async { [self] in
             if let txn = txnCreate?(cid)?.takeRetainedValue() {
@@ -639,10 +704,20 @@ final class SpaceHider {
         }
         if returnSpace != 0 {
             move([wid], to: returnSpace, isPrivateTarget: isPrivateTarget)
+        } else {
+            removeFromPrivateSpaceOnly(wid)
         }
+        // Release sid only after queued evacuation txn runs and confirms wid left; never pool a dirty Space.
         let gen = tearDownGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [self] in
-            releaseSpace(sid, generation: gen)
+        txnQueue.asyncAfter(deadline: .now() + 0.08) { [self] in
+            let w = wid
+            let spaces = spacesFor?(cid, 0xf, [w] as CFArray)?.takeRetainedValue() as? [NSNumber] ?? []
+            if spaces.contains(where: { $0.uint64Value == sid }) {
+                // Destroy returns any leftover window to Space 1 instead of contaminating spacePool.
+                _ = destroy?(cid, sid)
+            } else {
+                DispatchQueue.main.async { [self] in releaseSpace(sid, generation: gen) }
+            }
         }
     }
 
@@ -777,18 +852,54 @@ final class SpaceHider {
     /// Returns all windows in per-workspace Spaces back to their desktop Space and destroys `wsSpaces`
     /// (used when `workspace_spaces` is turned off on hot reload).
     func tearDownWorkspaceSpaces(returningTo homeFor: (CGWindowID) -> UInt64) {
+        let keys = Array(wsWindows.keys)
         var byHome: [UInt64: [CGWindowID]] = [:]
-        for w in wsWindows.keys {
+        var noHome: [CGWindowID] = []
+        for w in keys {
             let dest = homeFor(w)
-            if dest != 0 { byHome[dest, default: []].append(w) }
+            if dest != 0 { byHome[dest, default: []].append(w) } else { noHome.append(w) }
         }
-        let sids = Array(wsSpaces.values)
+        let sids = Array(Set(wsSpaces.values))
         wsSpaces.removeAll(); wsShown.removeAll(); wsWindows.removeAll()
         for (dest, group) in byHome { move(group, to: dest, isPrivateTarget: false) }
+        for w in noHome { removeFromPrivateSpaceOnly(w) }
         updateCount()
         if !sids.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in
-                for sid in sids { destroyAsync(sid) }
+            // Destroy on txnQueue AFTER all queued evacuation moves complete (serial FIFO), not on a blind timer.
+            txnQueue.async { [self] in
+                for sid in sids { _ = destroy?(cid, sid) }
+            }
+        }
+    }
+
+    /// Evacuates and recycles workspace Spaces belonging to disconnected displays.
+    func pruneOfflineWorkspaceSpaces(validDisplays: Set<CGDirectDisplayID>, homeFor: (CGWindowID) -> UInt64) {
+        var deadKeys = Set<String>()
+        for key in wsSpaces.keys {
+            guard let head = key.split(separator: ":", maxSplits: 1).first,
+                  let d = UInt32(head), validDisplays.contains(d) else {
+                deadKeys.insert(key)
+                continue
+            }
+        }
+        for d in wsShown.keys where !validDisplays.contains(d) { wsShown.removeValue(forKey: d) }
+        guard !deadKeys.isEmpty else { return }
+        var sidsToDestroy: [UInt64] = []
+        for k in deadKeys {
+            if let sid = wsSpaces.removeValue(forKey: k) { sidsToDestroy.append(sid) }
+        }
+        let affected = wsWindows.compactMap { entry -> CGWindowID? in deadKeys.contains(entry.value) ? entry.key : nil }
+        for w in affected {
+            wsWindows[w] = nil
+            let dest = homeFor(w)
+            if dest != 0 { move([w], to: dest, isPrivateTarget: false) }
+            else { removeFromPrivateSpaceOnly(w) }
+        }
+        updateCount()
+        if !sidsToDestroy.isEmpty {
+            let doomed = sidsToDestroy
+            txnQueue.async { [self] in
+                for sid in doomed { _ = destroy?(cid, sid) }
             }
         }
     }
@@ -890,6 +1001,7 @@ final class SpaceHider {
         guard scratchWindows.remove(wid) != nil else { return }
         updateCount()
         if home != 0 { move([wid], to: home, isPrivateTarget: false) }
+        else { removeFromPrivateSpaceOnly(wid) }
     }
 
     /// Animates the scratchpad Space (`dy` slide + subtle uniform `scale` + `alpha`) in ONE ~30 µs txn.
@@ -946,14 +1058,24 @@ final class SpaceHider {
         let pong = AtomicCount()                       // when main last answered, in ms
         pong.set(Int(nowNS() / 1_000_000))
         Thread.detachNewThread {
+            var wasArmed = false
             while true {
+                let isArmed = armed()
+                if isArmed {
+                    if !wasArmed { pong.set(Int(nowNS() / 1_000_000)) }
+                    DispatchQueue.main.async { pong.set(Int(nowNS() / 1_000_000)) }
+                }
+                wasArmed = isArmed
                 Thread.sleep(forTimeInterval: 1)
-                DispatchQueue.main.async { pong.set(Int(nowNS() / 1_000_000)) }
+                guard isArmed else { continue }
                 let silent = Double(Int(nowNS() / 1_000_000) - pong.load()) / 1000
                 if silent > seconds, armed() {
-                    let msg = "main thread not answering for \(Int(silent)) s with hidden windows: restoring and exiting\n"
-                    FileHandle.standardOutput.write(msg.data(using: .utf8)!)
+                    // Unhide first: stdout errors/broken pipes must never prevent recovery.
                     onHang?()
+                    let msg = "main thread not answering for \(Int(silent)) s with hidden windows: restoring and exiting\n"
+                    if let bytes = msg.data(using: .utf8) {
+                        _ = bytes.withUnsafeBytes { Darwin.write(STDOUT_FILENO, $0.baseAddress, $0.count) }
+                    }
                     _exit(3)
                 }
             }
@@ -1011,15 +1133,33 @@ final class SpaceHider {
     /// leaves each window ONLY in `sid`, removing managed and prior private Space memberships in one
     /// step). Dispatches on `txnQueue`; for private targets `txnQueue` confirms WindowServer membership
     /// before later GPU Space-transform commits queued behind it can run.
-    private func move(_ wids: [CGWindowID], to sid: UInt64, isPrivateTarget: Bool) {
+    private func move(_ wids: [CGWindowID], to sid: UInt64, isPrivateTarget: Bool, forgetAfter: Bool = false) {
         guard sid != 0, !wids.isEmpty else { return }
+        let prev: [CGWindowID: UInt64?] = Dictionary(uniqueKeysWithValues: wids.map { ($0, privateSpaceOf[$0]) })
         for w in wids { privateSpaceOf[w] = isPrivateTarget ? sid : nil }
         updateCount()
+        let confirmMs: UInt32 = isPrivateTarget ? 30 : 0
         txnQueue.async {
             guard SpaceHider.failHides.load() == 0 else { return }
-            wids.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                _ = miter_space_assign(base, UInt32(buf.count), sid, 15, isPrivateTarget ? 30 : 0)
+            let rc = wids.withUnsafeBufferPointer { buf -> Int32 in
+                guard let base = buf.baseAddress else { return 0 }
+                return miter_space_assign(base, UInt32(buf.count), sid, 15, confirmMs)
+            }
+            if forgetAfter {
+                for w in wids { miter_space_bridge_forget(UInt32(w)) }
+            }
+            // Roll back privateSpaceOf ONLY when no assign was accepted: -2 setup failure, -3 exception
+            // before send, -5 server NSError rejection, -20 bad args. NEVER roll back on rc == 1 (confirm
+            // timeout AFTER assign was acked — window still lands shortly, measured max ~22 ms), -4
+            // (send timeout, may still land), or -7 (post-send confirm alloc): rolling back on those
+            // desynced privateSpaceOf from compositor and stranded windows invisibly in hidden Space.
+            guard rc == -2 || rc == -3 || rc == -5 || rc == -20 else { return }
+            DispatchQueue.main.async { [self] in
+                let intended: UInt64? = isPrivateTarget ? sid : nil
+                for (w, old) in prev where privateSpaceOf[w] == intended {
+                    if let old { privateSpaceOf[w] = old } else { privateSpaceOf.removeValue(forKey: w) }
+                }
+                updateCount()
             }
         }
     }

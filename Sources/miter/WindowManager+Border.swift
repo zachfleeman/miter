@@ -48,8 +48,9 @@ extension WindowManager {
         }
         // Defer bright border reveal briefly while `unhide()` or new-window placement moves the
         // focused window into its tile (prevents bright border flashing on empty wallpaper).
-        if borderPendingUnhide == f || borderPendingLanding == f {
+        if borderPendingUnhide == f || borderPendingLanding == f || spaceRevealHold == f {
             cancelBorderGlide()
+            border.show(around: nil)
             updateInactiveBorders()
             return
         }
@@ -219,9 +220,11 @@ extension WindowManager {
 
     func cancelBorderGlide() {
         guard let bg = borderGlide else { return }
+        // Cancel a queued/animating server glide via placeToken only when a glide is actually active:
+        // bumping placeToken unconditionally kills pending `place`/`setAlpha(expectedToken:)` placements.
+        border?.surface?.invalidateGlide()
         bg.settleWork?.cancel()
         borderGlide = nil
-        BorderFollower.shared.setGlideActive(false)
     }
 
     func focus(_ target: WindowID, afterFrames: Bool = false, afterSwitch: Bool = false,
@@ -229,6 +232,7 @@ extension WindowManager {
         let prev = focused
         let prevFrame = borderGlide?.rect.current.cg ?? border?.placedFrame ?? borderDrawnAt
         if borderPendingUnhide != nil && borderPendingUnhide != target { borderPendingUnhide = nil }
+        if spaceRevealHold != nil && spaceRevealHold != target { spaceRevealHold = nil }
         let epoch = WindowManager.appSwitch.nextFocusEpoch()
         focused = target
         // Dispatch focus BEFORE border glide/XPC so `_SLPSSetFrontProcessWithOptions` + `AXMain`
@@ -339,7 +343,7 @@ extension WindowManager {
     }
 
     func recheckBorderOrder() {
-        guard border != nil, focused != nil, borderDrawnAt != nil else { return }
+        guard !screenAsleep, !locked, border != nil, focused != nil, borderDrawnAt != nil else { return }
         // One read at a time; a request during it reads again after.
         if orderReading { orderStale = true; return }
         orderReading = true
@@ -348,6 +352,7 @@ extension WindowManager {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.orderReading = false
+                guard !self.screenAsleep, !self.locked else { return }
                 self.lastOrder = order
                 if self.orderStale { self.orderStale = false; self.recheckBorderOrder(); return }
                 guard self.focused != nil, self.borderDrawnAt != nil else { return }
@@ -361,6 +366,7 @@ extension WindowManager {
     /// is how they get there at all: a window that's focused or raised jumps over its border,
     /// so the border follows once the order shows it (ordering it before would be undone).
     func checkBorderOrder(_ order: [WindowID], owners: [WindowID: pid_t], layers: [WindowID: Int]) {
+        guard !screenAsleep, !locked else { return }
         var all = inactiveBorders
         if let border, let f = focused { all[f] = border }
         var moved = false
@@ -752,7 +758,7 @@ extension WindowManager {
     /// While a floating window or overlapping tile is near the border, recheck z-order every 250 ms
     /// (some app-initiated reorders send no event).
     func watchBorderOrder() {
-        guard orderWatch == nil, let f = focused, let m = windows[f], let drawn = borderDrawnAt else { return }
+        guard !screenAsleep, !locked, orderWatch == nil, let f = focused, let m = windows[f], let drawn = borderDrawnAt else { return }
         let reach = drawn.insetBy(dx: -20, dy: -20)
         let tiles = tilesCanCover(m.display)      // then a tile can come in front with no event, too
         let near = windows.contains { wid, w in

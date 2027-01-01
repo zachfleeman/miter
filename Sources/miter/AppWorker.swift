@@ -53,6 +53,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private var axElementsCache: [WindowID: AXUIElement] = [:]
     private var euiWarmUntil: UInt64 = 0
     private var lastPrewarmAt: UInt64 = 0
+    private var euiPrewarmBackoffUntil: UInt64 = 0   // lock-guarded; separate from euiWarmUntil (errors never mark EUI warm)
 
     // Main-thread-owned.
     var observer: AXObserver?
@@ -403,6 +404,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private var pendingDone: [@Sendable (UInt64, Int) -> Void] = []
     private var drainScheduled = false
     private var priority: [() -> Void] = []   // lock-guarded; runs before animation frames
+    private var frontPriority: [() -> Void] = []   // lock-guarded FIFO ahead of priority (inspectCreated arrivals)
     private var deferred: [() -> Void] = []     // lock-guarded; runs after the next frames
     private var stepsSinceFinal = 0   // queue-owned
     // Leased `AXEnhancedUserInterface` suppression (queue-owned): read fresh when starting a new
@@ -448,6 +450,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// on stale WindowServer bounds.
     private var recentlyUnparkedAt: [WindowID: UInt64] = [:]
     private var resizeCostEMA: Double = 0   // ms; guarded by `lock`
+    private var rawSizesSinceSample = 0     // queue-owned: raw size writes since last successful sync timedSetSize
     private var unresponsiveRetries = 0     // queue-owned backoff counter when app is beachballing
     private var unresponsiveRetryWork: DispatchWorkItem?
 
@@ -510,8 +513,11 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
 
     private func timedSetSize(_ el: AXUIElement, _ r: Rect) {
         let t0 = nowNS()
-        setSize(el, r)
+        let err = setSize(el, r)
         let ms = Double(nowNS() - t0) / 1e6
+        // Never learn resize cost from failed/timed-out writes (250 ms timeout spike or 0.1 ms refusal).
+        guard err == .success else { return }
+        rawSizesSinceSample = 0
         lock.lock()
         resizeCostEMA = resizeCostEMA == 0 ? ms : resizeCostEMA * 0.7 + ms * 0.3
         lock.unlock()
@@ -578,6 +584,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     private func drain() {
         while true {
             lock.lock()
+            if !frontPriority.isEmpty {
+                let next = frontPriority.removeFirst()
+                lock.unlock()
+                next()
+                continue
+            }
             if !priority.isEmpty {
                 let next = priority.removeFirst()
                 lock.unlock()
@@ -597,19 +609,18 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             }
             lock.unlock()
             let applied = applyFrames(batch, dones)
+            if !applied {
+                lock.lock()
+                // Frames deferred on hung app: run afterFrames work only AFTER those frames apply,
+                // and always yield queue so unresponsiveRetryWork can fire (no hot-spin on deferred).
+                deferred.insert(contentsOf: after, at: 0)
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
             for w in after {
                 runPriority()
                 w()
-            }
-            if !applied {
-                lock.lock()
-                if priority.isEmpty && deferred.isEmpty {
-                    // Hung app backoff: yield `queue` so `unresponsiveRetryWork` can actually fire.
-                    drainScheduled = false
-                    lock.unlock()
-                    return
-                }
-                lock.unlock()
             }
         }
     }
@@ -662,39 +673,6 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         return nudged
     }
 
-    /// Orders same-batch resizes so vacating movers run before occupying movers (avoids stepping
-    /// onto a sibling's not-yet-vacated rect), breaking cycles (pure swaps) deterministically by index.
-    static func vacateOrdered<T>(_ items: [T], wid: (T) -> WindowID, target: (T) -> Rect,
-                                 current: (WindowID) -> Rect?) -> [T] {
-        guard items.count > 1 else { return items }
-        let n = items.count
-        var deps = [Set<Int>](repeating: [], count: n)   // j in deps[i] means j must precede i
-        for i in 0..<n {
-            let ti = target(items[i])
-            let ci = current(wid(items[i]))
-            for j in 0..<n where j != i {
-                guard let cj = current(wid(items[j])), ti.overlaps(cj) else { continue }
-                if let ci, target(items[j]).overlaps(ci) { continue }   // mutual swap -> cycle break below
-                deps[i].insert(j)
-            }
-        }
-        var out: [T] = []
-        out.reserveCapacity(n)
-        var done = [Bool](repeating: false, count: n)
-        while out.count < n {
-            var pick = -1
-            for i in 0..<n where !done[i] {
-                if deps[i].allSatisfy({ done[$0] }) { pick = i; break }
-            }
-            if pick < 0 {
-                for i in 0..<n where !done[i] { pick = i; break }
-            }
-            done[pick] = true
-            out.append(items[pick])
-        }
-        return out
-    }
-
     /// Executes `plan` on `el`. On SDK 26+ with `updateCycle` true, primes THIS window's own
     /// `UpdateCycle` with a 1 px `AXPosition` nudge immediately before its steps (never a shared
     /// batch prime — priming window 1 does not open window 2's UpdateCycle; measured `halfVBL`
@@ -705,12 +683,23 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                                         updateCycle: Bool,
                                         useRawAX: Bool = false) {
         if useRawAX, let ch = rawChan(for: wid, el: el) {
+            var channelBroken = false
+            // Once channelBroken is set, never send on `ch` again; destroy `ch` only after all steps finish
+            // so no closure touches a freed channel pointer.
             let posStep: (Rect) -> Void = { r in
-                if RawAX.sendPos(ch, r.x, r.y, timeoutMs: 2) == 0 { return }
+                if !channelBroken {
+                    let kr = RawAX.sendPos(ch, r.x, r.y, timeoutMs: 2)
+                    if kr == 0 { return }
+                    if kr != RawAX.sendTimedOut { channelBroken = true }
+                }
                 self.setPosition(el, r)
             }
             let sizeStep: (Rect) -> Void = { r in
-                if RawAX.sendSize(ch, r.width, r.height, timeoutMs: 2) == 0 { return }
+                if !channelBroken {
+                    let kr = RawAX.sendSize(ch, r.width, r.height, timeoutMs: 2)
+                    if kr == 0 { self.rawSizesSinceSample += 1; return }
+                    if kr != RawAX.sendTimedOut { channelBroken = true }
+                }
                 self.timedSetSize(el, r)
             }
             if updateCycle, let nudge = AppWorker.primeNudgeRect(cur: cur, target: target) {
@@ -728,6 +717,10 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             case .sizeThenMove:
                 sizeStep(target)
                 if posChanged { posStep(target) }
+            }
+            if channelBroken {
+                rawFailedWids.insert(wid)
+                dropRawChan(wid, clearFailure: false)
             }
             return
         }
@@ -766,8 +759,14 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         let unresponsive = psn.map { SkyLight.isAppUnresponsive(psn: $0) } ?? SkyLight.isAppUnresponsive(pid: pid)
         if !batch.isEmpty, unresponsive {
             lock.lock()
-            for (wid, req) in batch where pending[wid] == nil {
-                pending[wid] = req
+            for (wid, req) in batch {
+                if let cur = pending[wid] {
+                    // Keep newer pending rect/flags, but never lose an un-applied size write from older req.
+                    let effMoveOnly = cur.isPark ? true : (cur.moveOnly && req.moveOnly)
+                    pending[wid] = (cur.rect, cur.final, effMoveOnly, cur.isPark, cur.parkDisplay)
+                } else {
+                    pending[wid] = req
+                }
             }
             if !dones.isEmpty {
                 pendingDone.insert(contentsOf: dones, at: 0)
@@ -780,7 +779,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 guard let self else { return }
                 self.unresponsiveRetryWork = nil
                 self.lock.lock()
-                let hasWork = !self.pending.isEmpty || !self.pendingDone.isEmpty || !self.deferred.isEmpty || !self.priority.isEmpty
+                let hasWork = !self.pending.isEmpty || !self.pendingDone.isEmpty || !self.deferred.isEmpty
+                    || !self.priority.isEmpty || !self.frontPriority.isEmpty
                 let schedule = hasWork && !self.drainScheduled
                 if schedule { self.drainScheduled = true }
                 self.lock.unlock()
@@ -797,6 +797,11 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
         var finals: [(WindowID, Rect, AXUIElement, Int, Rect?, Bool)] = []   // …, frame before, crossed displays
         // Strict 3-tier order: 0 = non-park moveOnly, 1 = non-park resize, 2 = park (incoming unparks ALWAYS precede outgoing parks).
+        let workRank: ((WindowID, Rect, AXUIElement, Bool, Bool, Bool, CGDirectDisplayID?, Int)) -> Int = { [self] w in
+            if w.5 { return 2 }
+            let isMove = w.4 || (self.lastApplied[w.0].map { $0.width == w.1.width && $0.height == w.1.height } ?? false)
+            return isMove ? 0 : 1
+        }
         let work = batch.compactMap { (wid, req) -> (WindowID, Rect, AXUIElement, Bool, Bool, Bool, CGDirectDisplayID?, Int)? in
             guard let el = elements[wid] else {
                 if req.final { onSettled?(wid, nil) }
@@ -816,12 +821,7 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             }
             return (wid, req.rect, el, req.final, req.moveOnly, req.isPark, req.parkDisplay, generation[wid] ?? 0)
         }.sorted { a, b in
-            func rank(_ w: (WindowID, Rect, AXUIElement, Bool, Bool, Bool, CGDirectDisplayID?, Int)) -> Int {
-                if w.5 { return 2 }
-                let isMove = w.4 || (lastApplied[w.0].map { $0.width == w.1.width && $0.height == w.1.height } ?? false)
-                return isMove ? 0 : 1
-            }
-            let ra = rank(a), rb = rank(b)
+            let ra = workRank(a), rb = workRank(b)
             if ra != rb { return ra < rb }
             // Within resizing items, put position-changing windows first (deterministic order and
             // lets `.via` or prime open AppKit's UpdateCycle before size-only siblings).
@@ -885,10 +885,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                         if posChg { hasPosResize = true }
                         if let layout = AppWorker.displayLayout(for: rect) {
                             if batchDispID == nil { batchDispID = layout.id }
-                            let useDirect = layout.own.holds(rect)
-                            let p: MovePlan = useDirect ? .moveThenSize
-                                : MovePlan.make(from: cur, to: rect, on: layout.own, others: layout.others, allowOverhang: true)
-                            if !useDirect, case .sizeThenMove = p { hasSizeThenMove = true }
+                            let p = MovePlan.resizePlan(from: cur, to: rect, on: layout.own, others: layout.others, allowDirect: isSDK26)
+                            if case .sizeThenMove = p { hasSizeThenMove = true }
                         }
                     }
                     if resizeCount > 0, let dispID = batchDispID,
@@ -913,8 +911,10 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                     }
                 }
 
-                let orderedRun = AppWorker.vacateOrdered(toRun, wid: { $0.0 }, target: { $0.1 },
-                                                         current: { lastApplied[$0] })
+                let runOrder = VacateOrder.indices(targets: toRun.map(\.1),
+                                                   currents: toRun.map { lastApplied[$0.0] },
+                                                   ranks: toRun.map(workRank))
+                let orderedRun = runOrder.map { toRun[$0] }
 
                 // Parallel raw send for `final: true` fast-resizer SDK 26+ resize groups only: sending
                 // A's primed pos+size and B's primed pos+size concurrently at one instant lets AppKit
@@ -925,7 +925,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                 // `RawAX.send*`. Prime failure marks bit 4 (skipping target sends) so sync prime replays
                 // before target pos+size on `queue`; all bookkeeping runs on `queue` after barrier.
                 var parallelDone = Set<WindowID>()
-                if isSDK26, resizeCostMs > 0, resizeCostMs < 12.0 {
+                // Periodically bypass RawAX for one batch so timedSetSize re-samples EMA and closes gate if app slowed.
+                if isSDK26, resizeCostMs > 0, resizeCostMs < 12.0, rawSizesSinceSample < 24 {
                     var group: [ParallelRawJob.Item] = []
                     for (wid, rect, el, final, moveOnly, isPark, _, startGen) in orderedRun {
                         guard final, !moveOnly, !isPark, elements[wid] != nil, (generation[wid] ?? 0) == startGen else { continue }
@@ -934,44 +935,76 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                         lock.unlock()
                         if superseded { continue }
                         guard let cur = lastApplied[wid] ?? SkyLight.bounds(wid).map({ Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }) else { continue }
-                        let sizeChanged = abs(cur.width - rect.width) > 0.5 || abs(cur.height - rect.height) > 0.5
+                        // Honor cell-snapped already-sized windows: never send redundant raw setSize (SIGWINCH/reflow).
+                        let matchesSnapped: Bool = {
+                            guard let snap = snappedSize[wid] else { return false }
+                            return abs(snap.asked.width - rect.width) <= 0.5 && abs(snap.asked.height - rect.height) <= 0.5
+                                && abs(cur.width - snap.actual.width) <= 1.0 && abs(cur.height - snap.actual.height) <= 1.0
+                        }()
+                        let sizeChanged = !matchesSnapped && (abs(cur.width - rect.width) > 0.5 || abs(cur.height - rect.height) > 0.5)
                         let posChanged = abs(cur.x - rect.x) > 0.5 || abs(cur.y - rect.y) > 0.5
                         guard sizeChanged, posChanged else { continue }
                         let srcDisp = AppWorker.displayInfo(for: cur), dstDisp = AppWorker.displayInfo(for: rect)
                         if srcDisp != nil && dstDisp != nil && srcDisp!.index != dstDisp!.index { continue }
-                        guard let layout = AppWorker.displayLayout(for: rect), layout.own.holds(rect) else { continue }
+                        // Parallel raw job sends primed nudge -> pos -> size: only eligible when .moveThenSize is the plan.
+                        guard let layout = AppWorker.displayLayout(for: rect),
+                              MovePlan.resizePlan(from: cur, to: rect, on: layout.own, others: layout.others, allowDirect: true) == .moveThenSize
+                        else { continue }
                         guard let ch = rawChan(for: wid, el: el) else { continue }
                         group.append(ParallelRawJob.Item(wid: wid, el: el, rect: rect, cur: cur, nudge: AppWorker.primeNudgeRect(cur: cur, target: rect),
                                                          ch: ch, final: final, startGen: startGen))
                     }
                     if group.count >= 2 {
                         let job = ParallelRawJob(items: group)
+                        // Bit 0x100 = non-timeout channel send error (retire channel on queue). Bits 0/1/2 keep
+                        // applyParallelFallback's 3-bit meaning (1 = pos failed, 2 = size failed, 4 = prime failed).
                         DispatchQueue.concurrentPerform(iterations: job.items.count) { idx in
                             let it = job.items[idx]
-                            if let nudge = it.nudge, RawAX.sendPos(it.ch, nudge.x, nudge.y, timeoutMs: 2) != 0 {
-                                // Prime didn't queue (saturated port): NEVER send unprimed pos+size from
-                                // this thread — mark full sync-primed replay on `queue` (bit 4).
-                                job.status[idx] = 4
-                                return
+                            if let nudge = it.nudge {
+                                let nk = RawAX.sendPos(it.ch, nudge.x, nudge.y, timeoutMs: 2)
+                                if nk != 0 {
+                                    job.status[idx] = Int32(4) | (nk != RawAX.sendTimedOut ? Int32(0x100) : 0)
+                                    return
+                                }
                             }
                             let k1 = RawAX.sendPos(it.ch, it.rect.x, it.rect.y, timeoutMs: 2)
+                            if k1 != 0 {
+                                // Never send size after failed pos (size would apply at old/clamped origin): replay pos+size in order.
+                                job.status[idx] = Int32(3) | (k1 != RawAX.sendTimedOut ? Int32(0x100) : 0)
+                                return
+                            }
                             let k2 = RawAX.sendSize(it.ch, it.rect.width, it.rect.height, timeoutMs: 2)
-                            job.status[idx] = (k1 != 0 ? 1 : 0) | (k2 != 0 ? 2 : 0)
+                            job.status[idx] = (k2 != 0 ? Int32(2) : Int32(0)) | (k2 != 0 && k2 != RawAX.sendTimedOut ? Int32(0x100) : 0)
                         }
                         for (i, it) in group.enumerated() {
-                            AppWorker.applyParallelFallback(job.status[i], prime: {
-                                _ = self.primeUpdateCycle(it.el, cur: it.cur, target: it.rect)
-                            }, pos: {
-                                self.setPosition(it.el, it.rect)
-                            }, size: {
-                                self.timedSetSize(it.el, it.rect)
-                            })
+                            let st = job.status[i]
                             parallelDone.insert(it.wid)
-                            guard elements[it.wid] != nil, (generation[it.wid] ?? 0) == it.startGen else { continue }
+                            guard elements[it.wid] != nil else { continue }
                             lock.lock()
                             let superseded = pending[it.wid].map { !$0.moveOnly || $0.isPark } ?? false
                             lock.unlock()
-                            if superseded { continue }
+                            if (generation[it.wid] ?? 0) != it.startGen { continue }
+                            if superseded {
+                                // Raw messages already left for R1, but R2 superseded it: emit NO stale fallback writes
+                                // and invalidate lastApplied so next drain cannot dedup R2 against stale lastApplied.
+                                lastApplied[it.wid] = nil
+                                generation[it.wid] = it.startGen &+ 1
+                                continue
+                            }
+                            if (st & 0x100) != 0 {
+                                rawFailedWids.insert(it.wid)
+                                dropRawChan(it.wid, clearFailure: false)
+                            }
+                            if (st & 0x7) != 0 {
+                                AppWorker.applyParallelFallback(st & 0x7, prime: {
+                                    _ = self.primeUpdateCycle(it.el, cur: it.cur, target: it.rect)
+                                }, pos: {
+                                    self.setPosition(it.el, it.rect)
+                                }, size: {
+                                    self.timedSetSize(it.el, it.rect)
+                                })
+                            }
+                            if (st & 2) == 0 { rawSizesSinceSample += 1 }
                             lastApplied[it.wid] = it.rect
                             recentlyUnparkedAt[it.wid] = nowNS()
                             let g = (generation[it.wid] ?? 0) + 1
@@ -996,7 +1029,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                         if !final, !isPark, let ch = rawChan(for: wid, el: el) {
                             // Pure non-blocking send (timeout 0): when target's AX port is momentarily
                             // saturated, skip this stale intermediate animation frame instead of queueing it.
-                            if RawAX.sendPos(ch, rect.x, rect.y, timeoutMs: 0) == 0 {
+                            let kr = RawAX.sendPos(ch, rect.x, rect.y, timeoutMs: 0)
+                            if kr == 0 {
                                 lastApplied[wid] = Rect(x: rect.x, y: rect.y,
                                                         width: previous?.width ?? rect.width,
                                                         height: previous?.height ?? rect.height)
@@ -1004,8 +1038,13 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                                 generation[wid] = g
                                 recentlyUnparkedAt[wid] = nowNS()
                                 unverified.insert(wid)
+                                continue
                             }
-                            continue
+                            if kr == RawAX.sendTimedOut { continue }
+                            // Non-timeout failure (dead port/invalid right): retire channel (also blocks 120 Hz recreate)
+                            // and fall through to sync setPosition so this frame still lands.
+                            rawFailedWids.insert(wid)
+                            dropRawChan(wid, clearFailure: false)
                         }
                         setPosition(el, rect)
                         lastApplied[wid] = Rect(x: rect.x, y: rect.y,
@@ -1093,17 +1132,16 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
                         // (`animate_resizes = false` up-front resize is `final: false` and was unprimed).
                         let usesUpdateCycle = sizeChanged && posChanged && cur != nil && isSDK26
                         if let cur, let layout = AppWorker.displayLayout(for: rect) {
-                            // With per-window UpdateCycle priming, target inside `own` lands atomically
-                            // via direct `.moveThenSize` — `.via` teleports the window for ~1 frame in
-                            // ~48% of refresh intervals even when `final: true` (measured on 27.3.1).
-                            let plan: MovePlan = (usesUpdateCycle && layout.own.holds(rect))
-                                ? .moveThenSize
-                                : MovePlan.make(from: cur, to: rect, on: layout.own, others: layout.others, allowOverhang: true)
+                            // Preserve MovePlan's seam-safe .sizeThenMove; only convert safe outer .via to
+                            // primed .moveThenSize on SDK 26+ UpdateCycle path (never override onto `others`).
+                            let plan = MovePlan.resizePlan(from: cur, to: rect, on: layout.own, others: layout.others,
+                                                          allowDirect: usesUpdateCycle)
                             // Non-blocking back-to-back pos+size only coalesces atomically when the
                             // app's `setSize` is fast (<12 ms): on 20 ms `setFrameSize` apps (`slow20`)
                             // unblocked raw sends split pos+size (`31/72` half vs `2/72` with sync
                             // `timedSetSize`), whereas per-window primed sync keeps `half` at 2/72.
-                            let allowRawResize = resizeCostMs > 0 && resizeCostMs < 12.0
+                            // Re-sample via sync timedSetSize every ~24 raw size writes so EMA cannot freeze.
+                            let allowRawResize = resizeCostMs > 0 && resizeCostMs < 12.0 && rawSizesSinceSample < 24
                             applyPlannedMoveResize(el, wid: wid, cur: cur, target: rect, plan: plan,
                                                    posChanged: posChanged, updateCycle: usesUpdateCycle,
                                                    useRawAX: allowRawResize)
@@ -1135,6 +1173,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         let elapsed = nowNS() - t0
         for done in dones { done(elapsed, steps) }
 
+        // Sweep channels whose replies reported AXError even on batches with no `final` frames.
+        let badRawWids = rawChans.filter { RawAX.errorCount($0.value) >= 4 }.map(\.key)
+        for wid in badRawWids {
+            rawFailedWids.insert(wid)
+            dropRawChan(wid, clearFailure: false)
+        }
         guard !finals.isEmpty else { return true }
         // Fast 1-frame (+8 ms) heal for cross-display async screen-change clamps (e.g. Chromium
         // finishing `NSWindowDidChangeScreenNotification` one runloop turn after `applyFrames`).
@@ -1161,11 +1205,6 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         // if it isn't where asked (`settle`).
         let settled = finals
         queue.asyncAfter(deadline: .now() + 0.025) { [self] in
-            let badRawWids = rawChans.filter { RawAX.errorCount($0.value) >= 4 }.map(\.key)
-            for wid in badRawWids {
-                rawFailedWids.insert(wid)
-                dropRawChan(wid, clearFailure: false)
-            }
             var off: [(WindowID, Rect, AXUIElement, Int, Rect?, Rect)] = []
             for (wid, rect, el, g, before, crossed) in settled where generation[wid] == g {
                 // Fast path: WindowServer bounds (~12 µs, zero app IPC) confirm exact or cell-snapped landing.
@@ -1440,24 +1479,32 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         euiLeaseDepth += 1
         writes()
         euiLeaseDepth -= 1
-        if euiLeaseDepth == 0 && euiHeldOff {
-            euiLeaseGen &+= 1
-            let g = euiLeaseGen
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.euiLeaseDepth == 0, self.euiHeldOff, self.euiLeaseGen == g else { return }
-                self.lock.lock()
-                let busy = !self.pending.isEmpty
-                self.lock.unlock()
-                guard !busy else { return }
-                self.euiHeldOff = false
-                self.euiCheckedUntil = 0
-                self.lock.lock(); self.euiWarmUntil = 0; self.lock.unlock()
-                self.euiRestoreWork = nil
-                AXUIElementSetAttributeValue(self.axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        if euiLeaseDepth == 0 && euiHeldOff { scheduleEUIRestore() }
+    }
+
+    /// Queue only. Re-arms itself while `pending` still has work (including isPark-only batches that
+    /// skip `quietly`), so `AXEnhancedUserInterface` is never leaked at `false` after park/no-op drains.
+    private func scheduleEUIRestore() {
+        euiRestoreWork?.cancel()
+        euiLeaseGen &+= 1
+        let g = euiLeaseGen
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.euiLeaseDepth == 0, self.euiHeldOff, self.euiLeaseGen == g else { return }
+            self.lock.lock()
+            let busy = !self.pending.isEmpty || !self.frontPriority.isEmpty || !self.priority.isEmpty
+            self.lock.unlock()
+            if busy {
+                self.scheduleEUIRestore()
+                return
             }
-            euiRestoreWork = work
-            queue.asyncAfter(deadline: .now() + 0.22, execute: work)
+            self.euiHeldOff = false
+            self.euiCheckedUntil = 0
+            self.lock.lock(); self.euiWarmUntil = 0; self.lock.unlock()
+            self.euiRestoreWork = nil
+            AXUIElementSetAttributeValue(self.axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         }
+        euiRestoreWork = work
+        queue.asyncAfter(deadline: .now() + 0.22, execute: work)
     }
 
     /// Checks a minimum that's only supposed (another window's, or one a resize ran into): asks
@@ -1670,7 +1717,8 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// never waits behind queued rescans or focus reads).
     private func urgentFront(_ work: @escaping () -> Void) {
         lock.lock()
-        priority.insert(work, at: 0)
+        // FIFO among front-priority arrivals (window-creation order), ahead of older `urgent` items.
+        frontPriority.append(work)
         let schedule = !drainScheduled
         drainScheduled = true
         lock.unlock()
@@ -1680,9 +1728,12 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// Run any urgent work (queue only).
     private func runPriority() {
         lock.lock()
+        let front = frontPriority
+        frontPriority = []
         let urgent = priority
         priority = []
         lock.unlock()
+        for w in front { w() }
         for w in urgent { w() }
     }
 
@@ -1728,10 +1779,17 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
     /// from a `Workgroup` `USER_INTERACTIVE` thread so XNU's Mach QoS voucher (`voucher_mach_msg_set`)
     /// wakes App-Napped background apps onto P-cores 40–100 ms before the switch key lands, while
     /// pre-populating `euiCheckedUntil` so the switch pays zero EUI read overhead.
+    var needsPrewarm: Bool {
+        let now = nowNS()
+        lock.lock(); defer { lock.unlock() }
+        return now >= euiWarmUntil && now >= euiPrewarmBackoffUntil
+            && now &- lastPrewarmAt >= 400_000_000 && pending.isEmpty
+    }
+
     func prewarm() {
         let now = nowNS()
         lock.lock()
-        let skip = now < euiWarmUntil || now &- lastPrewarmAt < 400_000_000 || !pending.isEmpty
+        let skip = now < euiWarmUntil || now < euiPrewarmBackoffUntil || now &- lastPrewarmAt < 400_000_000 || !pending.isEmpty
         if !skip { lastPrewarmAt = now }
         lock.unlock()
         guard !skip else { return }
@@ -1739,17 +1797,20 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
             if euiLeaseDepth > 0 || euiHeldOff { return }
             let hung = psn.map { SkyLight.isAppUnresponsive(psn: $0) } ?? SkyLight.isAppUnresponsive(pid: pid)
             if hung { return }
-            let t = nowNS()
-            if t < euiCheckedUntil { return }
+            if nowNS() < euiCheckedUntil { return }
             var v: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, &v)
+            let end = nowNS()
             if err == .success, (v as? NSNumber)?.boolValue == true {
                 // App has EUI enabled: do not leave it toggled off on a speculative modifier press.
-                return
+                lock.lock(); euiPrewarmBackoffUntil = end &+ 1_000_000_000; lock.unlock()
             } else if err == .success || err == .attributeUnsupported || err == .noValue {
-                let until = t &+ 2_000_000_000
+                let until = end &+ 2_000_000_000
                 euiCheckedUntil = until
                 lock.lock(); euiWarmUntil = until; lock.unlock()
+            } else {
+                // Timeout/error: back off 2 s on queue without marking EUI confirmed-warm.
+                lock.lock(); euiPrewarmBackoffUntil = end &+ 2_000_000_000; lock.unlock()
             }
         }
     }
@@ -1847,6 +1908,13 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         urgent { [self] in
             lastApplied[new] = rect
             if let r = parkedFrom.removeValue(forKey: old) { parkedFrom[new] = r }
+            // Runs after inspectCreated on serial queue: heal physical size if a speculative prePlace
+            // resized `new` before main recognized it as a tab replacement.
+            if let rect, let el = elements[new], let b = SkyLight.bounds(new),
+               AppWorker.differ(Rect(x: b.minX, y: b.minY, width: b.width, height: b.height), rect, by: 2) {
+                if abs(b.width - rect.width) > 2 || abs(b.height - rect.height) > 2 { timedSetSize(el, rect) }
+                if abs(b.minX - rect.x) > 1 || abs(b.minY - rect.y) > 1 { setPosition(el, rect) }
+            }
         }
     }
 
@@ -2083,11 +2151,11 @@ final class AppWorker: @unchecked Sendable {   // guarded by `queue` and `lock`
         }
     }
 
-    private func setSize(_ el: AXUIElement, _ r: Rect) {
+    @discardableResult
+    private func setSize(_ el: AXUIElement, _ r: Rect) -> AXError {
         var s = CGSize(width: r.width, height: r.height)
-        if let v = AXValueCreate(.cgSize, &s) {
-            AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, v)
-        }
+        guard let v = AXValueCreate(.cgSize, &s) else { return .failure }
+        return AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, v)
     }
 
     private func frame(of el: AXUIElement) -> Rect? {

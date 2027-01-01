@@ -525,16 +525,46 @@ extension WindowManager {
         stagePollQueue.asyncAfter(deadline: .now() + .milliseconds(5)) { finish(notifyStage: true) }
     }
 
-    /// Merges any intermediate RT-paced `moveOnly` positions/springs back into `@MainActor` state
+    /// Merges in-flight RT-paced `moveOnly` positions/springs back into `@MainActor` state
     /// before retargeting, canceling, dragging, or closing animated windows.
     func applyFastMoveSync(_ synced: [FastMoveSyncState]) {
-        for s in synced {
+        for s in synced where !s.landed {
             guard windows[s.wid] != nil, var a = anims[s.wid] else { continue }
             shown[s.wid] = s.shown
             a.spring = s.spring
             a.lastStepNS = s.lastStepNS
             anims[s.wid] = a
         }
+    }
+
+    /// Finalizes tracks that landed on the RT pacer through the shared landing completion path
+    /// (sending `final: true`, clearing `anims`, updating borders/minimums) and resumes remaining tracks.
+    private func finishFastMoveLanding(_ synced: [FastMoveSyncState]) {
+        var stillMoving: [FastMoveSyncState] = []
+        var landedPosOnly: [pid_t: [(WindowID, Rect)]] = [:]
+        var removedLanded = false
+        for s in synced {
+            if s.landed {
+                removedLanded = true
+                if let a = anims[s.wid], windows[s.wid] != nil {
+                    shown[s.wid] = a.to
+                    landedPosOnly[a.pid, default: []].append((s.wid, a.to))
+                }
+                anims[s.wid] = nil
+            } else {
+                stillMoving.append(s)
+            }
+        }
+        applyFastMoveSync(stillMoving)
+        finishLandings(landedPosOnly: landedPosOnly, landedResize: [:], compLanded: [],
+                       movingPosOnly: [:], movingResize: [:])
+        if removedLanded, landedPosOnly.isEmpty {
+            BorderFollower.shared.setAnimating(Set(anims.keys))
+        }
+        if hasActiveAnimations {
+            installFastMoveTracksIfEligible()
+        }
+        stopTickerIfIdle()
     }
 
     func syncFastMoveTracks() {
@@ -572,13 +602,9 @@ extension WindowManager {
     }
 
     func ensureTickerRunning(initialPresentNS: UInt64? = nil) {
-        displayLink.onFastLandedSync = { [weak self] presentNS, synced in
+        displayLink.onFastLandedSync = { [weak self] _, synced in
             guard let self else { return }
-            self.applyFastMoveSync(synced)
-            self.tickAll(presentNS: presentNS, dt: 0.01)
-            if self.hasActiveAnimations {
-                self.installFastMoveTracksIfEligible()
-            }
+            self.finishFastMoveLanding(synced)
         }
         displayLink.onTimingFallbackSync = { [weak self] synced in
             self?.applyFastMoveSync(synced)
@@ -627,7 +653,6 @@ extension WindowManager {
     }
 
     func tickWindowAnims(presentNS: UInt64) {
-        let now = nowNS()
         let duration = max(1e-6, config.animationDuration) * 1e9
         var movingResize: [pid_t: [(WindowID, Rect)]] = [:]
         var movingPosOnly: [pid_t: [(WindowID, Rect)]] = [:]
@@ -710,6 +735,16 @@ extension WindowManager {
                 }
             }
         }
+        finishLandings(landedPosOnly: landedPosOnly, landedResize: landedResize, compLanded: compLanded,
+                       movingPosOnly: movingPosOnly, movingResize: movingResize)
+    }
+
+    private func finishLandings(landedPosOnly: [pid_t: [(WindowID, Rect)]],
+                                landedResize: [pid_t: [(WindowID, Rect)]],
+                                compLanded: [WindowID],
+                                movingPosOnly: [pid_t: [(WindowID, Rect)]],
+                                movingResize: [pid_t: [(WindowID, Rect)]]) {
+        let now = nowNS()
         let anyLanded = !landedPosOnly.isEmpty || !landedResize.isEmpty
         if anyLanded { BorderFollower.shared.setAnimating(Set(anims.keys)) }
         for (pid, batch) in movingPosOnly { workers[pid]?.submit(batch, final: false, moveOnly: true) }

@@ -257,14 +257,33 @@ enum KeyPreset: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Best-effort detection of which preset matches the active `[keys]` bindings.
-    static func detect(from rawKeys: [(combo: String, value: TOMLValue)]) -> KeyPreset? {
-        func has(_ combo: String) -> Bool {
-            rawKeys.contains { KeyCombo.same($0.combo, combo) }
+    /// Normalized `[keys]` tables of the built-in presets, parsed once for exact preset detection.
+    @MainActor private static let presetKeyMaps: [KeyPreset: [String: TOMLValue]] = {
+        var out: [KeyPreset: [String: TOMLValue]] = [:]
+        for preset in KeyPreset.allCases {
+            var p = TOMLParser("[keys]\n" + preset.tomlBody)
+            let entries = (try? p.parse()) ?? []
+            var map: [String: TOMLValue] = [:]
+            for e in entries where e.section == "keys" {
+                map[KeyCombo.normalize(e.key) ?? e.key] = e.value
+            }
+            out[preset] = map
         }
-        if has("Meta + 1") && has("Meta + W") && has("Meta + Tab") { return .command }
-        if has("Ctrl + Alt + 1") && has("Ctrl + Alt + H") && !has("Alt + 1") { return .ctrlOption }
-        if has("Alt + 1") && has("Alt + H") && !has("Meta + 1") { return .option }
+        return out
+    }()
+
+    /// Exact detection: `[keys]` matches a built-in preset only when its full binding table matches.
+    @MainActor static func detect(from rawKeys: [(combo: String, value: TOMLValue)]) -> KeyPreset? {
+        var map: [String: TOMLValue] = [:]
+        map.reserveCapacity(rawKeys.count)
+        for row in rawKeys {
+            map[KeyCombo.normalize(row.combo) ?? row.combo] = row.value
+        }
+        // Reject duplicate normalized combos and extra/missing keys.
+        guard map.count == rawKeys.count else { return nil }
+        for preset in KeyPreset.allCases {
+            if presetKeyMaps[preset] == map { return preset }
+        }
         return nil
     }
 
