@@ -202,8 +202,8 @@ final class ParkingCovers {
         let gen = paintGen[id]!
         let box = SendableScreen(value: screen)
         // Run WallpaperAgent XPC (`desktopImageURL` / `desktopImageOptions`) and thumbnail decoding
-        // completely off `@MainActor` so a cold WallpaperAgent wake never stalls input or switches.
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        // off `@MainActor` at `.userInitiated` QoS so cold corner-park covers paint promptly without stalling input.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let wpOpts = NSWorkspace.shared.desktopImageOptions(for: box.value) ?? [:]
             let wpFill = (wpOpts[.fillColor] as? NSColor)?.usingColorSpace(.sRGB)?.cgColor
                 ?? CGColor(gray: 0.08, alpha: 1)
@@ -286,14 +286,31 @@ final class ParkingCovers {
         }
     }
 
-    /// Inspects `Index.plist` off-main for THIS display's active aerial/video providers only.
-    /// Never scans other displays or `SystemDefault`/`AllSpacesAndDisplays` templates first (which
-    /// would paint solid fallback bars over a static wallpaper merely because `SystemDefault` uses aerials).
+    nonisolated private static let indexCacheLock = NSLock()
+    nonisolated(unsafe) private static var indexCache: (mtime: TimeInterval, size: UInt64, root: [String: Any])?
+
+    /// Inspects `Index.plist` off-main for THIS display's active `"Desktop"` aerial/video providers
+    /// only (never `"Idle"` screensaver providers!), caching the parsed plist by `(mtime, size)`.
     nonisolated static func usesDynamicWallpaperProvider(forDisplayID displayID: CGDirectDisplayID) -> Bool {
         let path = NSString(string: "~/Library/Application Support/com.apple.wallpaper/Store/Index.plist").expandingTildeInPath
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return false }
-        let uuid = CGDisplayCreateUUIDFromDisplayID(displayID).map { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String } ?? ""
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return false }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        indexCacheLock.lock()
+        let cached = indexCache
+        indexCacheLock.unlock()
+        let root: [String: Any]
+        if let cached, cached.mtime == mtime, cached.size == size {
+            root = cached.root
+        } else {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                  let parsed = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return false }
+            indexCacheLock.lock()
+            indexCache = (mtime, size, parsed)
+            indexCacheLock.unlock()
+            root = parsed
+        }
+        let uuid = SkyLight.displayUUIDString(displayID) ?? ""
         return hasDynamicWallpaperProvider(root: root, displayUUID: uuid)
     }
 
@@ -314,20 +331,35 @@ final class ParkingCovers {
             walk(node)
             return out
         }
+        func desktopProviders(in entry: Any?) -> [String] {
+            guard let dict = entry as? [String: Any] else { return [] }
+            return providers(in: dict["Desktop"])
+        }
         func isDynamic(_ p: String) -> Bool {
             p.contains("aerial") || p.contains("video") || p.contains("macintosh")
         }
-        // `Index.plist` `Displays` is keyed by display UUID and holds `Desktop.Content.Choices` /
-        // `Idle...Choices`; `SystemDefault` and `AllSpacesAndDisplays` are templates. Only consult a
-        // template when this display has no user-specific entry with providers.
-        var userProviders: [String] = []
-        if !uuid.isEmpty, let displays = root["Displays"] as? [String: Any], let entry = displays[uuid] {
-            userProviders = providers(in: entry)
+        // Strictly check ONLY `"Desktop"` subtrees (never `"Idle"` screensaver configs) in
+        // precedence order: Displays[uuid] → Spaces → AllSpacesAndDisplays → SystemDefault.
+        if !uuid.isEmpty, let displays = root["Displays"] as? [String: Any] {
+            let p = desktopProviders(in: displays[uuid])
+            if !p.isEmpty { return p.contains(where: isDynamic) }
         }
-        if !userProviders.isEmpty { return userProviders.contains(where: isDynamic) }
-        let fallback = providers(in: root["SystemDefault"])
-        if !fallback.isEmpty { return fallback.contains(where: isDynamic) }
-        return providers(in: root["AllSpacesAndDisplays"]).contains(where: isDynamic)
+        if let spaces = root["Spaces"] as? [String: Any] {
+            var spaceProvs: [String] = []
+            for entry in spaces.values {
+                guard let spDict = entry as? [String: Any] else { continue }
+                if !uuid.isEmpty, let spDisps = spDict["Displays"] as? [String: Any] {
+                    spaceProvs += desktopProviders(in: spDisps[uuid])
+                }
+                if spaceProvs.isEmpty {
+                    spaceProvs += desktopProviders(in: spDict["Default"])
+                }
+            }
+            if !spaceProvs.isEmpty { return spaceProvs.contains(where: isDynamic) }
+        }
+        let allSpaces = desktopProviders(in: root["AllSpacesAndDisplays"])
+        if !allSpaces.isEmpty { return allSpaces.contains(where: isDynamic) }
+        return desktopProviders(in: root["SystemDefault"]).contains(where: isDynamic)
     }
 
     /// Render the wallpaper strip as macOS lays it out on `display`.

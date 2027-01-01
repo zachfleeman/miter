@@ -5,7 +5,25 @@ import Foundation
 enum CtlSocket {
     static var directory: String { NSString(string: "~/Library/Application Support/miter").expandingTildeInPath }
     static var path: String { directory + "/ctl.sock" }
+    static var lockPath: String { directory + "/miter.lock" }
     nonisolated(unsafe) private static var listener: DispatchSourceRead?
+    nonisolated(unsafe) private static var lockFD: Int32 = -1
+
+    /// Acquires an exclusive non-blocking process lock in `directory` so two simultaneous launches
+    /// cannot race past `otherRunning()` and unlink each other's socket.
+    static func acquireInstanceLock() -> Bool {
+        try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        chmod(directory, 0o700)
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return true }   // fail open to socket check if filesystem disallows flock
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return false
+        }
+        lockFD = fd
+        return true
+    }
 
     private static func address() -> sockaddr_un? {
         var addr = sockaddr_un()
@@ -82,7 +100,7 @@ enum CtlSocket {
                 return
             }
             guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }   // empty: otherRunning's probe
-            Workgroup.shared.beginBurst()
+            Workgroup.shared.beginBurstSync()
             let reply = DispatchQueue.main.sync { MainActor.assumeIsolated { handle(text) } }
             let bytes = Array((reply + "\n").utf8)       // always one byte at least: "answered"
             var sent = 0

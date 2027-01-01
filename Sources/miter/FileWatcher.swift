@@ -12,12 +12,11 @@ final class FileWatcher {
     nonisolated(unsafe) private var linkDirSource: DispatchSourceFileSystemObject?
     nonisolated(unsafe) private var pending: DispatchWorkItem?
     private var watchedTargetDir = ""
+    private var watchedLinkDir = ""
 
     init(path: String, changed: @escaping () -> Void) {
         self.path = path
         self.changed = changed
-        let linkDir = (path as NSString).deletingLastPathComponent
-        linkDirSource = source(for: linkDir, events: .write)
         armFile()
     }
 
@@ -28,10 +27,24 @@ final class FileWatcher {
         linkDirSource?.cancel()
     }
 
+    private static func nearestExistingDir(_ dir: String) -> String {
+        var cur = dir
+        let fm = FileManager.default
+        while !cur.isEmpty && cur != "/" && !fm.fileExists(atPath: cur) {
+            cur = (cur as NSString).deletingLastPathComponent
+        }
+        return cur.isEmpty ? "/" : cur
+    }
+
     private func armFile() {
         let target = (path as NSString).resolvingSymlinksInPath
-        let linkDir = (path as NSString).deletingLastPathComponent
-        let targetDir = (target as NSString).deletingLastPathComponent
+        let linkDir = FileWatcher.nearestExistingDir((path as NSString).deletingLastPathComponent)
+        if linkDir != watchedLinkDir {
+            linkDirSource?.cancel()
+            watchedLinkDir = linkDir
+            linkDirSource = source(for: linkDir, events: .write)
+        }
+        let targetDir = FileWatcher.nearestExistingDir((target as NSString).deletingLastPathComponent)
         if targetDir != watchedTargetDir {
             dirSource?.cancel()
             watchedTargetDir = targetDir

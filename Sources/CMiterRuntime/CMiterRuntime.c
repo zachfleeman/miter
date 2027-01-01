@@ -104,7 +104,7 @@ static uint32_t parse_macho_sdk_major(int fd, off_t slice_off) {
     if (pread(fd, &hdr, sizeof(hdr), slice_off) != sizeof(hdr)) return 0;
     if (hdr.magic != MH_MAGIC_64) return 0;
     uint32_t sz = hdr.sizeofcmds;
-    if (sz == 0 || sz > 65536) return 0;
+    if (sz < sizeof(struct load_command) || sz > 65536) return 0;
     uint8_t *buf = (uint8_t *)malloc(sz);
     if (!buf) return 0;
     uint32_t sdk_major = 0;
@@ -264,6 +264,7 @@ typedef struct {
     mach_port_t clientPort;
     mach_port_t replyPort;
     uint32_t inFlight;
+    uint32_t pendingDrain;
     int32_t errorCount;
     int32_t lastError;
     uint8_t posMsg[1024];
@@ -329,8 +330,10 @@ static bool raw_ax_build_template(RawAXChannel *c, bool isSize, mach_port_t serv
 }
 
 static void raw_ax_drain_locked(RawAXChannel *c) {
+    if (c->pendingDrain == 0) return;
     uint8_t buf[4096];
     uint32_t replies = 0;
+    uint32_t total = 0;
     for (int i = 0; i < 128; i++) {
         mach_msg_return_t kr = mach_msg((mach_msg_header_t *)buf, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
                                         0, sizeof(buf), c->replyPort, 0, MACH_PORT_NULL);
@@ -346,9 +349,12 @@ static void raw_ax_drain_locked(RawAXChannel *c) {
             replies++;
         }
         mach_msg_destroy(h);
+        total++;
     }
     if (c->inFlight >= replies) c->inFlight -= replies;
     else c->inFlight = 0;
+    if (c->pendingDrain >= total) c->pendingDrain -= total;
+    else c->pendingDrain = 0;
 }
 
 miter_raw_ax_chan_t miter_raw_ax_chan_create(void *axElementRef) {
@@ -457,7 +463,8 @@ int miter_raw_ax_chan_send(miter_raw_ax_chan_t ch, int kind, double a, double b,
                                     (mach_msg_size_t)ml, 0, MACH_PORT_NULL, timeout_ms, MACH_PORT_NULL);
     if (kr == MACH_MSG_SUCCESS) {
         c->inFlight++;
-    } else {
+        c->pendingDrain++;
+    } else if (kr == MACH_SEND_TIMED_OUT || kr == MACH_SEND_INTERRUPTED) {
         // mach_msg pseudo-copyout replaces msgh_local_port with a send-once right and moves descriptor rights.
         // mach_msg_destroy frees moved body descriptors but leaves header ports to us.
         mach_port_t lp = h->msgh_local_port;
@@ -465,7 +472,11 @@ int miter_raw_ax_chan_send(miter_raw_ax_chan_t ch, int kind, double a, double b,
         mach_msg_destroy(h);
         if (lp != MACH_PORT_NULL && lp != c->replyPort && localDisp == MACH_MSG_TYPE_MOVE_SEND_ONCE) {
             mach_port_mod_refs(mach_task_self(), lp, MACH_PORT_RIGHT_SEND_ONCE, -1);
+            c->pendingDrain++;   // deallocating send-once enqueues MACH_NOTIFY_SEND_ONCE (71) on replyPort
         }
+    } else {
+        c->errorCount++;
+        c->lastError = (int32_t)kr;
     }
     os_unfair_lock_unlock(&c->lock);
     return (int)kr;

@@ -45,6 +45,7 @@ final class StatusBar: NSObject {
             b.isBordered = false
             b.alignment = .center
             b.imagePosition = .noImage
+            b.setAccessibilityLabel("Miter workspaces")
             b.onAttach = { [weak owner] in
                 DispatchQueue.main.async { owner?.syncReplicantViews() }
             }
@@ -63,6 +64,7 @@ final class StatusBar: NSObject {
         let uuid: String?
         let group: Group
         let title: NSAttributedString
+        let width: CGFloat
         let toolTip: String
     }
 
@@ -70,8 +72,8 @@ final class StatusBar: NSObject {
     private var replicantDelegate: ReplicantDelegate?
     private var last: State?
 
-    /// Right-click menu (built fresh on open so Secure Input and workspaces stay current).
-    private var replicantLabeled = Set<ObjectIdentifier>()
+    var preManagerConfigPath: String?
+    var preManagerFallbackMod: CGEventFlags = .maskAlternate
     private var tiling = false
     private var tilingSet = false
     /// Per-display rendered titles (keyed by display ID and display UUID); click segments computed lazily.
@@ -192,7 +194,10 @@ final class StatusBar: NSObject {
             return it
         }
         if !tiling {
-            let why = m.addItem(withTitle: "Not tiling: Miter needs Accessibility permission", action: nil, keyEquivalent: "")
+            let msg = AXIsProcessTrusted()
+                ? "Not tiling: allow All Applications for Miter in Accessibility Settings"
+                : "Not tiling: Miter needs Accessibility permission"
+            let why = m.addItem(withTitle: msg, action: nil, keyEquivalent: "")
             why.isEnabled = false
             add("Open Accessibility Settings…", #selector(openAccessibility))
             m.addItem(.separator())
@@ -256,11 +261,14 @@ final class StatusBar: NSObject {
             last = nil
             item.button?.toolTip = "Miter workspaces"
         } else {
+            let tip = AXIsProcessTrusted()
+                ? "Miter isn't tiling: allow All Applications in Accessibility Settings"
+                : "Miter isn't tiling: it needs Accessibility permission"
             item.length = NSStatusItem.variableLength
             item.button?.image = StatusBar.glyph
             item.button?.imagePosition = .imageOnly
             item.button?.attributedTitle = NSAttributedString()
-            item.button?.toolTip = "Miter isn't tiling: it needs Accessibility permission"
+            item.button?.toolTip = tip
             renderedByDisplay.removeAll()
             renderedByUUID.removeAll()
             fallbackRendered = nil
@@ -271,12 +279,32 @@ final class StatusBar: NSObject {
         if on, manager != nil { show(manager.barState()) }
     }
 
+    private func effectiveToolTip(defaultTip: String) -> String {
+        WindowEventMonitor.shared.secureInputActive
+            ? "Secure Text Input is active — Miter hotkeys are paused"
+            : defaultTip
+    }
+
     func setSecureInputIndicator(_ on: Bool) {
-        if on {
-            item.button?.toolTip = "Secure Text Input is active — Miter hotkeys are paused"
-        } else if !tiling {
-            item.button?.toolTip = "Miter isn't tiling: it needs Accessibility permission"
+        if !tiling {
+            let tip = AXIsProcessTrusted()
+                ? "Miter isn't tiling: allow All Applications in Accessibility Settings"
+                : "Miter isn't tiling: it needs Accessibility permission"
+            if item.button?.toolTip != tip { item.button?.toolTip = tip }
+            syncReplicantViews()
+            return
         }
+        if last?.perDisplay == true && !renderedByDisplay.isEmpty {
+            syncReplicantViews()
+            return
+        }
+        let baseTip = last?.groups.first.map { g in g.name + ": " + g.workspaces.map { "\($0 + 1)" }.joined(separator: " ") } ?? "Miter workspaces"
+        let tip = on ? "Secure Text Input is active — Miter hotkeys are paused" : baseTip
+        if item.button?.toolTip != tip {
+            item.button?.toolTip = tip
+            item.button?.setAccessibilityValue(baseTip)
+        }
+        syncReplicantViews()
     }
 
     private static let regularFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
@@ -334,9 +362,9 @@ final class StatusBar: NSObject {
                     let title = buildGroupTitle(g)
                     let uuid = WindowManager.displayUUID(g.display)
                     let tip = "\(g.name): " + g.workspaces.map { "\($0 + 1)" }.joined(separator: " ")
-                    entry = RenderedGroup(display: g.display, uuid: uuid, group: g, title: title, toolTip: tip)
+                    entry = RenderedGroup(display: g.display, uuid: uuid, group: g, title: title, width: title.size().width, toolTip: tip)
                 }
-                let w = entry.title.size().width
+                let w = entry.width
                 maxW = max(maxW, w)
                 minW = min(minW, w)
                 byDisplay[g.display] = entry
@@ -388,13 +416,15 @@ final class StatusBar: NSObject {
     private func syncReplicantViews() {
         observeStatusWindowIfNeeded()
         if !tiling {
+            let tip = AXIsProcessTrusted()
+                ? "Miter isn't tiling: allow All Applications in Accessibility Settings"
+                : "Miter isn't tiling: it needs Accessibility permission"
             for rep in StatusBar.replicants(of: item) {
                 guard let btn = StatusBar.replicantButton(of: rep) else { continue }
                 btn.image = StatusBar.glyph
                 btn.imagePosition = .imageOnly
                 btn.attributedTitle = NSAttributedString()
-                btn.toolTip = "Miter isn't tiling: it needs Accessibility permission"
-                btn.setAccessibilityLabel("Miter")
+                if btn.toolTip != tip { btn.toolTip = tip }
             }
             return
         }
@@ -404,19 +434,16 @@ final class StatusBar: NSObject {
             let mainGroup = (mainUUID.flatMap { renderedByUUID[$0] }) ?? fallbackRendered
             if let g = mainGroup, let btn = item.button {
                 applyTitle(g.title, to: btn)
-                btn.toolTip = g.toolTip
-                btn.setAccessibilityValue(g.toolTip)
+                let tip = effectiveToolTip(defaultTip: g.toolTip)
+                if btn.toolTip != tip { btn.toolTip = tip; btn.setAccessibilityValue(g.toolTip) }
             }
             for rep in StatusBar.replicants(of: item) {
                 guard let btn = StatusBar.replicantButton(of: rep) else { continue }
                 let uuid = StatusBar.displayUUID(of: rep)
                 if let g = (uuid.flatMap { renderedByUUID[$0] }) ?? fallbackRendered {
                     applyTitle(g.title, to: btn)
-                    if btn.toolTip != g.toolTip { btn.toolTip = g.toolTip; btn.setAccessibilityValue(g.toolTip) }
-                    if !replicantLabeled.contains(ObjectIdentifier(btn)) {
-                        btn.setAccessibilityLabel("Miter workspaces")
-                        replicantLabeled.insert(ObjectIdentifier(btn))
-                    }
+                    let tip = effectiveToolTip(defaultTip: g.toolTip)
+                    if btn.toolTip != tip { btn.toolTip = tip; btn.setAccessibilityValue(g.toolTip) }
                 }
             }
             return
@@ -429,10 +456,6 @@ final class StatusBar: NSObject {
             if btn.toolTip != item.button?.toolTip {
                 btn.toolTip = item.button?.toolTip
                 if let tip = item.button?.toolTip { btn.setAccessibilityValue(tip) }
-            }
-            if !replicantLabeled.contains(ObjectIdentifier(btn)) {
-                btn.setAccessibilityLabel("Miter workspaces")
-                replicantLabeled.insert(ObjectIdentifier(btn))
             }
         }
     }
@@ -455,19 +478,23 @@ final class StatusBar: NSObject {
     }()
 
     @objc private func reload() { manager?.run(.reload) }
+    private func preManagerConfig() -> Config {
+        SettingsWindow.shared.model.fallbackMod = preManagerFallbackMod
+        return Config.load(path: preManagerConfigPath ?? Config.defaultPath, fallbackMod: preManagerFallbackMod)
+    }
     @objc private func settings() {
         if let m = manager { m.run(.openSettings) }
-        else { SettingsWindow.shared.show(config: Config.load(fallbackMod: .maskAlternate), pane: .general) }
+        else { SettingsWindow.shared.show(config: preManagerConfig(), pane: .general) }
     }
     @objc private func about() {
-        SettingsWindow.shared.show(config: manager?.config ?? Config.load(fallbackMod: .maskAlternate), pane: .about)
+        SettingsWindow.shared.show(config: manager?.config ?? preManagerConfig(), pane: .about)
     }
     @objc private func checkUpdates() {
-        SettingsWindow.shared.show(config: manager?.config ?? Config.load(fallbackMod: .maskAlternate), pane: .about)
+        SettingsWindow.shared.show(config: manager?.config ?? preManagerConfig(), pane: .about)
         SettingsWindow.shared.model.checkForUpdates()
     }
     @objc private func openConfig() {
-        SettingsWindow.openInEditor(manager?.config.file ?? Config.defaultPath)
+        SettingsWindow.openInEditor(manager?.config.file ?? preManagerConfigPath ?? Config.defaultPath)
     }
     @objc private func retile() { manager?.run(.retile) }
 

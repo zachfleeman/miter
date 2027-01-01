@@ -23,6 +23,7 @@ extension WindowManager {
         let held = dragging
         borderDragHold = nil
         dragFollowed = false
+        BorderFollower.shared.clearDragNotified()
         dragging.removeAll()
         for wid in held {
             if let pid = windows[wid]?.pid { workers[pid]?.invalidate(wid) }
@@ -42,16 +43,19 @@ extension WindowManager {
             return
         }
         guard let f = focused, let fm = windows[f], borderShows(f), !NSApp.isActive,
-              activeAppPID == fm.pid, !borderUntrackedFocus else {
+              (activeAppPID == fm.pid || expectedFrontMatches(fm.pid)),
+              !borderUntrackedFocus else {
             cancelBorderGlide()
             borderDrawnAt = nil
             border.show(around: nil); followBorder(nil, around: nil); updateInactiveBorders(); return
         }
-        // Defer bright border reveal briefly while `unhide()` or new-window placement moves the
-        // focused window into its tile (prevents bright border flashing on empty wallpaper).
-        if borderPendingUnhide == f || borderPendingLanding == f || spaceRevealHold == f {
+        // Defer bright border reveal briefly while `unhide()`, Space reveal, or new-window placement
+        // moves the focused window into its tile (prevents bright border flashing on empty wallpaper).
+        if borderPendingUnhide == f || borderPendingLanding == f || pendingReveal.contains(f) {
             cancelBorderGlide()
+            borderDrawnAt = nil
             border.show(around: nil)
+            followBorder(nil, around: nil)
             updateInactiveBorders()
             return
         }
@@ -60,10 +64,10 @@ extension WindowManager {
         if anims[f] != nil {
             cancelBorderGlide()
             let sp = borderSpace(for: f)
-            if !BorderFollower.shared.isFollowing(f), let cur = shown[f]?.cg ?? SkyLight.bounds(f) {
+            if !BorderFollower.shared.isFollowing(f), let cur = shown[f]?.cg ?? BorderFollower.shared.bounds(f) {
                 borderDrawnAt = cur
                 followBorder(f, around: cur)
-                border.show(around: cur, corner: corner(of: f), space: sp)
+                border.show(around: cur, corner: corner(of: f), space: sp, orderAbove: f, level: level(of: f))
             } else if anims[f]?.isCompositor == false {
                 BorderFollower.shared.updateSpace(sp)
             }
@@ -72,7 +76,7 @@ extension WindowManager {
         }
         if borderDragHold == f {
             cancelBorderGlide()
-            borderDragStarts(f, now: BorderFollower.shared.cachedFloatingFrame(f) ?? SkyLight.bounds(f))
+            borderDragStarts(f, now: BorderFollower.shared.cachedFloatingFrame(f) ?? BorderFollower.shared.bounds(f))
             if dragFollowed { updateInactiveBorders(); return }
             borderDrawnAt = nil
             border.show(around: nil)
@@ -103,7 +107,7 @@ extension WindowManager {
         if !clippedTiles.isEmpty { syncCompositorSpaces() }
         borderDrawnAt = frame
         followBorder(f, around: frame)
-        border.show(around: frame, corner: corner(of: f), space: borderSpace(for: f))
+        border.show(around: frame, corner: corner(of: f), space: borderSpace(for: f), orderAbove: f, level: level(of: f))
         refreshBorderOrder()          // follow the order as the focus change lands
         updateInactiveBorders()
     }
@@ -224,6 +228,7 @@ extension WindowManager {
         // Cancel a queued/animating server glide via placeToken only when a glide is actually active:
         // bumping placeToken unconditionally kills pending `place`/`setAlpha(expectedToken:)` placements.
         border?.surface?.invalidateGlide()
+        BorderFollower.shared.setGlideActive(false)
         bg.settleWork?.cancel()
         borderGlide = nil
     }
@@ -233,13 +238,14 @@ extension WindowManager {
         let prev = focused
         let prevFrame = borderGlide?.rect.current.cg ?? border?.placedFrame ?? borderDrawnAt
         if borderPendingUnhide != nil && borderPendingUnhide != target { borderPendingUnhide = nil }
-        if spaceRevealHold != nil && spaceRevealHold != target { spaceRevealHold = nil }
+        desktopFocusedDisplay = nil
         let epoch = WindowManager.appSwitch.nextFocusEpoch()
         focused = target
         borderUntrackedFocus = false
         // Dispatch focus BEFORE border glide/XPC so `_SLPSSetFrontProcessWithOptions` + `AXMain`
         // enter WindowServer ahead of `SLSWMBridgedWindow` ordering and border commits.
         if let m = windows[target] {
+            if m.pid != activeAppPID { setExpectedFront(m.pid) }
             // Tiles rarely overlap: no raise unless zoomed, stacked (in dwindle mode) or overlapping.
             let isDwindle = !m.floating && (spaces[m.display].map {
                 $0.modes.indices.contains(m.workspace) && $0.modes[m.workspace] == .dwindle
@@ -253,9 +259,10 @@ extension WindowManager {
             let singleWindow = !hasFullscreenOnApp && windows.values.reduce(0) { $0 + ($1.pid == m.pid ? 1 : 0) } <= 1
             if let worker = workers[m.pid] {
                 if let stage {
+                    let waitFrames = stage.isWave
                     stage.afterRelease { why, _, _ in
                         guard why != "superseded" && why != "exit" else { return }
-                        worker.focus(target, raise: raise, afterFrames: true, frontFirst: crossApp,
+                        worker.focus(target, raise: raise, afterFrames: waitFrames, frontFirst: crossApp,
                                      dontUnhide: crossApp, singleWindow: singleWindow, epoch: epoch)
                     }
                 } else if afterSwitch {
@@ -318,7 +325,7 @@ extension WindowManager {
     /// A showing window's frame: its tile, or where `BorderFollower` / `shown` has it (zero main-thread bounds IPC).
     func shownFrame(_ wid: WindowID, _ m: Managed) -> CGRect? {
         if m.floating {
-            return BorderFollower.shared.cachedFloatingFrame(wid) ?? shown[wid]?.cg ?? SkyLight.bounds(wid)
+            return BorderFollower.shared.cachedFloatingFrame(wid) ?? shown[wid]?.cg ?? BorderFollower.shared.bounds(wid)
         }
         return restingFrame(wid)?.cg
     }
@@ -330,6 +337,7 @@ extension WindowManager {
         lastBorderOrderAt = now
         borderOrderRun = 0
         borderOrderWaitRun = 0
+        orderWatchTicks = 0
         recheckBorderOrder()
         for w in orderSettle { w.cancel() }
         let needsExtra = focused.map { f in
@@ -520,34 +528,48 @@ extension WindowManager {
     /// `after`: how long since our last write before a different frame is the app's (a rescan can run
     /// ahead of a write: a second; the WindowServer's frame, read once our write's landing is over: 0).
     func putBackIfLeft(_ wid: WindowID, frame: Rect, name: String, now: UInt64, after: UInt64 = 1_000_000_000) -> Bool {
-        guard !screenAsleep, !locked else { return false }
-        guard let m = windows[wid], !m.floating, isShowing(m), let rest = restingFrame(wid),
+        guard !screenAsleep, !locked, let m = windows[wid], !m.floating, isShowing(m) else { return false }
+        // Clear expired backoff/pause BEFORE computing `restingFrame(wid)` so `actualFrames[wid]`
+        // doesn't mask a displaced tile permanently after its 20 s / 30 s cooldown ends.
+        var expiredPause = false
+        if let until = putBackCooldownPID[m.pid], now >= until {
+            putBackCooldownPID[m.pid] = nil
+            actualFrames[wid] = nil
+            expiredPause = true
+        }
+        if let until = putBackPaused[wid], now >= until {
+            putBackPaused[wid] = nil
+            actualFrames[wid] = nil
+            expiredPause = true
+        }
+        let restRef = expiredPause ? lastFrames[wid] : restingFrame(wid)
+        guard let rest = restRef,
               abs(frame.x - rest.x) > 4 || abs(frame.y - rest.y) > 4
                 || abs(frame.width - rest.width) > 4 || abs(frame.height - rest.height) > 4 else { return false }
         // Never yank a window back while the user still holds the mouse button (mid drag/resize).
         guard NSEvent.pressedMouseButtons & 1 == 0 else { return false }
+        // Not where we last put it: ALWAYS invalidate `lastApplied` even during cooldown/pause so
+        // the next layout or workspace move never drops an equal-size AX write.
+        workers[m.pid]?.invalidate(wid)
         if let until = putBackCooldownPID[m.pid], now < until {
+            putBackPaused[wid] = max(putBackPaused[wid] ?? 0, until)
             actualFrames[wid] = frame; updateBorder(); return false
         }
-        // Not where we last put it: the next write isn't skipped as done, whatever happens here.
-        // (Zoom narrowed itself, was let be, and moved to another workspace at the same tile size
-        // it got no write at all: 1669 px wide, the border around 2040, 2026-12-19.)
-        workers[m.pid]?.invalidate(wid)
         guard anims[wid] == nil, !dragging.contains(wid), let since = framedAt[wid], now &- since > after else { return false }
-        if let until = putBackPaused[wid] {
-            if now < until { actualFrames[wid] = frame; updateBorder(); return false }
-            putBackPaused[wid] = nil
-            actualFrames[wid] = nil
+        if let until = putBackPaused[wid], now < until {
+            actualFrames[wid] = frame; updateBorder(); return false
         }
         // A fight is an unprompted revert loop: the app snaps back to the same off-tile size
         // within 1.2 s of each put-back, 3 times running, with no user click/key in between.
         // User-triggered switches (e.g. clicking between Zoom chats every 0.7–1.0 s) reset the counter.
         let lastInput = max(lastUserInputAt, Hotkeys.lastUnboundKeyAt)
+        // Unprompted-only: user clicks/keys (`lastInput > prev`) never increment — protects Zoom chat switches.
+        // ±20 px tolerates app size wobble (e.g. DMG scripts nudging ±10 px); 2.5 s covers ~1 s script steps.
         let unprompted = lastPutBack[wid].map { prev in
-            now &- prev < 1_200_000_000 && lastInput <= prev
+            now &- prev < 2_500_000_000 && lastInput <= prev
         } ?? false
         let sameSize = lastSelfSize[wid].map { prev in
-            abs(frame.width - prev.width) <= 4 && abs(frame.height - prev.height) <= 4
+            abs(frame.width - prev.width) <= 20 && abs(frame.height - prev.height) <= 20
         } ?? false
         quickReturns[wid] = (unprompted && sameSize) ? (quickReturns[wid] ?? 0) + 1 : 0
         if (quickReturns[wid] ?? 0) >= 3 {
@@ -556,27 +578,35 @@ extension WindowManager {
             clippedTiles.remove(wid)
             SpaceHider.shared.unclip(CGWindowID(wid), to: homeSpace(m.display))
             syncCompositorSpaces()
-            log("  \(wid) \(name) keeps taking its window back from its tile (3 times within 1.2 s): left where it is for 30 s")
+            log("  \(wid) \(name) keeps taking its window back from its tile (unprompted wobble): left where it is for 30 s")
             actualFrames[wid] = frame; updateBorder()
             return false
         }
-        // Per-app burst backoff: tab promotion replaces `wid` mid-fight (e.g. Finder 16411 → 16413),
-        // resetting per-`wid` counters and size checks (660x400 ↔ 650x390) while Miter keeps yanking.
-        var burst = putBackBurst[m.pid] ?? (n: 0, at: now)
-        if now &- burst.at > 6_000_000_000 { burst = (n: 0, at: now) }
-        burst.n += 1
-        putBackBurst[m.pid] = burst
-        if burst.n >= 4 {
-            putBackCooldownPID[m.pid] = now + 20_000_000_000
-            putBackBurst[m.pid] = nil
-            putBackPaused[wid] = now + 20_000_000_000
-            if clippedTiles.contains(wid) {
-                clippedTiles.remove(wid)
-                SpaceHider.shared.unclip(CGWindowID(wid), to: homeSpace(m.display))
+        // Per-app unprompted burst backoff: catches cross-window/tab-promotion fights without
+        // shadowing `quickReturns >= 3` on same-window fights (`probes/selfresizecheck.py`).
+        // 1.5 s per-step gap catches rapid ~1 s scripts without accumulating across spaced checks.
+        if let prevBurst = putBackBurst[m.pid] {
+            if now &- prevBurst.at > 1_500_000_000 || lastInput > prevBurst.at {
+                putBackBurst[m.pid] = (n: 1, at: now)
+            } else if now &- prevBurst.at > 150_000_000 {
+                let n = prevBurst.n + 1
+                if n >= 4 {
+                    putBackCooldownPID[m.pid] = now + 20_000_000_000
+                    putBackBurst[m.pid] = nil
+                    putBackPaused[wid] = now + 20_000_000_000
+                    if clippedTiles.contains(wid) {
+                        clippedTiles.remove(wid)
+                        SpaceHider.shared.unclip(CGWindowID(wid), to: homeSpace(m.display))
+                        syncCompositorSpaces()
+                    }
+                    actualFrames[wid] = frame; updateBorder()
+                    log("  \(name) put back \(n)x rapidly (<= 1.5 s apart, unprompted fight): backing off put-backs for 20 s")
+                    return false
+                }
+                putBackBurst[m.pid] = (n: n, at: now)
             }
-            actualFrames[wid] = frame; updateBorder()
-            log("  \(name) put back \(burst.n)x in 6 s (keeps moving it): backing off put-backs for 20 s")
-            return false
+        } else {
+            putBackBurst[m.pid] = (n: 1, at: now)
         }
         lastPutBack[wid] = now
         lastSelfSize[wid] = (frame.width, frame.height)
@@ -615,13 +645,22 @@ extension WindowManager {
 
     static let dimQueue = Workgroup.shared.makeWorkloop(label: "miter.dim")
 
+    func drainOverlayPools() {
+        for d in dimPool { WindowManager.dimQueue.async { d.close() } }
+        dimPool.removeAll()
+        for b in inactiveBorderPool { b.close() }
+        inactiveBorderPool.removeAll()
+    }
+
     func updateDimOverlays() {
         let strength = effectiveDimInactive
         guard strength > 0.005 else {
             if NativeDimmer.shared.hasDimmedWindows { NativeDimmer.shared.restoreAll() }
-            if !dimOverlays.isEmpty {
+            if !dimOverlays.isEmpty || !dimPool.isEmpty {
                 for d in dimOverlays.values { WindowManager.dimQueue.async { d.close() } }
                 dimOverlays = [:]
+                for d in dimPool { WindowManager.dimQueue.async { d.close() } }
+                dimPool.removeAll()
             }
             return
         }
@@ -639,29 +678,43 @@ extension WindowManager {
         // on every animation used to unflatten + reflatten every unfocused window twice per motion
         // and flash them undimmed->dimmed. Keep native dim steady while animating/dragging/switching.
         if config.nativeDim {
-            if !dimOverlays.isEmpty {
+            if !dimOverlays.isEmpty || !dimPool.isEmpty {
                 for d in dimOverlays.values { WindowManager.dimQueue.async { d.close() } }
                 dimOverlays = [:]
+                for d in dimPool { WindowManager.dimQueue.async { d.close() } }
+                dimPool.removeAll()
             }
             NativeDimmer.shared.sync(targets: Set(frames.keys.map { CGWindowID($0) }), strength: strength)
             return
         }
         if NativeDimmer.shared.hasDimmedWindows { NativeDimmer.shared.restoreAll() }
-        if !anims.isEmpty || borderDragHold != nil || !wsTransitions.isEmpty {
+        if !anims.isEmpty || borderDragHold != nil || !wsTransitions.isEmpty || !pendingReveal.isEmpty {
             for d in dimOverlays.values { WindowManager.dimQueue.async { d.hide() } }
             return
         }
 
         let smoothFade = config.animate
         let dimQ = WindowManager.dimQueue
-        // One-commit render-server fade-out (or immediate close) for overlays no longer dimming a tile.
+        let poolGen = overlayPoolGen
+        // Recycle up to 6 hidden dim overlays into `dimPool` instead of destroying/recreating on main.
         for (wid, d) in dimOverlays where frames[wid] == nil {
             dimOverlays[wid] = nil
             if smoothFade && windows[wid].map(isShowing) == true && wid == focused {
                 let range = windows[wid].map { DisplayLinkTicker.frameRateRange(for: $0.display) }
-                dimQ.async {
-                    d.fadeOut(duration: 0.14, frameRateRange: range, close: true, queue: dimQ)
+                dimQ.async { [weak self] in
+                    d.fadeOut(duration: 0.14, frameRateRange: range, close: false, queue: dimQ) {
+                        DispatchQueue.main.async {
+                            guard let self, self.overlayPoolGen == poolGen, self.dimPool.count < 6 else {
+                                dimQ.async { d.close() }
+                                return
+                            }
+                            self.dimPool.append(d)
+                        }
+                    }
                 }
+            } else if dimPool.count < 6 {
+                dimPool.append(d)
+                dimQ.async { d.hide() }
             } else {
                 dimQ.async { d.close() }
             }
@@ -673,6 +726,10 @@ extension WindowManager {
             if let existing = dimOverlays[wid] {
                 overlay = existing
                 isNew = false
+            } else if let pooled = dimPool.popLast() {
+                dimOverlays[wid] = pooled
+                overlay = pooled
+                isNew = true
             } else if let created = GPUDimSurface(strength: strength, scale: scale) {
                 dimOverlays[wid] = created
                 overlay = created
@@ -695,8 +752,8 @@ extension WindowManager {
     func updateInactiveBorders() {
         updateDimOverlays()
         let enabled = config.border && config.inactiveBorder
-        // Hide while windows move, as the focused border does.
-        if enabled, NSApp.isActive || !anims.isEmpty || borderDragHold != nil || !wsTransitions.isEmpty {
+        // Hide while windows move or Space-reveal windows are arriving, as the focused border does.
+        if enabled, NSApp.isActive || !anims.isEmpty || borderDragHold != nil || !wsTransitions.isEmpty || !pendingReveal.isEmpty {
             for b in inactiveBorders.values { b.show(around: nil) }
             return
         }
@@ -707,15 +764,33 @@ extension WindowManager {
             }
         }
         for (wid, b) in inactiveBorders where frames[wid] == nil {
-            b.close()
             inactiveBorders[wid] = nil
+            if enabled && inactiveBorderPool.count < 6 {
+                b.show(around: nil)
+                inactiveBorderPool.append(b)
+            } else {
+                b.close()
+            }
+        }
+        if !enabled && !inactiveBorderPool.isEmpty {
+            for b in inactiveBorderPool { b.close() }
+            inactiveBorderPool.removeAll()
         }
         guard !frames.isEmpty else { return }
         for (wid, frame) in frames {
-            let b = inactiveBorders[wid] ?? Border(width: config.borderWidth, radius: config.borderRadius,
-                                                     colors: config.inactiveColors, angle: config.borderAngle)
-            inactiveBorders[wid] = b
-            b.show(around: frame, corner: corner(of: wid), space: borderSpace(for: wid))
+            let b: Border
+            if let existing = inactiveBorders[wid] {
+                b = existing
+            } else if let pooled = inactiveBorderPool.popLast() {
+                b = pooled
+                inactiveBorders[wid] = b
+            } else {
+                b = Border(width: config.borderWidth, radius: config.borderRadius,
+                           colors: config.inactiveColors, angle: config.borderAngle)
+                inactiveBorders[wid] = b
+            }
+            b.show(around: frame, corner: corner(of: wid), space: borderSpace(for: wid),
+                   orderAbove: wid, level: level(of: wid))
         }
     }
 
@@ -780,10 +855,11 @@ extension WindowManager {
         return nil
     }
 
-    /// While a floating window or overlapping tile is near the border, recheck z-order every 250 ms
-    /// (some app-initiated reorders send no event).
+    /// Bounded post-change z-order settle (max 3 ticks): `BorderFollower` (`808`) now forwards
+    /// reorders for every showing managed window, eliminating the infinite idle 4 Hz poll.
     func watchBorderOrder() {
-        guard !screenAsleep, !locked, orderWatch == nil, let f = focused, let m = windows[f], let drawn = borderDrawnAt else { return }
+        guard !screenAsleep, !locked, orderWatch == nil, orderWatchTicks < 3,
+              let f = focused, let m = windows[f], let drawn = borderDrawnAt else { return }
         let reach = drawn.insetBy(dx: -20, dy: -20)
         let tiles = tilesCanCover(m.display)      // then a tile can come in front with no event, too
         let near = windows.contains { wid, w in
@@ -793,6 +869,7 @@ extension WindowManager {
         }
         let inactiveNear = config.inactiveBorder && windows.contains { $0.value.floating && isShowing($0.value) }
         guard near || inactiveNear else { return }
+        orderWatchTicks += 1
         orderWatch = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -803,16 +880,19 @@ extension WindowManager {
     }
 
     /// App windows on screen (see `appLayers`) and our borders, front to back, plus live layers.
+    /// Also populates `onScreenCache` so concurrent `discover`/`checkOnScreen` calls reuse it.
     nonisolated static func onScreenOrder() -> (order: [WindowID], owners: [WindowID: pid_t], layers: [WindowID: Int]) {
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var order: [WindowID] = [], owners: [WindowID: pid_t] = [:], layers: [WindowID: Int] = [:]
-        for w in list {
-            guard let layer = w[kCGWindowLayer as String] as? Int, appLayers.contains(layer),
-                  let wid = w[kCGWindowNumber as String] as? WindowID else { continue }
+        var appMap: [WindowID: pid_t] = [:]
+        let me = getpid()
+        for item in SkyLight.onScreenWindowList(layers: appLayers) {
+            let wid = WindowID(item.wid)
             order.append(wid)
-            owners[wid] = w[kCGWindowOwnerPID as String] as? pid_t
-            layers[wid] = layer
+            owners[wid] = item.pid
+            layers[wid] = item.layer
+            if item.pid != me { appMap[wid] = item.pid }
         }
+        WindowManager.seedOnScreenCache(appMap)
         return (order, owners, layers)
     }
 
@@ -835,9 +915,11 @@ extension WindowManager {
 
     func name(_ wid: WindowID) -> String { windows[wid].flatMap { workers[$0.pid]?.name } ?? "" }
 
-    func neighbor(_ dir: Direction) -> WindowID? {
-        // Tiles plus the floating windows showing over them (0 µs cached frames, no main-thread bounds IPC).
-        let frames = frontFrames().merging(visibleFloating()) { tile, _ in tile }
+    func neighbor(_ dir: Direction, includeFloating: Bool = true) -> WindowID? {
+        // Tiles (and optionally floating windows showing over them); 0 µs cached frames.
+        let frames = includeFloating
+            ? frontFrames().merging(visibleFloating()) { tile, _ in tile }
+            : frontFrames()
         guard let f = focused, let current = frames[f] ?? lastFrames[f] else { return frames.keys.sorted().first }
         // Frames are global coordinates, so navigation crosses displays.
         var candidates = frames

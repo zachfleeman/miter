@@ -147,10 +147,10 @@ struct Config {
         Bundle.main.url(forResource: "default-config", withExtension: "toml").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
     }
 
-    static func load(path: String = defaultPath, fallbackMod: CGEventFlags) -> Config {
+    static func load(path: String = defaultPath, fallbackMod: CGEventFlags, createIfMissing: Bool = true) -> Config {
         // First run: start from the shipped defaults, as a file, so Settings and edits see them.
         var created = false
-        if !FileManager.default.fileExists(atPath: path), let text = bundledDefault {
+        if createIfMissing, !FileManager.default.fileExists(atPath: path), let text = bundledDefault {
             try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
             if (try? text.write(toFile: path, atomically: true, encoding: .utf8)) != nil {
                 created = true
@@ -327,7 +327,14 @@ struct Config {
             var r = AppRule()
             r.appID = t["app_id"]?.string
             r.appName = t["app_name"]?.string
-            if let re = t["title_regex"]?.string { r.titleRegex = try? NSRegularExpression(pattern: re) }
+            if let re = t["title_regex"]?.string {
+                do {
+                    r.titleRegex = try NSRegularExpression(pattern: re)
+                } catch {
+                    c.unsupported.append("app rule for \(r.appID ?? r.appName ?? "?"): invalid title_regex \"\(re)\"")
+                    continue
+                }
+            }
             r.floating = t["floating"]?.bool == true
             r.focus = t["focus"]?.bool == true
             guard let ws = workspaceIndex(t["workspace"]) else {
@@ -342,8 +349,8 @@ struct Config {
         for rule in rawWorkspaceRules {
             guard let t = rule.table, let ws = workspaceIndex(t["workspace"]) ?? nil else { continue }
             switch t["layout"]?.string {
-            case "bsp", "traditional": c.workspaceLayouts[ws] = .dwindle
-            case "master_stack": c.workspaceLayouts[ws] = .master
+            case "bsp", "traditional", "dwindle": c.workspaceLayouts[ws] = .dwindle
+            case "master_stack", "master": c.workspaceLayouts[ws] = .master
             case nil: break
             case let other?: c.unsupported.append("workspace rule for workspace \(ws + 1): layout \"\(other)\"")
             }

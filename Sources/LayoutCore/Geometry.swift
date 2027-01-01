@@ -74,12 +74,12 @@ public enum MovePlan: Equatable, Sendable {
         return .via(x: vx, y: vy)
     }
 
-    /// SDK 26 primed path keeps `MovePlan`'s seam-safe `.sizeThenMove` intact, and only upgrades `.via`
-    /// to a primed `.moveThenSize` when `oldThere` cannot touch `others` and keeps titlebar/visible area on `own`.
+    /// SDK 26 primed path upgrades `.via` and safe single-display `.sizeThenMove` to primed
+    /// `.moveThenSize` when `oldThere` cannot touch `others` and keeps titlebar/visible area on `own`.
     public static func resizePlan(from c: Rect, to t: Rect, on own: Rect, others: [Rect] = [],
                                   allowDirect: Bool) -> MovePlan {
         let base = make(from: c, to: t, on: own, others: others, allowOverhang: true)
-        guard allowDirect, case .via = base else { return base }
+        guard allowDirect, base != .moveThenSize else { return base }
         let oldThere = Rect(x: t.x, y: t.y, width: c.width, height: c.height)
         if oldThere.x >= own.x - 1.0, oldThere.y >= own.y - 1.0,
            oldThere.y + 40.0 <= own.maxY + 1.0,

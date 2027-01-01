@@ -64,7 +64,7 @@ final class WindowEventMonitor: @unchecked Sendable {
     private var coalescedRemovedWids: Set<UInt32> = []
     private var mappedWids: Set<UInt32> = []
     private var _secureInputActive: Bool = IsSecureEventInputEnabled()
-    private let coalesceQueue = DispatchQueue(label: "miter.window-events-coalesce", qos: .utility)
+    private let coalesceQueue = DispatchQueue(label: "miter.window-events-coalesce", qos: .userInitiated)
 
     /// True while macOS Secure Text Input is active (`752`/`753`), during which `CGEventTap` cannot see keys.
     var secureInputActive: Bool {
@@ -75,13 +75,13 @@ final class WindowEventMonitor: @unchecked Sendable {
     /// Fired on `@MainActor` when a managed window is destroyed (`804`).
     nonisolated(unsafe) var onWindowTerminated: ((UInt32) -> Void)?
     /// Fired on `@MainActor` (coalesced ~10 ms per PID) when an unmanaged app window maps onto a Space (`1325`).
-    nonisolated(unsafe) var onSpaceWindowAdded: ((pid_t, UInt32, UInt64) -> Void)?
+    nonisolated(unsafe) var onSpaceWindowAdded: ((pid_t, UInt32, UInt64, Int32) -> Void)?
     /// Fired on `@MainActor` (coalesced 35 ms, verified `!isOrderedIn`) when a managed window leaves a Space (`1326`),
     /// catching `orderOut:` closes (e.g. Mac Catalyst Clock) that never emit `kAXUIElementDestroyed` or `804`.
     nonisolated(unsafe) var onSpaceWindowRemoved: ((UInt32) -> Void)?
     /// Fired directly on `cid3` (fast, lock-free safe) when any window maps onto a Space (`1325`)
-    /// so `AppSwitchMailbox` can wake immediately from its show-before-hide readiness wait.
-    nonisolated(unsafe) var onWindowMappedOffMain: ((UInt32) -> Void)?
+    /// so `AppSwitchMailbox` and Space reveal waiters can wake immediately.
+    nonisolated(unsafe) var onWindowMappedOffMain: ((UInt32, UInt64) -> Void)?
     /// Fired on `@MainActor` when Secure Text Input toggles (`752` on, `753` off).
     nonisolated(unsafe) var onSecureInputChanged: ((Bool) -> Void)?
 
@@ -115,7 +115,7 @@ final class WindowEventMonitor: @unchecked Sendable {
             CFRunLoopRun()
         }
         thread.name = "miter.window-events"
-        thread.qualityOfService = .default
+        thread.qualityOfService = .userInitiated
         thread.start()
         _ = ready.wait(timeout: .now() + 1)
     }
@@ -240,8 +240,8 @@ final class WindowEventMonitor: @unchecked Sendable {
             let sid = data.loadUnaligned(as: UInt64.self)
             let wid = data.advanced(by: 8).loadUnaligned(as: UInt32.self)
             guard wid != 0 else { return }
-            // Wake `AppSwitchMailbox` unconditionally before filtering (17 µs path).
-            onWindowMappedOffMain?(wid)
+            // Wake `AppSwitchMailbox` and Space-reveal waiters unconditionally before filtering (17 µs path).
+            onWindowMappedOffMain?(wid, sid)
 
             os_unfair_lock_lock(&lock)
             let c = cid3
@@ -275,7 +275,8 @@ final class WindowEventMonitor: @unchecked Sendable {
             let shouldSchedule = !expected && !isFast && coalescedPIDs.insert(pid).inserted
             os_unfair_lock_unlock(&lock)
             if fireFast {
-                DispatchQueue.main.async { WindowEventMonitor.shared.onSpaceWindowAdded?(pid, wid, sid) }
+                let capturedLvl = lvl
+                DispatchQueue.main.async { WindowEventMonitor.shared.onSpaceWindowAdded?(pid, wid, sid, capturedLvl) }
                 coalesceQueue.asyncAfter(deadline: .now() + 0.015) { [self] in
                     os_unfair_lock_lock(&lock)
                     coalescedFastWids.remove(wid)
@@ -287,6 +288,7 @@ final class WindowEventMonitor: @unchecked Sendable {
             // Coalesce wake/Space-change bursts (~12 ms per PID) so silent hidden->shown windows
             // (Zoom/Shapr3D/Bear/Electron) are tiled immediately while `inspectInFlight` keeps
             // `kAXWindowCreatedNotification` 100% contention-free.
+            let capturedLvl = lvl
             coalesceQueue.asyncAfter(deadline: .now() + 0.012) { [self] in
                 os_unfair_lock_lock(&lock)
                 coalescedPIDs.remove(pid)
@@ -295,7 +297,7 @@ final class WindowEventMonitor: @unchecked Sendable {
                 let nowManaged = managed.contains(wid)
                 os_unfair_lock_unlock(&lock)
                 guard !stillExpected, !stillUnreliable, !nowManaged else { return }
-                DispatchQueue.main.async { WindowEventMonitor.shared.onSpaceWindowAdded?(pid, wid, sid) }
+                DispatchQueue.main.async { WindowEventMonitor.shared.onSpaceWindowAdded?(pid, wid, sid, capturedLvl) }
             }
         }
     }

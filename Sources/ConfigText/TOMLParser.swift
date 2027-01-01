@@ -2,7 +2,7 @@ import Foundation
 
 // TOML values and parser for the config file.
 
-public indirect enum TOMLValue: Equatable {
+public indirect enum TOMLValue: Equatable, Sendable {
     case string(String)
     case number(Double)
     case bool(Bool)

@@ -840,3 +840,96 @@ private let screen = Rect(x: 0, y: 0, width: 1000, height: 800)
     let t2 = [Rect(x: 600, y: 0, width: 500, height: 500), Rect(x: 1200, y: 0, width: 500, height: 500)]
     #expect(VacateOrder.indices(targets: t2, currents: [cur0, cur1], ranks: [1, 1]) == [1, 0])
 }
+
+@Test func vacateOrderPreservesStrictTiersUnderThreeCycle() {
+    // Three rank-1 windows form a directed 3-cycle (0 -> 1 -> 2 -> 0, no mutual overlap)
+    // alongside a rank-2 park (3) with zero dependencies and a rank-0 unpark (4) overlapping 3.
+    let rA = Rect(x: 0, y: 0, width: 400, height: 400)
+    let rB = Rect(x: 500, y: 0, width: 400, height: 400)
+    let rC = Rect(x: 1000, y: 0, width: 400, height: 400)
+    let parkCur = Rect(x: 0, y: 500, width: 400, height: 400)
+    let parkDst = Rect(x: 2500, y: 1500, width: 400, height: 400)
+
+    // 0 moves to B (held by 1), 1 moves to C (held by 2), 2 moves to A (held by 0);
+    // 3 parks away (rank 2, zero deps); 4 unparks onto parkCur (rank 0).
+    let targets = [rB, rC, rA, parkDst, parkCur]
+    let currents: [Rect?] = [rA, rB, rC, parkCur, nil]
+    let ranks = [1, 1, 1, 2, 0]
+
+    let order = VacateOrder.indices(targets: targets, currents: currents, ranks: ranks)
+    #expect(order.count == 5)
+    #expect(order[0] == 4)                           // rank 0 strictly first
+    #expect(Set(order[1...3]) == [0, 1, 2])          // entire rank-1 3-cycle before rank 2
+    #expect(order[4] == 3)                           // rank 2 strictly last
+}
+
+@Test func primedResizePlanUpgradesSafeSingleDisplaySizeThenMove() {
+    let own = Rect(x: 0, y: 0, width: 1500, height: 1000)
+    let right = Rect(x: 1500, y: 0, width: 1000, height: 1000)
+    // Grows vertically while shrinking horizontally near the right edge:
+    // MovePlan.make picks .sizeThenMove (newHere fits own; oldThere overhangs right edge by 600 px
+    // while keeping 50% of cur.width and 100% of cur.height on own).
+    let cur = Rect(x: 100, y: 60, width: 1200, height: 700)
+    let tile = Rect(x: 900, y: 60, width: 580, height: 880)
+    #expect(MovePlan.make(from: cur, to: tile, on: own, others: [], allowOverhang: true) == .sizeThenMove)
+    #expect(MovePlan.resizePlan(from: cur, to: tile, on: own, others: [], allowDirect: false) == .sizeThenMove)
+    #expect(MovePlan.resizePlan(from: cur, to: tile, on: own, others: [], allowDirect: true) == .moveThenSize)
+    // Adding a sibling display across the right seam blocks the upgrade.
+    #expect(MovePlan.resizePlan(from: cur, to: tile, on: own, others: [right], allowDirect: true) == .sizeThenMove)
+}
+
+@Test func workspaceStepRespectsFloatingOccupancy() {
+    let set = WorkspaceSet(count: 4)
+    set.trees[0].insert(1, splitting: nil)
+    set.trees[3].insert(2, splitting: nil)
+    // Without isOccupied, skipEmpty jumps over empty trees 1 and 2 directly to 3.
+    #expect(set.step(forward: true, skipEmpty: true, wrap: true) == 3)
+    // With floating occupancy on workspace 2, skipEmpty lands on 2 in both directions.
+    let occupied: (Int) -> Bool = { ws in !set.isEmpty(ws) || ws == 2 }
+    #expect(set.step(forward: true, skipEmpty: true, wrap: true, isOccupied: occupied) == 2)
+    set.activate(3)
+    #expect(set.step(forward: false, skipEmpty: true, wrap: true, isOccupied: occupied) == 2)
+}
+
+@Test func dwindlePreservesStackOffsetAndSanitizesMalformedStacks() {
+    let area = Rect(x: 0, y: 0, width: 2000, height: 800)
+    let tree = Dwindle()
+    tree.minSize = { w in (w == 1 || w == 2 || w == 4) ? MinSize(width: 400, height: 300) : nil }
+    tree.insert(1, splitting: nil)
+    tree.insert(2, splitting: 1, in: area)
+    tree.join(2, into: 1, in: area)
+    tree.insert(3, splitting: 1, in: area)
+
+    // Configure non-default stackOffset = 60 via frames().
+    _ = tree.frames(in: area, gap: 0, stackOffset: 60)
+    // Subsequent insert() and join() must preserve stackOffset = 60 instead of resetting to 30.
+    tree.insert(4, splitting: 3, in: area)
+    tree.join(4, into: 1, in: area)
+    if let root = tree.saved {
+        let minRoom = tree.minimum(root, gap: 0)
+        // 3-window horizontal stack [1, 2, 4] needs 400 + 2 * 60 = 520 (not 460).
+        #expect(minRoom.width == 520)
+    } else {
+        Issue.record("expected non-empty tree")
+    }
+
+    // restore() must sanitize 0-element stacks, 1-element stacks, and out-of-range active indices.
+    let emptyTree = Dwindle()
+    emptyTree.restore(.stack([], active: 0, axis: .horizontal))
+    #expect(emptyTree.isEmpty)
+
+    let singleTree = Dwindle()
+    singleTree.restore(.stack([42], active: 5, axis: .horizontal))
+    #expect(singleTree.windowIDs == [42])
+    #expect(singleTree.stack(of: 42) == nil)
+
+    let clampedTree = Dwindle()
+    clampedTree.restore(.stack([10, 20], active: 99, axis: .horizontal))
+    #expect(clampedTree.stackedBehind == [10])
+
+    let prunedSplit = Dwindle()
+    prunedSplit.restore(.split(.horizontal, ratio: 0.5,
+                               first: .stack([], active: 0, axis: .horizontal),
+                               second: .leaf(7)))
+    #expect(prunedSplit.windowIDs == [7])
+}

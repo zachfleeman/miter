@@ -92,6 +92,9 @@ void miter_raw_ax_chan_poll(miter_raw_ax_chan_t _Nonnull ch,
 
 // MARK: WindowManager Space-membership assignment bridge (macOS 27.3+ private Space placement)
 
+/// Sets the shared `AudioWorkInterval` workgroup for the Space-assignment bridge queues (call once at startup).
+void miter_space_bridge_set_workgroup(miter_wg_t _Nullable wg);
+
 /// True when `WindowManagement.framework` / `FrontBoard.framework` classes & selectors used by
 /// the `com.apple.windowmanager.server` transaction bridge are present. Cached/serialized.
 bool miter_space_bridge_available(void);
@@ -100,16 +103,37 @@ bool miter_space_bridge_available(void);
 /// Returns 0 on success, negative error otherwise. Thread-safe; serialized internally.
 int miter_space_bridge_setup(void);
 
-/// Assigns `count` windows into `targetSid` in one `WMXPCWindowTransaction` via `WindowManager.app`,
-/// removing memberships from Spaces matching `mask` (`15` = managed + private Space types so window
-/// ends up ONLY in `targetSid`; `targetSid = 0` with `mask = 11` = remove ONLY private Spaces without
-/// adding any target Space and without stripping managed/fullscreen Spaces). Registers per-`wid` keys
-/// once per connection. Optionally polls WindowServer until all `wids` are confirmed in `targetSid`
-/// (up to `confirmTimeoutMs` ms). Returns 0 on verified success, `1` on confirmation timeout, negative on error.
+/// One per-window Space assignment entry for `miter_space_assign_batch`.
+typedef struct {
+    uint32_t wid;
+    uint64_t targetSid;
+    uint32_t mask;
+} miter_space_op_t;
+
+/// Assigns `count` windows to (possibly heterogeneous) target Spaces in ONE `WMXPCWindowTransaction`
+/// via `WindowManager.app`. Registers any unregistered `wid` keys first in a batched lifecycle txn.
+/// Return codes:
+/// - `0`: verified success (or sent with `confirmTimeoutMs == 0`)
+/// - `1`: assign sent & acked, confirmation poll timed out
+/// - `-2`, `-3`, `-6`, `-13`, `-14`, `-15`, `-20`: failed before any assign was sent (safe to roll back;
+///   `-13`/`-14`/`-15` are lifecycle-registration failures before any assign was sent)
+/// - `-5`: server NSError reply (life error returned as `-15` before assign; `-5` only from assign itself — do not blind-rollback mixed batches)
+/// - `-4`: assign XPC reply timed out (may still land)
+/// - `-7`: post-send confirmation allocation/exception failure (assign already acked)
+int miter_space_assign_batch(const miter_space_op_t * _Nonnull ops, uint32_t count, uint32_t confirmTimeoutMs);
+
+/// Convenience single-target wrapper around `miter_space_assign_batch`.
 int miter_space_assign(const uint32_t * _Nonnull wids, uint32_t count, uint64_t targetSid,
                        uint32_t mask, uint32_t confirmTimeoutMs);
 
-/// Drops cached lifecycle registration for `wid` (call when a window leaves Miter).
+/// Asynchronously pre-registers lifecycle keys for `wids` on the bridge queue (off the hot switch path).
+void miter_space_bridge_preregister(const uint32_t * _Nonnull wids, uint32_t count);
+
+/// Queries whether `wid` is currently in `sid` (`SLSCopySpacesForWindows` mask `0xf`) using the
+/// bridge's dedicated read-only SkyLight connection (never contends on `SLSMainConnectionID`).
+bool miter_space_window_in_space(uint32_t wid, uint64_t sid);
+
+/// Drops cached lifecycle registration for `wid` (call asynchronously after final evacuation).
 void miter_space_bridge_forget(uint32_t wid);
 
 /// ABI struct for `MultitouchSupport.framework` contact frame callbacks (96 bytes on 64-bit macOS).

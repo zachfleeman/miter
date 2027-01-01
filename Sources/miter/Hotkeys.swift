@@ -33,6 +33,7 @@ final class Hotkeys {
     private var mouseTap: CFMachPort?
     private var mouseTapSource: CFRunLoopSource?
     private var mouseTapIncludesMove = false
+    var isMouseTapActive: Bool { mouseTap != nil }
     private var activeObservers: [NSObjectProtocol] = []
     private nonisolated static let relevant: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
 
@@ -212,7 +213,9 @@ final class Hotkeys {
                 return true
             }
             if shouldPrewarm {
-                // Workgroup burst starts inside prewarmHiddenWorkers only when non-warm targets exist.
+                // Short workgroup burst ensures the main-queue dispatch and worker prewarm run on P-cores;
+                // `prewarmHiddenWorkers()` extends it when candidates exist or calls `finishIfIdle()`.
+                Workgroup.shared.beginBurst(deadlineMs: 4.0, tailMs: 8.0)
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { if manager != nil { manager.prewarmHiddenWorkers() } }
                 }

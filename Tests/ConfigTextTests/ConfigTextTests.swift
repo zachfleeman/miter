@@ -277,3 +277,34 @@ private func value(_ text: String, _ section: String, _ key: String) throws -> T
     #expect(try value(text, "settings.border", "glow_radius") == .number(8))
     #expect(try value(text, "settings.border", "glow_opacity") == .number(0.55))
 }
+
+@Test func workspaceLayoutAndStepBindingRoundTrip() throws {
+    var text = """
+    [virtual_workspaces]
+    default_workspace_count = 10
+
+    [keys]
+    "Meta + Right" = "next_workspace"
+    """
+    text = TOMLEdit.set(
+        text, section: "keys", key: "Meta + Right",
+        to: .table([.init("next_workspace", .table([
+            .init("skip_empty", .bool(true)),
+            .init("on_display", .bool(true)),
+        ]))])
+    )
+    text = TOMLEdit.set(
+        text, section: "virtual_workspaces", key: "workspace_rules",
+        to: .list([
+            .table([.init("workspace", .number(0)), .init("layout", .string("master"))]),
+            .table([.init("workspace", .number(1)), .init("layout", .string("dwindle"))]),
+        ], multiline: true)
+    )
+    let keyVal = try value(text, "keys", "Meta + Right")?.table?["next_workspace"]?.table
+    #expect(keyVal?["skip_empty"] == .bool(true))
+    #expect(keyVal?["on_display"] == .bool(true))
+    let rules = try value(text, "virtual_workspaces", "workspace_rules")?.array
+    #expect(rules?.count == 2)
+    #expect(rules?[0].table?["layout"] == .string("master"))
+    #expect(rules?[1].table?["layout"] == .string("dwindle"))
+}

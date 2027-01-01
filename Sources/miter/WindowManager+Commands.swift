@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import LayoutCore
 import ConfigText
 
@@ -486,13 +487,23 @@ extension WindowManager {
         let oldEffDim = effectiveDimInactive
         let wasScratchAnim = usesScratchpadAnimation
         let wasFloatingOnTop = floatingOnTop
-        config = Config.load(path: config.file, fallbackMod: fallbackMod)
+        let loaded = Config.load(path: config.file, fallbackMod: fallbackMod, createIfMissing: false)
+        if loaded.path == nil && old.path != nil {
+            configStamp = Config.stamp(config.file)
+            log("reload skipped: \(loaded.file) is unreadable or invalid (keeping active config)")
+            return "reload skipped: \(loaded.file) could not be read (keeping current config)"
+        }
+        config = loaded
         let newEffDim = effectiveDimInactive
         configStamp = Config.stamp(config.file)
-        resolvedApps = [:]
-        newWindowMenus = [:]
-        hasUnresolvedNewWindowSpec = false
-        warmResolvedApps()
+        let keysChanged = old.rawKeys.count != config.rawKeys.count
+            || zip(old.rawKeys, config.rawKeys).contains { $0.combo != $1.combo || $0.value != $1.value }
+        if keysChanged {
+            resolvedApps = [:]
+            newWindowMenus = [:]
+            hasUnresolvedNewWindowSpec = false
+            warmResolvedApps()
+        }
         if (old.border, old.borderWidth, old.borderRadius, old.borderAngle, old.borderGlowRadius, old.borderGlowOpacity)
             != (config.border, config.borderWidth, config.borderRadius, config.borderAngle, config.borderGlowRadius, config.borderGlowOpacity)
             || old.borderColors != config.borderColors || old.inactiveColors != config.inactiveColors || old.inactiveBorder != config.inactiveBorder {
@@ -500,6 +511,8 @@ extension WindowManager {
             borderDrawnAt = nil
             for b in inactiveBorders.values { b.close() }
             inactiveBorders = [:]
+            for b in inactiveBorderPool { b.close() }
+            inactiveBorderPool.removeAll()
             border?.close()                          // one border window, never two
             border = makeBorder()
             if border != nil { BorderFollower.shared.start() }
@@ -509,8 +522,10 @@ extension WindowManager {
             if !config.nativeDim || newEffDim <= 0.005 {
                 NativeDimmer.shared.restoreAll()
             }
-            let dims = Array(dimOverlays.values)
+            overlayPoolGen &+= 1
+            let dims = Array(dimOverlays.values) + dimPool
             dimOverlays = [:]
+            dimPool.removeAll()
             if !dims.isEmpty { WindowManager.dimQueue.async { for d in dims { d.close() } } }
             updateDimOverlays()
         }
@@ -520,8 +535,9 @@ extension WindowManager {
             || WindowManager.cliArg("--workspace-transition").flatMap(Config.WorkspaceTransition.init) != nil
             || CommandLine.arguments.contains("--workspace-spaces")
             || WindowManager.compositorEffects)
-            && hidesInSpace && SpaceHider.shared.compositorAvailable
-        if desiredWS != usesWorkspaceSpaces {
+            && hidesInSpace && SpaceHider.shared.cachedCompositorAvailable
+        let wsSpacesChanged = desiredWS != usesWorkspaceSpaces
+        if wsSpacesChanged {
             for (_, t) in wsTransitions {
                 SpaceHider.shared.finishWorkspaceTransition(outSid: t.outSid, inSid: t.inSid, hideOutgoing: true)
             }
@@ -584,12 +600,35 @@ extension WindowManager {
             for set in spaces.values { for i in 0..<set.count where abs(set.masterRatio[i] - old.masterRatio) < 0.001 { set.masterRatio[i] = config.masterRatio } }
         }
         onConfigReload?(config)
+        // Preserve live `cycle_layout` state across unrelated reloads; only apply workspaces whose
+        // configured `workspace_rules` layout actually changed.
+        var workspaceLayoutsChanged = false
         for i in old.workspaceLayouts.keys where config.workspaceLayouts[i] == nil {
+            workspaceLayoutsChanged = true
             for set in spaces.values where i < set.count { set.modes[i] = .dwindle }
         }
-        for set in spaces.values { applyWorkspaceLayouts(set) }
-        refreshBar()
-        layoutAll()
+        for (i, mode) in config.workspaceLayouts where old.workspaceLayouts[i] != mode {
+            workspaceLayoutsChanged = true
+            for set in spaces.values where i < set.count { set.modes[i] = mode }
+        }
+        let barChanged = old.menuBarPersistent != config.menuBarPersistent
+            || old.menuBarDisplays != config.menuBarDisplays
+            || old.workspaceNames != config.workspaceNames
+            || old.workspaceCount != config.workspaceCount
+            || workspaceLayoutsChanged
+        if barChanged { refreshBar() }
+        let needsLayout = abs(old.innerGap - config.innerGap) > 0.001
+            || abs(old.outerGap - config.outerGap) > 0.001
+            || abs(old.stackOffset - config.stackOffset) > 0.001
+            || abs(old.masterRatio - config.masterRatio) > 0.001
+            || workspaceLayoutsChanged
+            || wsSpacesChanged
+            || wasFloatingOnTop != floatingOnTop
+            || old.clipSelfResizing != config.clipSelfResizing
+            || old.hideApps != config.hideApps
+            || old.hideInSpace != config.hideInSpace
+            || old.rawAppRules != config.rawAppRules
+        if needsLayout { layoutAll() }
         return "reloaded config: \(config.bindings.count) keys, gaps \(Int(config.innerGap))/\(Int(config.outerGap)), focus follows mouse \(config.focusFollowsMouse ? "on" : "off")"
     }
 
@@ -623,9 +662,12 @@ extension WindowManager {
             what = handleSwap(dir)
 
         case .toggleSplit:
-            guard let f = focused, let m = windows[f], !m.floating else { break }
+            guard let f = focused, let m = windows[f], !m.floating,
+                  spaces[m.display].map({ $0.modes[$0.active] == .dwindle }) == true else { break }
+            if zoomed[m.display] != nil { zoomed[m.display] = nil }
             trees[m.display]?.toggleSplit(f)
             layout([m.display])
+            stateChanged()
             what = "togglesplit \(f)"
 
         case .toggleFloat:
@@ -645,10 +687,13 @@ extension WindowManager {
 
         case .close:
             if NSApp.isActive && SettingsWindow.shared.isOpen {
-                // ⌘W while Settings (or a Settings sheet) is key closes it, never the app window behind it.
-                if let kw = NSApp.keyWindow, kw.isSheet { kw.performClose(nil) }
-                else { SettingsWindow.shared.close() }
-                what = "closed Settings window"
+                // ⌘W while Settings (or a Settings sheet) is key dismisses the sheet cleanly or closes Settings.
+                if SettingsWindow.shared.dismissActiveSheet() {
+                    what = "dismissed Settings sheet"
+                } else {
+                    SettingsWindow.shared.close()
+                    what = "closed Settings window"
+                }
                 break
             }
             guard let f = focused, let m = windows[f] else { break }
@@ -725,7 +770,9 @@ extension WindowManager {
 
         case .stepWorkspace(let forward, let skipEmpty, _):
             guard let d = commandDisplay(), let set = spaces[d],
-                  let i = set.step(forward: forward, skipEmpty: skipEmpty, wrap: config.wrapWorkspaces) else {
+                  let i = set.step(forward: forward, skipEmpty: skipEmpty, wrap: config.wrapWorkspaces, isOccupied: { ws in
+                      !set.isEmpty(ws) || self.windows.values.contains { $0.display == d && $0.workspace == ws }
+                  }) else {
                 what = "\(forward ? "next" : "previous") workspace: none"; break
             }
             what = switchWorkspace(d, to: i)
@@ -744,9 +791,21 @@ extension WindowManager {
             what = "mouse follows focus \(mode.rawValue)"
 
         case .cycle(let forward):
-            guard let f = focused, let m = windows[f], let ids = trees[m.display]?.windowIDs,
-                  let i = ids.firstIndex(of: f), ids.count > 1 else { break }
-            let target = ids[(i + (forward ? 1 : ids.count - 1)) % ids.count]
+            guard let d = commandDisplay() else { break }
+            var ids = trees[d]?.windowIDs ?? []
+            let showingFloats = windows.filter {
+                $0.value.floating && !isClosing($0.key)
+                    && ($0.value.workspace == WindowManager.scratchpad ? scratchVisible : ($0.value.display == d && $0.value.workspace == spaces[d]?.active))
+            }.keys.sorted()
+            ids.append(contentsOf: showingFloats)
+            guard !ids.isEmpty else { break }
+            let target: WindowID
+            if let f = focused, let i = ids.firstIndex(of: f) {
+                guard ids.count > 1 else { break }
+                target = ids[(i + (forward ? 1 : ids.count - 1)) % ids.count]
+            } else {
+                target = forward ? ids[0] : ids[ids.count - 1]
+            }
             focus(target)
             what = "\(forward ? "next" : "prev") window → \(target) \(name(target))"
 
@@ -806,12 +865,10 @@ extension WindowManager {
             what = "settings snapshot \(pane) → \(path)"
 
         case .key(let args):
-            onKey?(args)
-            what = "key \(args.joined(separator: " "))"
+            what = onKey?(args) ?? "key \(args.joined(separator: " "))"
 
         case .rule(let args):
-            onRule?(args)
-            what = "rule \(args.joined(separator: " "))"
+            what = onRule?(args) ?? "rule \(args.joined(separator: " "))"
 
         case .closeSettings:
             onCloseSettings?()
@@ -854,14 +911,18 @@ extension WindowManager {
         applyBorder()          // with the key press, not behind the events the command causes
         hotMark("border")
         let totalNs = nowNS() - t0
-        let hotDetail = (source == "key" && totalNs > 1_500_000) ? "; hot: \(hotBreakdownText(totalNS: totalNs))" : ""
-        log(String(format: "%@  [%@%.0f µs hot path%@]", what, source.isEmpty ? "" : source + ", ", Double(totalNs) / 1e3, hotDetail))
+        if verbose {
+            let hotDetail = (source == "key" && totalNs > 1_500_000) ? "; hot: \(hotBreakdownText(totalNS: totalNs))" : ""
+            log(String(format: "%@  [%@%.0f µs hot path%@]", what, source.isEmpty ? "" : source + ", ", Double(totalNs) / 1e3, hotDetail))
+        }
         return what
     }
 
     func handleSwap(_ dir: Direction) -> String {
         guard let f = focused, let fm = windows[f], !fm.floating else { return "swap: nothing" }
-        if let target = neighbor(dir), let tm = windows[target], !tm.floating {
+        if let target = neighbor(dir, includeFloating: false), let tm = windows[target], !tm.floating {
+            if zoomed[fm.display] != nil { zoomed[fm.display] = nil }
+            if zoomed[tm.display] != nil { zoomed[tm.display] = nil }
             swapTiles(f, target)
             focusedDisplay = tm.display
             layout([fm.display, tm.display])
@@ -877,6 +938,9 @@ extension WindowManager {
     func handleToggleFloat() -> String {
         guard let f = focused, let m = windows[f],
               let d = displays.first(where: { $0.id == m.display }) ?? displays.first else { return "" }
+        if let check = provisionalDMGChecks.removeValue(forKey: f), let sd = check.speculativeDisplay, sd != d.id {
+            layout([sd], animated: false)
+        }
         if m.floating {
             let wasScratch = m.workspace == WindowManager.scratchpad
             windows[f]?.floating = false
@@ -911,6 +975,9 @@ extension WindowManager {
     func handleFullscreen() -> String {
         var what = ""
         let front = activeAppPID
+        if let f = focused, let m = windows[f], m.workspace == WindowManager.scratchpad {
+            return "fullscreen \(f): not supported for scratchpad windows"
+        }
         if let f = focused, let m = windows[f], m.pid == front, m.workspace != WindowManager.scratchpad, !awayOn(m.display) {
             // Leaving native fullscreen makes a new window; this puts it back in place.
             // Move `f` out of any private Space back to desktop Space first so macOS enters fullscreen cleanly.
@@ -937,10 +1004,14 @@ extension WindowManager {
               m.workspace == spaces[m.display]?.active,
               let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] else { return "" }
         let animateResize = !isRepeat
-        if let set = spaces[m.display], set.modes[set.active] == .master, axis != .vertical {
+        if zoomed[m.display] != nil { zoomed[m.display] = nil }
+        if let set = spaces[m.display], set.modes[set.active] == .master {
+            guard axis != .vertical else { return "master resize: vertical not supported" }
+            guard tree.windowIDs.count > 1 else { return "master resize: need 2+ windows" }
             let grow = tree.windowIDs.first == f ? px : -px
             set.masterRatio[set.active] = min(0.9, max(0.1, set.masterRatio[set.active] + grow / d.visible.width))
             layout([m.display], animated: animateResize)
+            stateChanged()
             return "master width \(Int(set.masterRatio[set.active] * 100))%"
         }
         // resize_window_by has no axis: try width, then height.
@@ -957,11 +1028,15 @@ extension WindowManager {
             heldResize = (f, px, axis, nowNS())
         }
         layout([m.display], animated: animateResize)
+        if done != nil { stateChanged() }
         return "resize \(f) \(done == .vertical ? "height" : "width") by \(Int(px))px\(done != nil ? "" : held ? " (held: a minimum size is in the way)" : " (no divider)")"
     }
 
     func handleMoveToScratchpad() -> String {
         guard let f = focused, let m = windows[f] else { return "" }
+        if let check = provisionalDMGChecks.removeValue(forKey: f), let sd = check.speculativeDisplay {
+            layout([sd], animated: false)
+        }
         releaseSwitchStages([m.display], why: "scratchpad")
         syncFastMoveTracks()
         let wasComp = anims[f]?.isCompositor == true || SpaceHider.shared.isTransforming(CGWindowID(f))
@@ -1018,20 +1093,24 @@ extension WindowManager {
               spaces[m.display].map({ $0.modes[$0.active] == .dwindle }) == true,
               let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display],
               tree.toggleStack(f, in: d.visible, gap: config.innerGap) else { return "stack: nothing" }
+        if zoomed[m.display] != nil { zoomed[m.display] = nil }
         layout([m.display])
         focus(f)
+        stateChanged()
         return tree.stack(of: f).map { "stacked \($0.count) windows" } ?? "unstacked"
     }
 
     func handleJoin(_ dir: Direction) -> String {
         guard let f = focused, let m = windows[f], !m.floating,
               spaces[m.display].map({ $0.modes[$0.active] == .dwindle }) == true,
-              let target = neighbor(dir),
+              let target = neighbor(dir, includeFloating: false),
               let tm = windows[target], tm.display == m.display, !tm.floating,
               let d = displays.first(where: { $0.id == m.display }) else { return "join: nothing" }
+        if zoomed[m.display] != nil { zoomed[m.display] = nil }
         trees[m.display]?.join(f, into: target, in: d.visible, gap: config.innerGap)
         layout([m.display])
         focus(f)
+        stateChanged()
         return "joined \(f) into \(target)'s stack"
     }
 
@@ -1040,9 +1119,11 @@ extension WindowManager {
               spaces[m.display].map({ $0.modes[$0.active] == .dwindle }) == true,
               let d = displays.first(where: { $0.id == m.display }),
               trees[m.display]?.stack(of: f) != nil else { return "unjoin: not stacked" }
+        if zoomed[m.display] != nil { zoomed[m.display] = nil }
         trees[m.display]?.unjoin(f, in: d.visible, gap: config.innerGap)
         layout([m.display])
         focus(f)
+        stateChanged()
         return "unjoined \(f)"
     }
 
@@ -1173,10 +1254,23 @@ extension WindowManager {
         }
         if stuck.isEmpty && denied.isEmpty { ok("\(windows.count) windows managed in \(workers.count) apps") }
         else if !stuck.isEmpty { bad("not answering Accessibility (retrying): \(stuck.sorted().joined(separator: ", "))") }
+        if IsSecureEventInputEnabled() {
+            bad("Secure Keyboard Entry is active (a password field or terminal option is blocking global hotkeys)")
+        }
+        if spaceHideFallback {
+            bad("private-Space hiding failed during this run and fell back to corner parking")
+        }
+        if let activeMouse = onCheckMouseTap?(), !activeMouse {
+            bad("mouse event tap is inactive: focus follows mouse and drag handling are unavailable")
+        }
         let saved = SavedState.load()
-        let gone = (saved.parked ?? [:]).filter { windows[WindowID($0.key) ?? 0] == nil && !stillRestoring($0.value.pid) }
-        if gone.isEmpty { ok("saved state \(SavedState.path)") }
-        else { bad("saved state lists \(gone.count) parked window(s) not found: they'll be dropped at the next save") }
+        if let decodeErr = SavedState.lastDecodeError {
+            bad("saved state \(SavedState.path) could not be decoded: \(decodeErr)")
+        } else {
+            let gone = (saved.parked ?? [:]).filter { windows[WindowID($0.key) ?? 0] == nil && !stillRestoring($0.value.pid) }
+            if gone.isEmpty { ok("saved state \(SavedState.path)") }
+            else { bad("saved state lists \(gone.count) parked window(s) not found: they'll be dropped at the next save") }
+        }
         return out.joined(separator: "\n")
     }
 

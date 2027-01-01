@@ -52,6 +52,7 @@ final class BorderFollower: @unchecked Sendable {
     private var lastSize: CGSize = .zero
     private var paused = false
     private var glideActive = false
+    private var dragNotified = false
     private var watched: Set<UInt32> = []
     private var floatingWatched: Set<UInt32> = []
     private var allManaged: Set<UInt32> = []
@@ -63,6 +64,7 @@ final class BorderFollower: @unchecked Sendable {
     private var requestedList: [UInt32] = []
     private var appliedList: [UInt32] = []
     private var pendingChanged: Set<UInt32> = []
+    private var pendingReordered: Set<UInt32> = []
     private var moves = 0
     private var resizes = 0
     private var started = false
@@ -118,15 +120,31 @@ final class BorderFollower: @unchecked Sendable {
         guard let api else { return }
         os_unfair_lock_lock(&lock)
         let prevSurface = self.surface
+        let prevTarget = target
+        let targetChanged = prevTarget != window
         target = window
         targetLevel = Int32(level)
         targetSpace = space
         self.surface = surface
         lastSize = size
+        if targetChanged {
+            glideActive = false
+            dragNotified = false
+        }
+        let needReq = targetChanged && (
+            (prevTarget != 0 && !allManaged.contains(prevTarget) && !watched.contains(prevTarget) && !floatingWatched.contains(prevTarget))
+            || (window != 0 && !allManaged.contains(window) && !watched.contains(window) && !floatingWatched.contains(window))
+        )
         os_unfair_lock_unlock(&lock)
         if let prevSurface, prevSurface !== surface { prevSurface.setTarget(0) }
         surface?.setTarget(window)
-        rerequest(api)
+        if needReq { rerequest(api) }
+    }
+
+    func clearDragNotified() {
+        os_unfair_lock_lock(&lock)
+        dragNotified = false
+        os_unfair_lock_unlock(&lock)
     }
 
     /// Updates the Space `BorderFollower` should keep the border in (e.g., when a window unfloats
@@ -135,6 +153,15 @@ final class BorderFollower: @unchecked Sendable {
         guard space != 0 else { return }
         os_unfair_lock_lock(&lock)
         targetSpace = space
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Updates `targetSpace` to `newSpace` only while follower is still on `expected` (prevents stale
+    /// async `endTransform` callbacks from overwriting a newer border Space set on main meanwhile).
+    func syncSpaceIfMatching(_ expected: UInt64, to newSpace: UInt64) {
+        guard newSpace != 0 else { return }
+        os_unfair_lock_lock(&lock)
+        if targetSpace == expected { targetSpace = newSpace }
         os_unfair_lock_unlock(&lock)
     }
 
@@ -181,10 +208,12 @@ final class BorderFollower: @unchecked Sendable {
     func watch(_ windows: Set<UInt32>) {
         guard let api else { return }
         os_unfair_lock_lock(&lock)
-        let same = windows == watched
+        let old = watched
+        let same = windows == old
         watched = windows
+        let coveredByManaged = !same && allManaged.isSuperset(of: windows) && allManaged.isSuperset(of: old)
         os_unfair_lock_unlock(&lock)
-        if !same { rerequest(api) }
+        if !same && !coveredByManaged { rerequest(api) }
     }
 
     /// Watch showing floating windows solely to keep `floatingFrames` fresh off-main on `cid2`
@@ -192,11 +221,13 @@ final class BorderFollower: @unchecked Sendable {
     func watchFloating(_ windows: Set<UInt32>) {
         guard let api else { return }
         os_unfair_lock_lock(&lock)
-        let same = windows == floatingWatched
+        let old = floatingWatched
+        let same = windows == old
         floatingWatched = windows
         floatingFrames = floatingFrames.filter { windows.contains($0.key) }
+        let coveredByManaged = !same && allManaged.isSuperset(of: windows) && allManaged.isSuperset(of: old)
         os_unfair_lock_unlock(&lock)
-        if !same { rerequest(api) }
+        if !same && !coveredByManaged { rerequest(api) }
     }
 
     func seedFloatingFrame(_ wid: UInt32, _ rect: CGRect) {
@@ -340,6 +371,19 @@ final class BorderFollower: @unchecked Sendable {
         return api == nil ? "unavailable" : cid2 == 0 ? "not started" : "following \(target == 0 ? "nothing" : String(target)), \(moves) move(s), \(resizes) GPU live-resize step(s)"
     }
 
+    private func reordered(_ wid: UInt32) {
+        os_unfair_lock_lock(&lock)
+        let first = pendingReordered.insert(wid).inserted
+        os_unfair_lock_unlock(&lock)
+        guard first else { return }
+        DispatchQueue.main.async {
+            os_unfair_lock_lock(&BorderFollower.shared.lock)
+            BorderFollower.shared.pendingReordered.remove(wid)
+            os_unfair_lock_unlock(&BorderFollower.shared.lock)
+            BorderFollower.shared.onReordered?(wid)
+        }
+    }
+
     /// On the dedicated WindowServer event thread.
     private func event(_ ev: UInt32, _ data: UnsafeMutableRawPointer?, _ len: Int) {
         guard let api, len >= 4, let data else { return }
@@ -354,31 +398,33 @@ final class BorderFollower: @unchecked Sendable {
         guard wid == target, target != 0, let surf = surface else {
             let watchedOne = watched.contains(wid)
             os_unfair_lock_unlock(&lock)
-            if ev != 808 {
-                if (isFloat || hasStageWaiter), c != 0 {
+            if ev == 808 {
+                if watchedOne || isFloat { reordered(wid) }
+                return
+            }
+            if (isFloat || hasStageWaiter), c != 0 {
+                var r = CGRect.zero
+                if api.bounds(c, wid, &r) == 0, r.width > 1, r.height > 1 {
+                    if isFloat {
+                        os_unfair_lock_lock(&lock)
+                        floatingFrames[wid] = r
+                        os_unfair_lock_unlock(&lock)
+                    }
+                    if hasStageWaiter { notifyStageWaiters(wid, bounds: r) }
+                }
+            }
+            if watchedOne {
+                if c != 0, SpaceHider.hasPendingClear(wid) {
                     var r = CGRect.zero
                     if api.bounds(c, wid, &r) == 0, r.width > 1, r.height > 1 {
-                        if isFloat {
-                            os_unfair_lock_lock(&lock)
-                            floatingFrames[wid] = r
-                            os_unfair_lock_unlock(&lock)
-                        }
-                        if hasStageWaiter { notifyStageWaiters(wid, bounds: r) }
+                        _ = SpaceHider.clearTransformIfLanded(wid, bounds: r)
                     }
                 }
-                if watchedOne {
-                    if c != 0, SpaceHider.hasPendingClear(wid) {
-                        var r = CGRect.zero
-                        if api.bounds(c, wid, &r) == 0, r.width > 1, r.height > 1 {
-                            _ = SpaceHider.clearTransformIfLanded(wid, bounds: r)
-                        }
-                    }
-                    if !isAnim { changed(wid) }
-                }
+                if !isAnim { changed(wid) }
             }
             return
         }
-        let isPaused = paused, isGlide = glideActive, lvl = targetLevel, sp = targetSpace
+        let isPaused = paused, isGlide = glideActive, wasDragNotified = dragNotified, lvl = targetLevel, sp = targetSpace
         if isGlide, ev != 808 { glideActive = false }
         os_unfair_lock_unlock(&lock)
 
@@ -386,7 +432,7 @@ final class BorderFollower: @unchecked Sendable {
             if !isPaused {
                 surf.order(above: wid, level: lvl, space: sp)
             }
-            DispatchQueue.main.async { BorderFollower.shared.onReordered?(wid) }
+            reordered(wid)
             return
         }
 
@@ -410,19 +456,8 @@ final class BorderFollower: @unchecked Sendable {
         // Read bounds on our dedicated `cid2` (~20 µs, avoids `mainCid` 2.75 ms stalls).
         var r = CGRect.zero
         guard c != 0, api.bounds(c, wid, &r) == 0, r.width > 1, r.height > 1 else { return }
-        if hasStageWaiter { notifyStageWaiters(wid, bounds: r) }
-        if isFloat {
-            os_unfair_lock_lock(&lock)
-            floatingFrames[wid] = r
-            os_unfair_lock_unlock(&lock)
-        }
-        _ = SpaceHider.clearTransformIfLanded(wid, bounds: r)
-        if !isAnim { changed(wid) }
-        if isGlide || (CGEventSource.buttonState(.combinedSessionState, button: .left)) {
-            let rect = r
-            DispatchQueue.main.async { BorderFollower.shared.onFocusedMoved?(wid, rect) }
-        }
 
+        // Commit GPU border update FIRST before main-queue notifications or CGEvent queries.
         let bw = surf.outerPad
         if let resized = surf.liveTrack(for: wid, outer: r.insetBy(dx: -bw, dy: -bw), space: sp) {
             os_unfair_lock_lock(&lock)
@@ -433,6 +468,28 @@ final class BorderFollower: @unchecked Sendable {
                 moves += 1
             }
             os_unfair_lock_unlock(&lock)
+        }
+
+        if hasStageWaiter { notifyStageWaiters(wid, bounds: r) }
+        if isFloat {
+            os_unfair_lock_lock(&lock)
+            floatingFrames[wid] = r
+            os_unfair_lock_unlock(&lock)
+        }
+        _ = SpaceHider.clearTransformIfLanded(wid, bounds: r)
+        if !isAnim { changed(wid) }
+        if isGlide {
+            let rect = r
+            DispatchQueue.main.async { BorderFollower.shared.onFocusedMoved?(wid, rect) }
+        } else if !wasDragNotified && CGEventSource.buttonState(.combinedSessionState, button: .left) {
+            os_unfair_lock_lock(&lock)
+            let notifyDrag = target == wid && !dragNotified
+            if notifyDrag { dragNotified = true }
+            os_unfair_lock_unlock(&lock)
+            if notifyDrag {
+                let rect = r
+                DispatchQueue.main.async { BorderFollower.shared.onFocusedMoved?(wid, rect) }
+            }
         }
     }
 }

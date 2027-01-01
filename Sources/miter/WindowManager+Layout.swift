@@ -21,6 +21,19 @@ extension WindowManager {
             }
         }
         var perApp: [pid_t: [(WindowID, Rect)]] = [:]
+        var upfrontPerApp: [pid_t: [(WindowID, Rect)]] = [:]
+        struct GPUCandidate {
+            let wid: WindowID
+            let pid: pid_t
+            let from: Rect
+            let rect: Rect
+            let stepAnchorNS: UInt64
+            let existingRealFrom: Rect?
+            let spring: SpringRect?
+            let borderWid: UInt32
+            let borderFromSpace: UInt64
+        }
+        var gpuCandidates: [GPUCandidate] = []
         // Count how many windows per app will resize in this layout so multi-window same-app
         // serialization (`N * resizeCostEMA`) is factored into the live-Hz slow-resize threshold.
         var resizingPerApp: [pid_t: Int] = [:]
@@ -63,34 +76,29 @@ extension WindowManager {
                     let resizing = abs(from.width - rect.width) > 0.5 || abs(from.height - rect.height) > 0.5
                     let existing = anims[wid]
                     let landingInFlight = existing == nil && inAnimSpace
-                    let makeSpring: (Rect, Rect) -> SpringRect? = { f, t in
+                    let makeSpring: (Rect, Rect, Bool) -> SpringRect? = { f, t, preserve in
                         guard self.effectiveSpring != nil else { return nil }
-                        if var sp = existing?.spring { sp.retarget(to: t); return sp }
+                        if preserve, var sp = existing?.spring { sp.retarget(to: t); return sp }
                         return SpringRect(from: f, to: t)
                     }
                     // Preserve an already-running spring's `lastStepNS` so mid-flight `layout()` doesn't double-step.
                     let stepAnchorNS = existing?.spring != nil ? (existing?.lastStepNS ?? animOriginNS) : animOriginNS
                     if usesGPUTranslations, !resizing, !landingInFlight, !clippedTiles.contains(wid), windows[wid]?.floating == false {
-                        // Pure GPU translation (sx = sy = 1, zero text stretch) with focused border
-                        // placed inside the same Space for 0.000 ms hardware lockstep!
+                        // Pure equal-size GPU translation (sx = sy = 1, zero text stretch, zero border-width drift)
+                        // collected and batched into ONE `miter_space_assign_batch` after the loop.
                         let bWid: UInt32 = (wid == focused) ? (border?.windowID ?? 0) : 0
                         let bFrom: UInt64 = (bWid != 0) ? (border?.surface?.trackedSpace ?? borderSpace(for: wid)) : 0
-                        let sid = SpaceHider.shared.beginTransform(CGWindowID(wid), level: 0, includeBorder: bWid, borderFromSpace: bFrom)
-                        if sid != 0 {
-                            if bWid != 0 { border?.surface?.syncSpace(sid); BorderFollower.shared.setPaused(true) }
-                            let orig = existing?.realFrom ?? SkyLight.bounds(wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) } ?? from
-                            anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
-                                              mode: .gpuTranslate, realFrom: orig, spring: makeSpring(from, rect), borderInSpace: bWid != 0)
-                        } else {
-                            anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
-                                              spring: makeSpring(from, rect), moveOnly: true)
-                        }
+                        gpuCandidates.append(GPUCandidate(
+                            wid: wid, pid: pid, from: from, rect: rect, stepAnchorNS: stepAnchorNS,
+                            existingRealFrom: existing?.realFrom, spring: makeSpring(from, rect, true),
+                            borderWid: bWid, borderFromSpace: bFrom))
                     } else {
                         let ema = workers[pid]?.resizeCostMs ?? 0
                         let batchCost = Double(max(1, resizingPerApp[pid] ?? 1)) * (ema > 0 ? ema : 4.0)
+                        var snappedFrom = false
                         if resizing, !config.animateResizes || batchCost > slowThresholdMs {
-                            // Slow resizer (or animate_resizes = false): resize once; animate only the position.
-                            // Clamp `from`'s origin into the display's visible area so unequal swaps never clamp.
+                            // Slow resizer (or animate_resizes = false): resize once; animate only the position
+                            // via native AX `moveOnly` + `RTPacer` + live `BorderFollower` (0 px border mismatch).
                             let rightFixed = abs((from.x + from.width) - (rect.x + rect.width)) < 1
                             let bottomFixed = abs((from.y + from.height) - (rect.y + rect.height)) < 1
                             var fx = rightFixed ? rect.x : from.x
@@ -99,37 +107,23 @@ extension WindowManager {
                             fx = min(max(fx, vis.x), max(vis.x, vis.maxX - rect.width))
                             fy = min(max(fy, vis.y), max(vis.y, vis.maxY - rect.height))
                             from = Rect(x: fx, y: fy, width: rect.width, height: rect.height)
+                            snappedFrom = true
                         }
                         if from == rect {
                             anims[wid] = nil
                             if existing?.isCompositor == true || inAnimSpace { finishCompositorTransform(wid) }
                             shown[wid] = rect
                             perApp[pid, default: []].append((wid, rect))
-                        } else if usesGPUTranslations, !landingInFlight, resizing, abs(from.width - rect.width) <= 0.5, abs(from.height - rect.height) <= 0.5,
-                                  !clippedTiles.contains(wid), windows[wid]?.floating == false {
-                            // Slow resizer's single up-front resize + 120 Hz GPU translation slide!
-                            shown[wid] = from
-                            workers[pid]?.submit([(wid, from)], final: false)
-                            let bWid: UInt32 = (wid == focused) ? (border?.windowID ?? 0) : 0
-                            let bFrom: UInt64 = (bWid != 0) ? (border?.surface?.trackedSpace ?? borderSpace(for: wid)) : 0
-                            let sid = SpaceHider.shared.beginTransform(CGWindowID(wid), level: 0, includeBorder: bWid, borderFromSpace: bFrom)
-                            if sid != 0 {
-                                if bWid != 0 { border?.surface?.syncSpace(sid); BorderFollower.shared.setPaused(true) }
-                                anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
-                                                  mode: .gpuTranslate, realFrom: from, spring: makeSpring(from, rect), borderInSpace: bWid != 0)
-                            } else {
-                                anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
-                                                  spring: makeSpring(from, rect), moveOnly: true)
-                            }
                         } else {
                             // Crisp 1:1 native AX reflow (zero text stretch) + CAFenceHandle-fenced GPU border!
                             let pureMove = abs(from.width - rect.width) <= 0.5 && abs(from.height - rect.height) <= 0.5
-                            anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: stepAnchorNS, pid: pid,
-                                              spring: makeSpring(from, rect), moveOnly: pureMove)
+                            let anchor = snappedFrom ? animOriginNS : stepAnchorNS
+                            anims[wid] = Anim(from: from, to: rect, start: animOriginNS, lastStepNS: anchor, pid: pid,
+                                              spring: makeSpring(from, rect, !snappedFrom), moveOnly: pureMove)
                             if existing?.isCompositor == true || inAnimSpace { finishCompositorTransform(wid) }
                             if resizing, pureMove {
                                 shown[wid] = from
-                                workers[pid]?.submit([(wid, from)], final: false)   // the one resize, now
+                                upfrontPerApp[pid, default: []].append((wid, from))   // batched once per app
                             }
                         }
                     }
@@ -142,6 +136,48 @@ extension WindowManager {
                 }
                 openedAt[wid] = nil
             }
+        }
+        if !gpuCandidates.isEmpty {
+            let specs = gpuCandidates.map {
+                (wid: CGWindowID($0.wid), level: Int32(0), borderWid: $0.borderWid,
+                 borderFromSpace: $0.borderFromSpace, borderSurface: $0.borderWid != 0 ? border?.surface : nil)
+            }
+            let sids = SpaceHider.shared.beginTransforms(specs, onStartFailed: { [weak self] failed in
+                guard let self, !failed.isEmpty else { return }
+                // Pull back active RTPacer tracks before removing failed `.gpuTranslate` anims so
+                // `RTPacer` never keeps stepping dead tracks against recycled Space IDs.
+                self.syncFastMoveTracks()
+                var axBatches: [pid_t: [(WindowID, Rect)]] = [:]
+                for w in failed where self.windows[w] != nil {
+                    guard let a = self.anims[w], a.mode == .gpuTranslate else { continue }
+                    self.anims[w] = nil
+                    self.shown[w] = a.to
+                    axBatches[a.pid, default: []].append((w, a.to))
+                }
+                for (pid, batch) in axBatches { self.workers[pid]?.submit(batch, final: true) }
+                if !SpaceHider.shared.hasAnyAnimBorder { BorderFollower.shared.setPaused(false) }
+                BorderFollower.shared.setAnimating(Set(self.anims.keys))
+                self.installFastMoveTracksIfEligible()
+                self.stopTickerIfIdle()
+                self.updateBorder()
+            })
+            for c in gpuCandidates {
+                if let sid = sids[CGWindowID(c.wid)], sid != 0 {
+                    if c.borderWid != 0 { BorderFollower.shared.setPaused(true) }
+                    let orig = c.existingRealFrom
+                        ?? BorderFollower.shared.bounds(c.wid).map { Rect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+                        ?? c.from
+                    anims[c.wid] = Anim(from: c.from, to: c.rect, start: animOriginNS, lastStepNS: c.stepAnchorNS, pid: c.pid,
+                                        mode: .gpuTranslate, realFrom: orig, spring: c.spring,
+                                        borderInSpace: c.borderWid != 0, moveOnly: true)
+                } else {
+                    anims[c.wid] = Anim(from: c.from, to: c.rect, start: animOriginNS, lastStepNS: c.stepAnchorNS, pid: c.pid,
+                                        spring: c.spring, moveOnly: true)
+                }
+            }
+        }
+        for (pid, batch) in upfrontPerApp {
+            workers[pid]?.submit(batch, final: false)
         }
         BorderFollower.shared.setAnimating(Set(anims.keys))
         updateWatched()
@@ -250,7 +286,7 @@ extension WindowManager {
             }
         }
         for d in displays where which.contains(d.id) {
-            if let z = zoomed[d.id], let m = windows[z] { workers[m.pid]?.raise(z) }
+            if let z = zoomed[d.id], focused == z, let m = windows[z] { workers[m.pid]?.raise(z) }
             checkMinimums(d)
         }
     }
@@ -525,55 +561,107 @@ extension WindowManager {
         stagePollQueue.asyncAfter(deadline: .now() + .milliseconds(5)) { finish(notifyStage: true) }
     }
 
-    /// Merges in-flight RT-paced `moveOnly` positions/springs back into `@MainActor` state
-    /// before retargeting, canceling, dragging, or closing animated windows.
-    func applyFastMoveSync(_ synced: [FastMoveSyncState]) {
-        for s in synced where !s.landed {
-            guard windows[s.wid] != nil, var a = anims[s.wid] else { continue }
-            shown[s.wid] = s.shown
-            a.spring = s.spring
-            a.lastStepNS = s.lastStepNS
-            anims[s.wid] = a
-        }
-    }
-
-    /// Finalizes tracks that landed on the RT pacer through the shared landing completion path
-    /// (sending `final: true`, clearing `anims`, updating borders/minimums) and resumes remaining tracks.
-    private func finishFastMoveLanding(_ synced: [FastMoveSyncState]) {
-        var stillMoving: [FastMoveSyncState] = []
+    /// Reconciles in-flight and landed RT-paced tracks back into `@MainActor` state.
+    /// Always processes landed entries too (even when `syncFastMoveTracks()` or timing fallback
+    /// races `awaitingFastLand`), preventing dropped `final: true` submissions or spring rewinds.
+    func reconcileFastMoveSync(_ synced: [FastMoveSyncState], allowReinstall: Bool) {
+        guard !synced.isEmpty else { return }
+        let now = nowNS()
         var landedPosOnly: [pid_t: [(WindowID, Rect)]] = [:]
-        var removedLanded = false
+        var compLanded: [WindowID] = []
+        var alreadySubmittedComp: [WindowID] = []
+        var alreadySubmittedSteps: [pid_t: Int] = [:]
+        var alreadySubmittedFoc = false
+        var removedAnyLanded = false
+
         for s in synced {
             if s.landed {
-                removedLanded = true
-                if let a = anims[s.wid], windows[s.wid] != nil {
+                removedAnyLanded = true
+                if let a = anims.removeValue(forKey: s.wid), windows[s.wid] != nil {
                     shown[s.wid] = a.to
-                    landedPosOnly[a.pid, default: []].append((s.wid, a.to))
+                    landingSince[s.wid] = now
+                    if s.alreadySubmitted {
+                        if a.mode == .gpuTranslate { alreadySubmittedComp.append(s.wid) }
+                        alreadySubmittedSteps[a.pid] = max(alreadySubmittedSteps[a.pid] ?? 0, s.axSteps)
+                        if s.wid == focused { alreadySubmittedFoc = true }
+                    } else {
+                        if a.mode == .gpuTranslate { compLanded.append(s.wid) }
+                        landedPosOnly[a.pid, default: []].append((s.wid, a.to))
+                    }
                 }
-                anims[s.wid] = nil
             } else {
-                stillMoving.append(s)
+                guard windows[s.wid] != nil, var a = anims[s.wid] else { continue }
+                shown[s.wid] = s.shown
+                a.spring = s.spring
+                a.lastStepNS = s.lastStepNS
+                anims[s.wid] = a
             }
         }
-        applyFastMoveSync(stillMoving)
-        finishLandings(landedPosOnly: landedPosOnly, landedResize: [:], compLanded: [],
-                       movingPosOnly: [:], movingResize: [:])
-        if removedLanded, landedPosOnly.isEmpty {
+
+        if !landedPosOnly.isEmpty || !compLanded.isEmpty {
+            finishLandings(landedPosOnly: landedPosOnly, landedResize: [:], compLanded: compLanded,
+                           movingPosOnly: [:], movingResize: [:])
+        } else if removedAnyLanded {
             BorderFollower.shared.setAnimating(Set(anims.keys))
+            if anims.isEmpty {
+                updateInactiveBorders()
+                if !unchecked.isEmpty { for d in displays { checkMinimums(d) } }
+            }
         }
-        if hasActiveAnimations {
-            installFastMoveTracksIfEligible()
+        // For RT-submitted landings, start teardown timers only AFTER each worker's serial queue has
+        // applied the landing batch (a bare 25 ms timer raced queued AX writes and snapped windows back).
+        if !alreadySubmittedComp.isEmpty {
+            let compByPid = Dictionary(grouping: alreadySubmittedComp) { windows[$0]?.pid ?? 0 }
+            let logVerbose = verbose
+            for (pid, wids) in compByPid {
+                let name = workers[pid]?.name ?? "?"
+                let count = wids.count
+                let steps = max(1, alreadySubmittedSteps[pid] ?? 1)
+                let applyFinish: @Sendable () -> Void = { [weak self] in
+                    if logVerbose {
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                self?.log("  animated \(count) window(s) of \(name): \(steps) frame(s) applied")
+                            }
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            for w in wids where self.anims[w] == nil && self.closePopouts[w] == nil {
+                                self.finishCompositorTransform(w)
+                            }
+                            self.updateBorder()
+                        }
+                    }
+                }
+                if let worker = workers[pid], pid != 0 { worker.runAfterPending(applyFinish) } else { applyFinish() }
+            }
         }
-        stopTickerIfIdle()
+        if alreadySubmittedFoc {
+            let p = focused.flatMap { windows[$0]?.pid } ?? 0
+            let applyFoc: @Sendable () -> Void = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                    MainActor.assumeIsolated { self?.updateBorder() }
+                }
+            }
+            if let worker = workers[p], p != 0 { worker.runAfterPending(applyFoc) } else { applyFoc() }
+        }
+        if allowReinstall {
+            if hasActiveAnimations && !displayLink.hasActiveFastTracks {
+                installFastMoveTracksIfEligible()
+            }
+            stopTickerIfIdle()
+        }
     }
 
     func syncFastMoveTracks() {
         let synced = displayLink.syncFastMoveTracks()
-        if !synced.isEmpty { applyFastMoveSync(synced) }
+        if !synced.isEmpty { reconcileFastMoveSync(synced, allowReinstall: false) }
     }
 
-    /// Hands pure `moveOnly` AX tracks to the RT (`THREAD_TIME_CONSTRAINT_POLICY`) pacing thread
-    /// so intermediate frames run completely off `@MainActor` with `~5 µs` jitter.
+    /// Hands pure `moveOnly` AX and `.gpuTranslate` tracks to the RT (`THREAD_TIME_CONSTRAINT_POLICY`)
+    /// pacing thread so intermediate frames run completely off `@MainActor` with `~5 µs` jitter.
     func installFastMoveTracksIfEligible() {
         guard !anims.isEmpty, wsTransitions.isEmpty, scratchAnim == nil, closePopouts.isEmpty else { return }
         let activeSpring = effectiveSpring
@@ -581,8 +669,18 @@ extension WindowManager {
         var tracks: [FastMoveTrack] = []
         tracks.reserveCapacity(anims.count)
         for (wid, a) in anims {
-            guard a.mode == .ax, a.moveOnly, let worker = workers[a.pid], let curShown = shown[wid] else { return }
-            tracks.append(FastMoveTrack(wid: wid, pid: a.pid, worker: worker,
+            guard let worker = workers[a.pid], let curShown = shown[wid] else { return }
+            let mode: FastTrackMode
+            switch a.mode {
+            case .ax:
+                guard a.moveOnly else { return }
+                mode = .ax
+            case .gpuTranslate:
+                guard let sid = SpaceHider.shared.transformSpaceID(for: CGWindowID(wid)) else { return }
+                mode = .gpuTranslate(sid: sid, orig: a.realFrom ?? a.from,
+                                     epoch: SpaceHider.shared.transformEpoch(for: CGWindowID(wid)))
+            }
+            tracks.append(FastMoveTrack(wid: wid, pid: a.pid, worker: worker, mode: mode,
                                         from: a.from, to: a.to, startNS: a.start,
                                         lastStepNS: a.lastStepNS, shown: curShown, spring: a.spring))
         }
@@ -604,10 +702,10 @@ extension WindowManager {
     func ensureTickerRunning(initialPresentNS: UInt64? = nil) {
         displayLink.onFastLandedSync = { [weak self] _, synced in
             guard let self else { return }
-            self.finishFastMoveLanding(synced)
+            self.reconcileFastMoveSync(synced, allowReinstall: true)
         }
         displayLink.onTimingFallbackSync = { [weak self] synced in
-            self?.applyFastMoveSync(synced)
+            self?.reconcileFastMoveSync(synced, allowReinstall: false)
         }
         displayLink.start(for: activeAnimationDisplayID(), initialPresentNS: initialPresentNS) { [weak self] presentNS, dt in
             self?.tickAll(presentNS: presentNS, dt: dt)
@@ -659,6 +757,7 @@ extension WindowManager {
         var landedPosOnly: [pid_t: [(WindowID, Rect)]] = [:]
         var landedResize: [pid_t: [(WindowID, Rect)]] = [:]
         var compLanded: [WindowID] = []
+        var gpuSteps: [(wid: CGWindowID, dx: CGFloat, dy: CGFloat)] = []
         let activeSpring = effectiveSpring
         let overshooting = activeSpring.map { $0.dampingRatio < 0.999 } ?? (curve.y1 > 1.0 || curve.y2 > 1.0)
 
@@ -690,7 +789,7 @@ extension WindowManager {
             case .gpuTranslate:
                 let orig = a.realFrom ?? a.from
                 if done {
-                    SpaceHider.shared.stepTranslation(CGWindowID(wid), dx: a.to.x - orig.x, dy: a.to.y - orig.y)
+                    gpuSteps.append((CGWindowID(wid), CGFloat(a.to.x - orig.x), CGFloat(a.to.y - orig.y)))
                     SpaceHider.shared.armTransformLanding(CGWindowID(wid), from: orig.cg, target: a.to.cg)
                     shown[wid] = a.to
                     if a.moveOnly {
@@ -702,7 +801,7 @@ extension WindowManager {
                     anims[wid] = nil
                 } else {
                     shown[wid] = cur
-                    SpaceHider.shared.stepTranslation(CGWindowID(wid), dx: cur.x - orig.x, dy: cur.y - orig.y)
+                    gpuSteps.append((CGWindowID(wid), CGFloat(cur.x - orig.x), CGFloat(cur.y - orig.y)))
                 }
             case .ax:
                 if done {
@@ -735,6 +834,7 @@ extension WindowManager {
                 }
             }
         }
+        if !gpuSteps.isEmpty { SpaceHider.shared.stepTranslations(gpuSteps) }
         finishLandings(landedPosOnly: landedPosOnly, landedResize: landedResize, compLanded: compLanded,
                        movingPosOnly: movingPosOnly, movingResize: movingResize)
     }

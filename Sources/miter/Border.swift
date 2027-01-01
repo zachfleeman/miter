@@ -87,13 +87,24 @@ enum RawWindowAPI {
     /// never sets `conn->lastSLSCATransaction`, so `SLSWindowIsOrderedIn` never waits on it.
     /// `method 0/1/2` must never be used with `TxnFencingContext` (`__assert_rtn` on `fencingRequested`).
     nonisolated(unsafe) private static var commitLock = os_unfair_lock()
+    private static let clsCAFenceHandle: AnyClass? = NSClassFromString("CAFenceHandle")
+    private static let clsCAContext: AnyClass? = NSClassFromString("CAContext")
+    static let clsBridgedWindow: AnyClass? = NSClassFromString("SLSWMBridgedWindow")
+    private static let selNewFence = NSSelectorFromString("newFenceFromDefaultServer")
+    private static let selAddFence = NSSelectorFromString("addFence:")
+    private static let selInvalidate = NSSelectorFromString("invalidate")
+    private static let selContextWithCGS = NSSelectorFromString("contextWithCGSConnection:options:")
+    private static let selSetLayer = NSSelectorFromString("setLayer:")
+    private static let selAlloc = NSSelectorFromString("alloc")
+    private static let selInitWithWindowID = NSSelectorFromString("initWithWindowID:")
+    private static let selSetWindowLevel = NSSelectorFromString("setWindowLevel:")
+    private static let selOrderWindow = NSSelectorFromString("orderWindow:relativeToID:relativeTo:orderGroup:")
 
     static func commitFenced(_ txn: CFTypeRef, caContext: AnyObject) {
-        // Connection-global caContext + addFence + method(txn, 4) enqueue must be mutually exclusive
-        // across main (init), Border.queue, cid2 (liveResizeAndMove), and dimQueue (dim overlays).
-        os_unfair_lock_lock(&commitLock)
-        defer { os_unfair_lock_unlock(&commitLock) }
+        // Create and invalidate the CAFenceHandle outside `commitLock` to keep the critical
+        // section strictly minimal across Border.queue, cid2 (liveResizeAndMove), and dimQueue.
         let fence = createFence()
+        os_unfair_lock_lock(&commitLock)
         if let fence, let fc = txnFencingContext?(txn)?.takeUnretainedValue() {
             addFence(fence, to: fc)
             addFence(fence, to: caContext)
@@ -103,78 +114,78 @@ enum RawWindowAPI {
             CATransaction.commit()
             CATransaction.flush()
             if txnCommitMethod == nil { _ = txnCommit?(txn, 0) }
-            invalidateFence(fence)
         } else {
             CATransaction.commit()
             _ = txnCommit?(txn, 0)
             CATransaction.flush()
-            if let fence { invalidateFence(fence) }
         }
+        os_unfair_lock_unlock(&commitLock)
+        if let fence { invalidateFence(fence) }
     }
 
     private static func createFence() -> AnyObject? {
-        guard let msgSendRaw, let cls = NSClassFromString("CAFenceHandle") else { return nil }
+        guard let msgSendRaw, let cls = clsCAFenceHandle else { return nil }
         let fn = unsafeBitCast(msgSendRaw, to: NewFenceFn.self)
-        return fn(cls, NSSelectorFromString("newFenceFromDefaultServer"))?.takeRetainedValue()
+        return fn(cls, selNewFence)?.takeRetainedValue()
     }
 
     private static func addFence(_ fence: AnyObject, to context: AnyObject) {
         guard let msgSendRaw else { return }
         let fn = unsafeBitCast(msgSendRaw, to: AddFenceFn.self)
-        fn(context, NSSelectorFromString("addFence:"), fence)
+        fn(context, selAddFence, fence)
     }
 
     private static func invalidateFence(_ fence: AnyObject) {
         guard let msgSendRaw else { return }
         let fn = unsafeBitCast(msgSendRaw, to: InvalidateFn.self)
-        fn(fence, NSSelectorFromString("invalidate"))
+        fn(fence, selInvalidate)
     }
 
     /// Creates a `CAContext` bound to `cid` with hit-testing disabled and bottom-left origin.
     static func createCAContext() -> AnyObject? {
-        guard cid != 0, let msgSendRaw, let cls = NSClassFromString("CAContext") else { return nil }
+        guard cid != 0, let msgSendRaw, let cls = clsCAContext else { return nil }
         let fn = unsafeBitCast(msgSendRaw, to: CreateCAContextFn.self)
         let opts: NSDictionary = [
             "ignoresHitTest": true,
             "coordinateOrigin": "bottomLeft",
         ]
         // +contextWithCGSConnection:options: returns an autoreleased (+0) instance.
-        return fn(cls, NSSelectorFromString("contextWithCGSConnection:options:"), cid, opts)?.takeUnretainedValue()
+        return fn(cls, selContextWithCGS, cid, opts)?.takeUnretainedValue()
     }
 
     static func setCAContextLayer(_ ctx: AnyObject, _ layer: CALayer?) {
         guard let msgSendRaw else { return }
         let fn = unsafeBitCast(msgSendRaw, to: SetLayerFn.self)
-        fn(ctx, NSSelectorFromString("setLayer:"), layer)
+        fn(ctx, selSetLayer, layer)
     }
 
     static func invalidateCAContext(_ ctx: AnyObject) {
         guard let msgSendRaw else { return }
         let fn = unsafeBitCast(msgSendRaw, to: InvalidateFn.self)
-        fn(ctx, NSSelectorFromString("invalidate"))
+        fn(ctx, selInvalidate)
     }
 
     /// Creates SkyLight's `SLSWMBridgedWindow` proxy for a `backingType = 5` window tagged with
     /// `1 << 32` (`kCGSWindowTagWMManaged`) so `WindowManager.app` honors exact relative ordering
     /// (putting a border directly above its target and behind any window in front of the target).
     static func createBridgedWindow(_ wid: UInt32) -> AnyObject? {
-        guard wid != 0, let msgSendRaw, let cls = NSClassFromString("SLSWMBridgedWindow") else { return nil }
+        guard wid != 0, let msgSendRaw, let cls = clsBridgedWindow else { return nil }
         let allocFn = unsafeBitCast(msgSendRaw, to: AllocFn.self)
         let initFn = unsafeBitCast(msgSendRaw, to: InitBridgedWinFn.self)
-        guard let raw = allocFn(cls, NSSelectorFromString("alloc")) else { return nil }
-        return initFn(raw, NSSelectorFromString("initWithWindowID:"), wid)?.takeRetainedValue()
+        guard let raw = allocFn(cls, selAlloc) else { return nil }
+        return initFn(raw, selInitWithWindowID, wid)?.takeRetainedValue()
     }
 
     static func bridgedSetLevel(_ bw: AnyObject, level: Int32) {
         guard let msgSendRaw else { return }
         let fn = unsafeBitCast(msgSendRaw, to: BridgedSetLevelFn.self)
-        fn(bw, NSSelectorFromString("setWindowLevel:"), level)
+        fn(bw, selSetWindowLevel, level)
     }
 
     static func bridgedOrder(_ bw: AnyObject, op: Int32, relativeTo target: UInt32) {
         guard let msgSendRaw else { return }
         let fn = unsafeBitCast(msgSendRaw, to: BridgedOrderFn.self)
-        fn(bw, NSSelectorFromString("orderWindow:relativeToID:relativeTo:orderGroup:"), op, target, nil, ObjCBool(false))
+        fn(bw, selOrderWindow, op, target, nil, ObjCBool(false))
     }
 
     nonisolated(unsafe) private static var moveLock = os_unfair_lock()
@@ -346,7 +357,7 @@ final class GPUBorderSurface: @unchecked Sendable {
         // Combine with `overlayTags` (including bit 36) + `kCGWindowSharingNone` (0) so Zoom's
         // `NSWindow.windowNumbersWithOptions:` picker, `SCContentSharingPicker`/`SCShareableContent`,
         // and Exposé exclude the border (legacy `CGWindowListCopyWindowInfo` callers may still see it).
-        let useBridged = NSClassFromString("SLSWMBridgedWindow") != nil
+        let useBridged = RawWindowAPI.clsBridgedWindow != nil
         var tags: UInt64 = RawWindowAPI.overlayTags | (useBridged ? (1 << 32) : 0)
         var outWid: UInt32 = 0
         guard newWin(RawWindowAPI.cid, 5, 0, 0, shape, empty, 0xd, &tags, 64, &outWid, ctx) == 0, outWid != 0 else {
@@ -359,14 +370,13 @@ final class GPUBorderSurface: @unchecked Sendable {
         let bw = useBridged ? RawWindowAPI.createBridgedWindow(outWid) : nil
 
         // Ordered in at alpha 0 so a hidden border stays in the window list transparent (closeslowcheck).
+        // Zero layer mutations here: plain `txnCommit` avoids taking `commitLock` on `@MainActor`.
         if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
             _ = RawWindowAPI.txnEventShape?(txn, outWid, empty)
             _ = RawWindowAPI.txnLevel?(txn, outWid, level)
             _ = RawWindowAPI.txnAlpha?(txn, outWid, 0)
             _ = RawWindowAPI.txnOrder?(txn, outWid, 1, 0)
-            RawWindowAPI.commitFenced(txn, caContext: ctx)
+            _ = RawWindowAPI.txnCommit?(txn, 0)
         }
         if let bw {
             RawWindowAPI.bridgedSetLevel(bw, level: level)
@@ -708,7 +718,7 @@ final class GPUBorderSurface: @unchecked Sendable {
             let axPosY = Self.makeGlideSpring("position.y", from: fromRing.midY, to: toRing.midY, velocityPtsPerSec: vCenterY, range: frameRateRange)
             let axW = Self.makeGlideSpring("bounds.size.width", from: fromRing.width, to: toRing.width, velocityPtsPerSec: velocity.vw, range: frameRateRange)
             let axH = Self.makeGlideSpring("bounds.size.height", from: fromRing.height, to: toRing.height, velocityPtsPerSec: velocity.vh, range: frameRateRange)
-            settling = max(axPosX.settlingDuration, max(axPosY.settlingDuration, max(axW.settlingDuration, axH.settlingDuration)))
+            settling = max(axPosX.duration, max(axPosY.duration, max(axW.duration, axH.duration)))
 
             gradLayer.add(axPosX, forKey: "glidePosX")
             gradLayer.add(axPosY, forKey: "glidePosY")
@@ -794,16 +804,37 @@ final class GPUBorderSurface: @unchecked Sendable {
         }
     }
 
-    /// Full placement (size, origin, corner radius, reveal alpha, Space).
+    /// Full placement (size, origin, corner radius, reveal alpha, Space, and optional atomic z-order).
     /// When `expectedToken` is supplied and no longer matches `placeToken`, a newer placement or
     /// fresher `BorderFollower` live-resize already superseded this frame, so skip overwriting it.
-    func place(outer: CGRect, corner: CGFloat, reveal: Bool, space: UInt64, expectedToken: UInt64? = nil) {
+    func place(outer: CGRect, corner: CGFloat, reveal: Bool, space: UInt64,
+               orderAbove target: UInt32 = 0, level: Int32 = 0, expectedToken: UInt64? = nil) {
         guard outer.width > 1, outer.height > 1 else { return }
         os_unfair_lock_lock(&renderLock)
         defer { os_unfair_lock_unlock(&renderLock) }
         os_unfair_lock_lock(&stateLock)
         guard !closed else { os_unfair_lock_unlock(&stateLock); return }
-        if let expectedToken, expectedToken != placeToken { os_unfair_lock_unlock(&stateLock); return }
+        if let expectedToken, expectedToken != placeToken {
+            let keepOrder = target != 0 && targetWID == target
+            os_unfair_lock_unlock(&stateLock)
+            if keepOrder {
+                let levelChanged = level != currentLevel
+                currentLevel = level
+                let id = wid, bw = bridgedWindow
+                autoreleasepool {
+                    if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
+                        _ = RawWindowAPI.txnLevel?(txn, id, level)
+                        _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
+                        _ = RawWindowAPI.txnCommit?(txn, 0)
+                    }
+                    if let bw {
+                        if levelChanged { RawWindowAPI.bridgedSetLevel(bw, level: level) }
+                        RawWindowAPI.bridgedOrder(bw, op: 1, relativeTo: target)
+                    }
+                }
+            }
+            return
+        }
         liveFrame = nil
         let moveSpace: UInt64 = (space != 0 && space != currentSpace) ? space : 0
         let prevSpace = currentSpace
@@ -815,12 +846,16 @@ final class GPUBorderSurface: @unchecked Sendable {
         let needLayers = needShape || needCorner
         let targetAlpha: Float = reveal ? 1.0 : currentAlpha
         let needAlpha = abs(targetAlpha - currentAlpha) > 0.01
-        guard needShape || needOrigin || needLayers || needAlpha || moveSpace != 0 else { return }
+        let needOrder = target != 0
+        let levelChanged = needOrder && level != currentLevel
+        guard needShape || needOrigin || needLayers || needAlpha || needOrder || moveSpace != 0 else { return }
+        if needOrder { currentLevel = level }
         currentOrigin = outer.origin
         currentSize = outer.size
         currentCorner = corner
         currentAlpha = targetAlpha
         let id = wid
+        let bw = bridgedWindow
 
         autoreleasepool {
             if moveSpace != 0 {
@@ -840,6 +875,10 @@ final class GPUBorderSurface: @unchecked Sendable {
                     }
                     _ = RawWindowAPI.txnMove?(txn, id, outer.origin)
                     if needAlpha { _ = RawWindowAPI.txnAlpha?(txn, id, targetAlpha) }
+                    if needOrder {
+                        _ = RawWindowAPI.txnLevel?(txn, id, level)
+                        _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
+                    }
                     RawWindowAPI.commitFenced(txn, caContext: caContext)
                 } else {
                     CATransaction.commit()
@@ -848,7 +887,15 @@ final class GPUBorderSurface: @unchecked Sendable {
             } else if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
                 if needOrigin { _ = RawWindowAPI.txnMove?(txn, id, outer.origin) }
                 if needAlpha { _ = RawWindowAPI.txnAlpha?(txn, id, targetAlpha) }
+                if needOrder {
+                    _ = RawWindowAPI.txnLevel?(txn, id, level)
+                    _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
+                }
                 _ = RawWindowAPI.txnCommit?(txn, 0)
+            }
+            if needOrder, let bw {
+                if levelChanged { RawWindowAPI.bridgedSetLevel(bw, level: level) }
+                RawWindowAPI.bridgedOrder(bw, op: 1, relativeTo: target)
             }
         }
     }
@@ -963,7 +1010,7 @@ final class GPUDimSurface: @unchecked Sendable {
         CATransaction.commit()
         CATransaction.flush()
 
-        let useBridged = NSClassFromString("SLSWMBridgedWindow") != nil
+        let useBridged = RawWindowAPI.clsBridgedWindow != nil
         var tags: UInt64 = RawWindowAPI.overlayTags | (useBridged ? (1 << 32) : 0)
         var outWid: UInt32 = 0
         guard newWin(RawWindowAPI.cid, 5, 0, 0, shape, empty, 0xd, &tags, 64, &outWid, ctx) == 0, outWid != 0 else {
@@ -975,13 +1022,11 @@ final class GPUDimSurface: @unchecked Sendable {
         _ = RawWindowAPI.setResolution?(RawWindowAPI.cid, outWid, scale)
         let bw = useBridged ? RawWindowAPI.createBridgedWindow(outWid) : nil
         if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
             _ = RawWindowAPI.txnEventShape?(txn, outWid, empty)
             _ = RawWindowAPI.txnLevel?(txn, outWid, 0)
             _ = RawWindowAPI.txnAlpha?(txn, outWid, 0)
             _ = RawWindowAPI.txnOrder?(txn, outWid, 0, 0)
-            RawWindowAPI.commitFenced(txn, caContext: ctx)
+            _ = RawWindowAPI.txnCommit?(txn, 0)
         }
         if let bw {
             RawWindowAPI.bridgedSetLevel(bw, level: 0)
@@ -1041,17 +1086,32 @@ final class GPUDimSurface: @unchecked Sendable {
                         layer.add(anim, forKey: "dimFade")
                     }
                 }
-                if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
-                    if needShape, let sh = RawWindowAPI.makeRegion(local) { _ = RawWindowAPI.txnShape?(txn, id, sh) }
-                    if needShape || needOrigin { _ = RawWindowAPI.txnMove?(txn, id, frame.origin) }
-                    if needOrder {
-                        _ = RawWindowAPI.txnLevel?(txn, id, level)
-                        _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
+                if needShape || needCorner {
+                    if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
+                        if needShape, let sh = RawWindowAPI.makeRegion(local) { _ = RawWindowAPI.txnShape?(txn, id, sh) }
+                        if needShape || needOrigin { _ = RawWindowAPI.txnMove?(txn, id, frame.origin) }
+                        if needOrder {
+                            _ = RawWindowAPI.txnLevel?(txn, id, level)
+                            _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
+                        }
+                        _ = RawWindowAPI.txnAlpha?(txn, id, 1.0)
+                        RawWindowAPI.commitFenced(txn, caContext: caContext)
+                    } else {
+                        CATransaction.commit(); CATransaction.flush()
                     }
-                    _ = RawWindowAPI.txnAlpha?(txn, id, 1.0)
-                    RawWindowAPI.commitFenced(txn, caContext: caContext)
                 } else {
-                    CATransaction.commit(); CATransaction.flush()
+                    // Opacity-only fade: avoid taking `RawWindowAPI.commitLock` across `CATransaction.flush()`.
+                    CATransaction.commit()
+                    CATransaction.flush()
+                    if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
+                        if needOrigin { _ = RawWindowAPI.txnMove?(txn, id, frame.origin) }
+                        if needOrder {
+                            _ = RawWindowAPI.txnLevel?(txn, id, level)
+                            _ = RawWindowAPI.txnOrder?(txn, id, 1, target)
+                        }
+                        _ = RawWindowAPI.txnAlpha?(txn, id, 1.0)
+                        _ = RawWindowAPI.txnCommit?(txn, 0)
+                    }
                 }
             } else if let txn = RawWindowAPI.txnCreate?(RawWindowAPI.cid)?.takeRetainedValue() {
                 if needOrigin { _ = RawWindowAPI.txnMove?(txn, id, frame.origin) }
@@ -1072,7 +1132,8 @@ final class GPUDimSurface: @unchecked Sendable {
 
     /// One-commit render-server opacity fade-out, ordering out (or closing) automatically once settled.
     /// Zero `CADisplayLink` wakeups; cancelled cleanly if `show(...)` is called again before settle.
-    func fadeOut(duration: CFTimeInterval, frameRateRange: CAFrameRateRange?, close: Bool, queue: DispatchQueue) {
+    func fadeOut(duration: CFTimeInterval, frameRateRange: CAFrameRateRange?, close: Bool, queue: DispatchQueue,
+                 onHidden: (@Sendable () -> Void)? = nil) {
         os_unfair_lock_lock(&lock)
         guard !closed else { os_unfair_lock_unlock(&lock); return }
         fadeGen &+= 1
@@ -1101,6 +1162,7 @@ final class GPUDimSurface: @unchecked Sendable {
                         _ = RawWindowAPI.txnCommit?(txn, 0)
                     }
                 }
+                onHidden?()
             }
             return
         }
@@ -1145,6 +1207,7 @@ final class GPUDimSurface: @unchecked Sendable {
                     _ = RawWindowAPI.txnOrder?(txn, id, 0, 0)
                     _ = RawWindowAPI.txnCommit?(txn, 0)
                 }
+                onHidden?()
             }
         }
     }
@@ -1264,20 +1327,24 @@ final class Border {
     }
 
     /// Outline `frame` (AX coordinates) now; nil hides it (alpha 0, stays in window list).
-    func show(around frame: CGRect?, corner: CGFloat? = nil, space: UInt64 = 0) {
+    /// When `orderAbove` is non-zero, folds `txnLevel` + `txnOrder` into the same off-main commit.
+    func show(around frame: CGRect?, corner: CGFloat? = nil, space: UInt64 = 0,
+              orderAbove target: CGWindowID = 0, level: Int = 0) {
         guard !closed, let surface else { return }
         guard let frame else {
             hidden = true
             glideExpanded = false
             placed = nil
             placedSpace = 0
+            placedTarget = 0
             surface.setTarget(0)
             let tok = surface.beginPlacement(clearLive: true)
             Border.queue.async { surface.setAlpha(0, expectedToken: tok) }
             return
         }
         let nextCorner = corner ?? self.corner
-        if !hidden, !glideExpanded, let p = placed,
+        let sameOrder = target == 0 || (target == placedTarget && level == placedLevel)
+        if !hidden, !glideExpanded, sameOrder, let p = placed,
            abs(p.minX - frame.minX) < 0.05, abs(p.minY - frame.minY) < 0.05,
            abs(p.width - frame.width) < 0.05, abs(p.height - frame.height) < 0.05,
            abs(nextCorner - self.corner) < 0.05,
@@ -1287,7 +1354,8 @@ final class Border {
         }
         glideExpanded = false
         if let corner { self.corner = corner }
-        place(frame, reveal: true, space: space)
+        if target != 0 { placedTarget = target; placedLevel = level }
+        place(frame, reveal: true, space: space, orderAbove: target, level: level)
         hidden = false
     }
 
@@ -1384,10 +1452,13 @@ final class Border {
     private var ringRadius: CGFloat { CGFloat(radius ?? corner) + width / 2 }
     private var placed: CGRect?
     private var placedSpace: UInt64 = 0
+    private var placedTarget: CGWindowID = 0
+    private var placedLevel: Int = 0
     private var hidden = true
     private var glideExpanded = false
 
-    private func place(_ frame: CGRect, reveal: Bool, space: UInt64) {
+    private func place(_ frame: CGRect, reveal: Bool, space: UInt64,
+                       orderAbove target: CGWindowID = 0, level: Int = 0) {
         guard let surface else { return }
         let pad = surface.outerPad
         let outer = frame.insetBy(dx: -pad, dy: -pad)
@@ -1396,8 +1467,10 @@ final class Border {
         placedSpace = space
         let tok = surface.beginPlacement(clearLive: true)
         let c = resolvedCorner
+        let lvl = Int32(level)
         Border.queue.async {
-            surface.place(outer: outer, corner: c, reveal: reveal, space: space, expectedToken: tok)
+            surface.place(outer: outer, corner: c, reveal: reveal, space: space,
+                          orderAbove: target, level: lvl, expectedToken: tok)
         }
     }
 }

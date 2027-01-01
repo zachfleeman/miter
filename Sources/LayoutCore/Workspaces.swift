@@ -54,7 +54,9 @@ public final class WorkspaceSet {
     }
 
     /// The workspace one step from the active one, optionally skipping empty ones and wrapping.
-    public func step(forward: Bool, skipEmpty: Bool, wrap: Bool) -> Int? {
+    /// Pass `isOccupied` to include floating windows alongside tiled trees.
+    public func step(forward: Bool, skipEmpty: Bool, wrap: Bool,
+                     isOccupied: ((Int) -> Bool)? = nil) -> Int? {
         var i = active
         for _ in 0..<count {
             i += forward ? 1 : -1
@@ -63,7 +65,8 @@ public final class WorkspaceSet {
                 i = (i + count) % count
             }
             if i == active { return nil }
-            if !skipEmpty || !isEmpty(i) { return i }
+            let occupied = isOccupied?(i) ?? !isEmpty(i)
+            if !skipEmpty || occupied { return i }
         }
         return nil
     }

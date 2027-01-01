@@ -68,6 +68,8 @@ struct KeyActionValue: Hashable {
     var workspace = 0
     var follow = true
     var skipEmpty = false
+    /// `{ skip_empty = …, on_display = … }` on `next_workspace` / `prev_workspace`, preserved on edit.
+    var onDisplay: Bool?
     var axis = "horizontal"
     var amount = 50.0
     var command = ""
@@ -89,6 +91,7 @@ struct KeyActionValue: Hashable {
         if let s = v.string {
             guard KeyAction.named(s) != nil else { return nil }
             name = s
+            if s == "swap_workspaces_with_display" { direction = "next" }
             return
         }
         guard let t = v.table, t.count == 1, let (n, arg) = t.first, let a = KeyAction.named(n) else { return nil }
@@ -108,7 +111,9 @@ struct KeyActionValue: Hashable {
                 follow = arg.table?["follow"]?.bool ?? true
                 display = arg.table?["display"]?.string
             }
-        case .skipEmpty: skipEmpty = arg.bool ?? false
+        case .skipEmpty:
+            skipEmpty = arg.bool ?? arg.table?["skip_empty"]?.bool ?? false
+            onDisplay = arg.table?["on_display"]?.bool
         case .axis: axis = arg.string ?? "horizontal"
         case .amount: amount = arg.table?["amount"]?.number ?? 50
         case .command:
@@ -144,7 +149,13 @@ struct KeyActionValue: Hashable {
             }
             return follow ? one(.number(Double(workspace)))
                           : one(.table([.init("workspace", .number(Double(workspace))), .init("follow", .bool(false))]))
-        case .skipEmpty: return skipEmpty ? one(.bool(true)) : .string(name)
+        case .skipEmpty:
+            if let onDisplay {
+                var fields: [TOMLEdit.Value.Field] = [.init("on_display", .bool(onDisplay))]
+                if skipEmpty { fields.insert(.init("skip_empty", .bool(true)), at: 0) }
+                return one(.table(fields))
+            }
+            return skipEmpty ? one(.bool(true)) : .string(name)
         case .axis: return one(.string(axis))
         case .amount: return one(.table([.init("amount", .number(amount))]))
         case .command: return one(.list(Self.shellSplit(command).map { .string($0) }, multiline: false))
@@ -258,7 +269,7 @@ enum KeyPreset: String, CaseIterable, Identifiable {
     }
 
     /// Normalized `[keys]` tables of the built-in presets, parsed once for exact preset detection.
-    @MainActor private static let presetKeyMaps: [KeyPreset: [String: TOMLValue]] = {
+    nonisolated private static let presetKeyMaps: [KeyPreset: [String: TOMLValue]] = {
         var out: [KeyPreset: [String: TOMLValue]] = [:]
         for preset in KeyPreset.allCases {
             var p = TOMLParser("[keys]\n" + preset.tomlBody)
@@ -273,7 +284,7 @@ enum KeyPreset: String, CaseIterable, Identifiable {
     }()
 
     /// Exact detection: `[keys]` matches a built-in preset only when its full binding table matches.
-    @MainActor static func detect(from rawKeys: [(combo: String, value: TOMLValue)]) -> KeyPreset? {
+    nonisolated static func detect(from rawKeys: [(combo: String, value: TOMLValue)]) -> KeyPreset? {
         var map: [String: TOMLValue] = [:]
         map.reserveCapacity(rawKeys.count)
         for row in rawKeys {
@@ -576,18 +587,21 @@ enum KeyPreset: String, CaseIterable, Identifiable {
             "Alt + Ctrl + Shift + L" = { join_window = "right" }
             "Meta + Alt + G" = "unjoin_windows"
             "Alt + Ctrl + R" = "unjoin_windows"
+            "Meta + S" = "toggle_scratchpad"
+            "Meta + Shift + S" = "move_to_scratchpad"
+            "Meta + Alt + Space" = "cycle_layout"
 
             # Resize.
             "Alt + Minus" = { resize_window_by = { amount = -50.0 } }
             "Alt + Equal" = { resize_window_by = { amount = 50.0 } }
-            "Meta + Minus" = { resize_window_grow = "horizontal" }
-            "Meta + Equal" = { resize_window_shrink = "horizontal" }
+            "Meta + Minus" = { resize_window_shrink = "horizontal" }
+            "Meta + Equal" = { resize_window_grow = "horizontal" }
             "Meta + Shift + Minus" = { resize_window_shrink = "vertical" }
             "Meta + Shift + Equal" = { resize_window_grow = "vertical" }
-            "Meta + Alt + Minus" = { resize_window_by = { amount = 25.0 } }
-            "Meta + Alt + Equal" = { resize_window_by = { amount = -25.0 } }
-            "Meta + Ctrl + Minus" = { resize_window_by = { amount = 100.0 } }
-            "Meta + Ctrl + Equal" = { resize_window_by = { amount = -100.0 } }
+            "Meta + Alt + Minus" = { resize_window_by = { amount = -25.0 } }
+            "Meta + Alt + Equal" = { resize_window_by = { amount = 25.0 } }
+            "Meta + Ctrl + Minus" = { resize_window_by = { amount = -100.0 } }
+            "Meta + Ctrl + Equal" = { resize_window_by = { amount = 100.0 } }
 
             # Switch workspaces.
             "Meta + 1" = { switch_to_workspace = 0 }

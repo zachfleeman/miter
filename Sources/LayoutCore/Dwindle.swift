@@ -20,8 +20,24 @@ public final class Dwindle {
     /// The tree, for saving across restarts.
     public var saved: Node? { root }
 
-    /// Replaces this tree with a saved one.
-    public func restore(_ node: Node?) { root = node }
+    /// Replaces this tree with a saved one, sanitizing any malformed 0/1-element stacks.
+    public func restore(_ node: Node?) {
+        func sanitize(_ n: Node) -> Node? {
+            switch n {
+            case .leaf:
+                return n
+            case .stack(let ws, let active, let axis):
+                if ws.isEmpty { return nil }
+                if ws.count == 1 { return .leaf(ws[0]) }
+                return .stack(ws, active: min(max(0, active), ws.count - 1), axis: axis)
+            case .split(let o, let r, let a, let b):
+                let sa = sanitize(a), sb = sanitize(b)
+                if let sa, let sb { return .split(o, ratio: r, first: sa, second: sb) }
+                return sa ?? sb
+            }
+        }
+        root = node.flatMap(sanitize)
+    }
 
     /// Drops every window not in `keep`.
     public func prune(keeping keep: Set<WindowID>) {
@@ -80,7 +96,7 @@ public final class Dwindle {
         var forced: Orientation?
         if let area {
             let target = (focused.flatMap { contains($0) ? $0 : nil }) ?? windowIDs.last
-            if let target, let r = frames(in: area, gap: gap)[target] {
+            if let target, let r = frames(in: area, gap: gap, stackOffset: self.stackOffset)[target] {
                 forced = r.width >= r.height ? .horizontal : .vertical
             }
         }
@@ -182,6 +198,7 @@ public final class Dwindle {
         case .stack(var ws, let active, let axis):
             guard let i = ws.firstIndex(of: w) else { return node }
             ws.remove(at: i)
+            if ws.isEmpty { return nil }
             if ws.count == 1 { return .leaf(ws[0]) }
             return .stack(ws, active: min(active > i ? active - 1 : active, ws.count - 1), axis: axis)
         case .split(let o, let r, let a, let b):
@@ -315,7 +332,7 @@ public final class Dwindle {
     /// join_window: moves `w` to the front of `target`'s stack.
     public func join(_ w: WindowID, into target: WindowID, in area: Rect, gap: Double = 0) {
         guard w != target, contains(w), contains(target), stack(of: target)?.contains(w) != true else { return }
-        let targetRect = frames(in: area, gap: gap)[target] ?? area
+        let targetRect = frames(in: area, gap: gap, stackOffset: self.stackOffset)[target] ?? area
         remove(w)
         guard let root else { self.root = .leaf(w); return }
         self.root = map(root) { node in

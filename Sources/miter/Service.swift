@@ -67,8 +67,18 @@ enum Service {
             }
             if launchctl("print", "\(domain)/\(label)") == 0 {
                 // Reload from disk so an updated plist after `service install` or `repairIfStale` takes effect.
+                // launchctl print unloads before the old PID exits restoreAndExit (and releases miter.lock).
+                let oldPID = currentJobPID()
                 _ = launchctl("bootout", "\(domain)/\(label)")
-                for _ in 0..<10 where launchctl("print", "\(domain)/\(label)") == 0 { usleep(50_000) }
+                for _ in 0..<100 {   // up to 5 s: require BOTH job unload and old PID exit before bootstrap
+                    let unloaded = launchctl("print", "\(domain)/\(label)") != 0
+                    let exited = oldPID.map { kill($0, 0) != 0 } ?? true
+                    if unloaded && exited { break }
+                    usleep(50_000)
+                }
+            } else if CtlSocket.otherRunning() {
+                print("another Miter instance is already running (`miter ctl quit` stops it first)")
+                return 1
             }
             return launchctl("bootstrap", domain, plistPath)
         case "stop": return launchctl("bootout", "\(domain)/\(label)")
@@ -93,7 +103,7 @@ enum Service {
         }
         let plist: [String: Any] = [
             "Label": label,
-            "ProgramArguments": [exe, "--verbose"],      // log events
+            "ProgramArguments": [exe],
             "RunAtLoad": true,
             "KeepAlive": ["SuccessfulExit": false],
             "ProcessType": "Interactive",
@@ -112,6 +122,23 @@ enum Service {
         print("wrote \(plistPath); Miter will start at login. `miter service start` starts it now.")
         print("stop any other tiling window manager's login item first.")
         return 0
+    }
+
+    private static func currentJobPID() -> Int32? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = ["print", "\(domain)/\(label)"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n") where line.contains("pid = ") {
+            return Int32(line.split(separator: "=").last?.trimmingCharacters(in: .whitespaces) ?? "")
+        }
+        return nil
     }
 
     @discardableResult

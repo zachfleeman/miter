@@ -20,12 +20,14 @@ public enum VacateOrder {
         out.reserveCapacity(n)
         var done = [Bool](repeating: false, count: n)
         while out.count < n {
+            var minRank = Int.max
+            for i in 0..<n where !done[i] && ranks[i] < minRank { minRank = ranks[i] }
             var pick = -1
-            for i in 0..<n where !done[i] {
+            for i in 0..<n where !done[i] && ranks[i] == minRank {
                 if deps[i].allSatisfy({ done[$0] }) { pick = i; break }
             }
             if pick < 0 {
-                for i in 0..<n where !done[i] { pick = i; break }
+                for i in 0..<n where !done[i] && ranks[i] == minRank { pick = i; break }
             }
             done[pick] = true
             out.append(pick)

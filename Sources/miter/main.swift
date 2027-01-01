@@ -18,14 +18,16 @@ if !isSubcommand, let i = args.firstIndex(of: "--log"), i + 1 < args.count {
     let path = NSString(string: args[i + 1]).expandingTildeInPath
     freopen(path, "a", stdout); freopen(path, "a", stderr)
 }
-// Under launchd: cap the log at ~20 MB (previous kept as miter.old.log).
-if !isSubcommand, ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == Service.label,
-   let size = (try? FileManager.default.attributesOfItem(atPath: Service.logPath))?[.size] as? Int, size > 20_000_000 {
+func rotateLaunchdLogIfNeeded() {
+    guard ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == Service.label,
+          let size = (try? FileManager.default.attributesOfItem(atPath: Service.logPath))?[.size] as? Int,
+          size > 20_000_000 else { return }
     let old = Service.logPath.replacingOccurrences(of: ".log", with: ".old.log")
     try? FileManager.default.removeItem(atPath: old)
     try? FileManager.default.copyItem(atPath: Service.logPath, toPath: old)
     ftruncate(STDOUT_FILENO, 0)
 }
+if !isSubcommand { rotateLaunchdLogIfNeeded() }
 setvbuf(stdout, nil, _IOLBF, 0)   // line-buffered
 signal(SIGPIPE, SIG_IGN)          // a ctl client that hangs up early mustn't kill Miter
 var signalSources: [DispatchSourceSignal] = []
@@ -59,7 +61,7 @@ if args.first == "ctl" {
         exit(1)
     }
     if reply != "\n" { print(reply, terminator: "") }
-    exit(reply.hasPrefix("refused") ? 1 : 0)
+    exit((reply.hasPrefix("refused") || reply.hasPrefix("error:")) ? 1 : 0)
 }
 
 if args.first == "doctor" {
@@ -72,10 +74,8 @@ if args.first == "doctor" {
         exit(reply.contains("!!  ") ? 1 : 0)
     }
     print("!!  Miter isn't running: open Miter.app, or `miter service start`")
-    switch Service.loginItemTarget() {
-    case nil: print("!!  no login item: run `miter service install` to start Miter at login")
-    case let t?: print(FileManager.default.isExecutableFile(atPath: t) ? "ok  login item starts \(t)" : "!!  login item starts \(t), which is missing: run `miter service install`")
-    }
+    let offlineCfg = Config.load(path: Config.defaultPath, fallbackMod: .maskAlternate, createIfMissing: false)
+    for line in WindowManager.doctorBasics(config: offlineCfg).dropFirst() { print(line) }
     exit(1)
 }
 
@@ -116,10 +116,14 @@ app.setActivationPolicy(.accessory)
 private final class MainMenuTarget: NSObject {
     @objc func openSettings(_ sender: Any?) {
         if let m = manager { m.run(.openSettings) }
-        else { SettingsWindow.shared.show(config: Config.load(fallbackMod: .maskAlternate), pane: .general) }
+        else {
+            SettingsWindow.shared.model.fallbackMod = fallbackMod
+            SettingsWindow.shared.show(config: Config.load(path: configPath ?? Config.defaultPath, fallbackMod: fallbackMod), pane: .general)
+        }
     }
     @objc func openAbout(_ sender: Any?) {
-        SettingsWindow.shared.show(config: manager?.config ?? Config.load(fallbackMod: .maskAlternate), pane: .about)
+        SettingsWindow.shared.model.fallbackMod = fallbackMod
+        SettingsWindow.shared.show(config: manager?.config ?? Config.load(path: configPath ?? Config.defaultPath, fallbackMod: fallbackMod), pane: .about)
     }
 }
 private let mainMenuTarget = MainMenuTarget()
@@ -222,10 +226,12 @@ if testMode, args.contains("--start-locked") || args.contains("--start-dark") {
     WindowManager.simulatedDark = args.contains("--start-dark")
 }
 
-// One Miter at a time: two would fight over every window.
-if CtlSocket.otherRunning() {
+// One Miter at a time: flock closes the startup TOCTOU race between two launching instances.
+// Exit non-zero on contention: launchd KeepAlive.SuccessfulExit=false retries on its 10 s throttle
+// once the holder finishes exiting, instead of staying permanently dead after an exit-0.
+if !CtlSocket.acquireInstanceLock() || CtlSocket.otherRunning() {
     print("Miter is already running (`miter ctl quit` stops it)")
-    exit(0)
+    exit(1)
 }
 // Only when starting as the window manager (no command, and the only one running):
 // `miter doctor` or a second instance mustn't change the login item.
@@ -271,14 +277,20 @@ CtlSocket.listen { text in
 }
 
 @MainActor func startManaging() {
-manager = WindowManager(config: config, verbose: args.contains("--verbose"), fallbackMod: fallbackMod)
+// Reload fresh config so any edits made in Settings while waiting for Accessibility permission apply immediately.
+let liveConfig = Config.load(path: configPath ?? Config.defaultPath, fallbackMod: fallbackMod)
+SettingsWindow.shared.model.fallbackMod = fallbackMod
+manager = WindowManager(config: liveConfig, verbose: args.contains("--verbose"), fallbackMod: fallbackMod)
 let bar = statusBar ?? StatusBar()
+bar.preManagerConfigPath = configPath
+bar.preManagerFallbackMod = fallbackMod
 statusBar = bar
 bar.setTiling(true)
 manager.onTilingChanged = { bar.setTiling($0) }
 manager.onBarChanged = { bar.show($0) }
-let keys = Hotkeys(bindings: config.bindings)
+let keys = Hotkeys(bindings: liveConfig.bindings)
 hotkeys = keys
+manager.onCheckMouseTap = { keys.isMouseTapActive }
 WindowEventMonitor.shared.onSecureInputChanged = { [weak bar] on in
     MainActor.assumeIsolated {
         keys.clearModifierFlags()
@@ -297,16 +309,26 @@ manager.onKey = { args in
     // ctl key set <Meta+Shift+K> <action> [arg] | ctl key delete <combo> | ctl key preset <option|ctrl_option|command> [remap|restore|keep]
     let m = SettingsWindow.shared.model
     m.refresh(manager.config)
-    if args.first == "preset", args.count > 1, let preset = KeyPreset(rawValue: args[1]) {
+    if args.first == "preset" {
+        guard args.count > 1, let preset = KeyPreset(rawValue: args[1]) else {
+            return "error: unknown key preset '\(args.dropFirst().joined(separator: " "))' (expected option, ctrl_option, or command)"
+        }
         let mode = args.count > 2 ? args[2].lowercased() : "keep"
         let adjust = (preset == .command && mode == "remap") || (preset != .command && mode == "restore")
         m.applyKeyPreset(preset, adjustSystemShortcuts: adjust)
-        return
+        return m.error.map { "error: \($0)" } ?? "key preset \(preset.rawValue)"
     }
-    guard args.count > 1, let combo = KeyCombo.normalize(args[1]) else { return }
+    guard args.count > 1, let combo = KeyCombo.normalize(args[1]) else {
+        return "error: invalid shortcut '\(args.dropFirst().first ?? "")'"
+    }
     let existing = manager.config.rawKeys.first { KeyCombo.same($0.combo, combo) }?.combo
-    if args[0] == "delete" { if let existing { m.deleteKey(existing) }; return }
-    guard args[0] == "set", args.count > 2, let action = KeyAction.named(args[2]) else { return }
+    if args[0] == "delete" {
+        guard let existing else { return "error: shortcut '\(combo)' not found" }
+        return m.deleteKey(existing) ? "key delete \(combo)" : "error: couldn't write \(manager.config.file)"
+    }
+    guard args[0] == "set", args.count > 2, let action = KeyAction.named(args[2]) else {
+        return "error: invalid key command '\(args.joined(separator: " "))'"
+    }
     var v = KeyActionValue()
     v.name = action.name
     let arg = args.count > 3 ? args[3...].joined(separator: " ") : ""
@@ -316,18 +338,27 @@ manager.onKey = { args in
     case .skipEmpty: v.skipEmpty = arg == "true"
     case .axis: v.axis = arg
     case .amount: v.amount = Double(arg) ?? 50
-    case .command: v.command = arg
-    case .app: v.app = arg
+    case .command:
+        guard !KeyActionValue.shellSplit(arg).isEmpty else { return "error: exec command cannot be empty" }
+        v.command = arg
+    case .app:
+        guard !arg.trimmingCharacters(in: .whitespaces).isEmpty else { return "error: app cannot be empty" }
+        v.app = arg
     case .none: break
     }
-    m.saveKey(original: existing, combo: combo, value: v.toml)
+    return m.saveKey(original: existing, combo: combo, value: v.toml)
+        ? "key set \(combo) \(action.name)"
+        : "error: couldn't write \(manager.config.file)"
 }
 manager.onRule = { args in
     // ctl rule add key=value ... | ctl rule delete <n>: the rules editor's save and delete.
     let m = SettingsWindow.shared.model
     m.refresh(manager.config)
-    if args.first == "delete", args.count > 1, let n = Int(args[1]) { m.deleteRule(n - 1); return }
-    guard args.first == "add" else { return }
+    if args.first == "delete" {
+        guard args.count > 1, let n = Int(args[1]) else { return "error: invalid rule index" }
+        return m.deleteRule(n - 1) ? "rule delete \(n)" : "error: rule \(n) not found"
+    }
+    guard args.first == "add", args.count > 1 else { return "error: usage: ctl rule add key=value ... | delete <n>" }
     var t: [String: TOMLValue] = [:]
     for kv in args.dropFirst() {
         let p = kv.split(separator: "=", maxSplits: 1).map(String.init)
@@ -338,7 +369,9 @@ manager.onRule = { args in
         default: t[p[0]] = .string(p[1])
         }
     }
-    m.saveRule(RuleDraft(index: nil, t, names: manager.config.workspaceNames))
+    return m.saveRule(RuleDraft(index: nil, t, names: manager.config.workspaceNames))
+        ? "rule add"
+        : "error: couldn't write \(manager.config.file)"
 }
 manager.onSnapshotSettings = { pane, path in
     if pane.hasPrefix("key-editor") { SettingsWindow.shared.snapshot(pane: .keys, to: path, config: manager.config, editKey: Int(pane.dropFirst(10)) ?? 0) }
@@ -346,13 +379,17 @@ manager.onSnapshotSettings = { pane, path in
     else if let p = SettingsPane(rawValue: pane) { SettingsWindow.shared.snapshot(pane: p, to: path, config: manager.config) }
 }
 manager.start()
+SettingsWindow.shared.refresh(manager.config)
 
 guard keys.start() else {
     print("could not create the keyboard event tap (Accessibility permission?)")
-    exit(1)
+    manager.restoreAndExit(exitCode: 1)
+}
+if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == Service.label {
+    Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { _ in rotateLaunchdLogIfNeeded() }
 }
 print("Miter running — emergency quit: Cmd+Alt+Ctrl+Shift+Escape, or `miter ctl quit`")
-if config.createdOnFirstRun && !testMode && configPath == nil {
+if (config.createdOnFirstRun || liveConfig.createdOnFirstRun) && !testMode && configPath == nil {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
         SettingsWindow.shared.show(config: manager.config, pane: .general)
     }
@@ -366,7 +403,10 @@ if execHost {
 } else if AXTrust.isTrustedForAllApps() {
     startManaging()
 } else {
-    statusBar = StatusBar()                      // the glyph, saying why nothing's tiling
+    let bar = StatusBar()                        // the glyph, saying why nothing's tiling
+    bar.preManagerConfigPath = configPath
+    bar.preManagerFallbackMod = fallbackMod
+    statusBar = bar
     // Poll for permission without blocking main (exiting would make launchd restart us in a loop).
     if AXIsProcessTrusted() {
         print("Miter has partial Accessibility permission (macOS 27.3+ per-app grant). "

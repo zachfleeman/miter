@@ -20,6 +20,7 @@ final class NativeDimmer: @unchecked Sendable {
         var strength: Float = 0                 // last applied strength
         var intendedStrength: Float = 0         // desired strength
         var pids: [CGWindowID: pid_t] = [:]
+        var journaled: Set<CGWindowID>? = nil   // nil: journal absent on disk (or cleared)
         var reconcileGen: UInt64 = 0
     }
 
@@ -62,22 +63,32 @@ final class NativeDimmer: @unchecked Sendable {
             restoreAll()
             return
         }
-        state.withLock { $0.intended = targets; $0.intendedStrength = clamped }
-        enqueueReconcile()
+        let changed = state.withLock { s -> Bool in
+            if s.intended == targets && abs(s.intendedStrength - clamped) <= 0.005 { return false }
+            s.intended = targets
+            s.intendedStrength = clamped
+            return true
+        }
+        if changed { enqueueReconcile() }
     }
 
     /// Restores specific closed/hidden windows without touching others (removes them from `intended`).
     func clear(windowIDs: [CGWindowID]) {
         guard !windowIDs.isEmpty else { return }
-        state.withLock { s in
-            for wid in windowIDs { s.intended.remove(wid) }
+        let affected = state.withLock { s -> Bool in
+            var any = false
+            for wid in windowIDs {
+                if s.intended.remove(wid) != nil || s.dimmed.contains(wid) { any = true }
+            }
+            return any
         }
-        enqueueReconcile()
+        if affected { enqueueReconcile() }
     }
 
     /// Restores every natively dimmed window to neutral brightness (`0.0`) and removes the journal.
     func restoreAll(sync: Bool = false) {
-        let gen = state.withLock { s -> UInt64 in
+        let gen = state.withLock { s -> UInt64? in
+            if !sync && s.dimmed.isEmpty && s.intended.isEmpty && s.journaled == nil { return nil }
             s.intended.removeAll()
             s.intendedStrength = 0
             s.reconcileGen &+= 1
@@ -85,7 +96,7 @@ final class NativeDimmer: @unchecked Sendable {
         }
         if sync {
             queue.sync { [self] in reconcile() }
-        } else {
+        } else if let gen {
             queue.async { [self] in reconcile(expectedGen: gen) }
         }
     }
@@ -113,24 +124,29 @@ final class NativeDimmer: @unchecked Sendable {
             let toDim = strengthChanged ? target : target.subtracting(prev)
 
             if toRestore.isEmpty && toDim.isEmpty {
-                let (rem, pids, cleanDone) = state.withLock { s -> (Set<CGWindowID>, [CGWindowID: pid_t], Bool) in
-                    if let expectedGen, s.reconcileGen != expectedGen { return (s.dimmed, s.pids, false) }
+                let (rem, pids, needsJournalSync, cleanDone) = state.withLock { s -> (Set<CGWindowID>, [CGWindowID: pid_t], Bool, Bool) in
+                    if let expectedGen, s.reconcileGen != expectedGen { return (s.dimmed, s.pids, false, false) }
                     s.pids = s.pids.filter { s.dimmed.contains($0.key) }
-                    return (s.dimmed, s.pids, true)
+                    let desiredJournal: Set<CGWindowID>? = s.dimmed.isEmpty ? nil : s.dimmed
+                    let dirty = s.journaled != desiredJournal
+                    return (s.dimmed, s.pids, dirty, true)
                 }
                 if cleanDone {
-                    if rem.isEmpty {
-                        try? FileManager.default.removeItem(atPath: Self.journalPath)
-                    } else {
-                        _ = Self.writeJournal(rem, pids: pids)
+                    if needsJournalSync {
+                        if rem.isEmpty {
+                            try? FileManager.default.removeItem(atPath: Self.journalPath)
+                            state.withLock { $0.journaled = nil }
+                        } else if Self.writeJournal(rem, pids: pids) {
+                            state.withLock { $0.journaled = rem }
+                        }
                     }
                     return
                 }
                 continue
             }
 
-            // Fail-closed: persist the union BEFORE applying darkness; if the journal write fails,
-            // restore anything leaving but NEVER darken unjournaled windows.
+            // Fail-closed: persist the union BEFORE darkening any new window; pure restores skip
+            // the pre-apply write so focus/close/restore only touches disk once.
             let journalSet = prev.union(target)
             var pids: [CGWindowID: pid_t] = [:]
             let cachedPids = state.withLock { $0.pids }
@@ -138,15 +154,20 @@ final class NativeDimmer: @unchecked Sendable {
                 if let p = cachedPids[w] ?? SkyLight.ownerPID(w) { pids[w] = p }
             }
             let targetPids = pids.filter { target.contains($0.key) }
-            if !Self.writeJournal(journalSet, pids: pids) {
-                if !toRestore.isEmpty {
-                    _ = SkyLight.setWindowListBrightness(toRestore.map { ($0, 0.0) })
-                    let rem = prev.subtracting(toRestore)
-                    let remPids = pids.filter { rem.contains($0.key) }
-                    state.withLock { s in s.dimmed = rem; s.pids = remPids }   // never touch s.intended
-                    _ = Self.writeJournal(rem, pids: remPids)
+            if !toDim.isEmpty {
+                if !Self.writeJournal(journalSet, pids: pids) {
+                    if !toRestore.isEmpty {
+                        _ = SkyLight.setWindowListBrightness(toRestore.map { ($0, 0.0) })
+                        let rem = prev.subtracting(toRestore)
+                        let remPids = pids.filter { rem.contains($0.key) }
+                        state.withLock { s in s.dimmed = rem; s.pids = remPids }   // never touch s.intended
+                        if Self.writeJournal(rem, pids: remPids) {
+                            state.withLock { $0.journaled = rem.isEmpty ? nil : rem }
+                        }
+                    }
+                    return
                 }
-                return
+                state.withLock { $0.journaled = journalSet }
             }
 
             var batch: [(CGWindowID, Float)] = []
@@ -161,7 +182,9 @@ final class NativeDimmer: @unchecked Sendable {
                 $0.pids = targetPids
             }
             if !toRestore.isEmpty {
-                _ = Self.writeJournal(target, pids: targetPids)
+                if Self.writeJournal(target, pids: targetPids) {
+                    state.withLock { $0.journaled = target.isEmpty ? nil : target }
+                }
             }
 
             // Loop again only if desired state changed while we applied this batch (bounded by loop count).

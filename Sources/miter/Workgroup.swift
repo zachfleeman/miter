@@ -18,6 +18,7 @@ final class Workgroup: @unchecked Sendable {
     private let wg: miter_wg_t?
     private let finishWorkloop: DispatchQueue?
     private var lock = os_unfair_lock()
+    private var sdkLock = os_unfair_lock()
     private var active = false
     private var seq: UInt64 = 0
     private var pendingFinish: DispatchWorkItem?
@@ -28,6 +29,7 @@ final class Workgroup: @unchecked Sendable {
     private init() {
         let created = miter_wg_create("dev.miter.engine")
         self.wg = created
+        miter_space_bridge_set_workgroup(created)
         if let created {
             self.finishWorkloop = miter_wg_make_workloop("miter.wg.finish", created)
         } else {
@@ -93,12 +95,25 @@ final class Workgroup: @unchecked Sendable {
     /// Member threads (`miter.hotkeys`, `main`) start the interval synchronously for zero-hop
     /// pre-wakeup; non-member threads hop onto `finishWorkloop` (auto-joined by libdispatch) so
     /// `os_workgroup_interval_*` can never SIGTRAP.
-    func beginBurst(deadlineMs: Double = 4.0, tailMs: Double = 6.0) {
+    func beginBurst(deadlineMs: Double = 4.0, tailMs: Double = 18.0) {
         guard wg != nil else { return }
         if miter_wg_is_current_thread_joined() {
             beginBurstOnJoinedThread(deadlineMs: deadlineMs, tailMs: tailMs)
         } else if let finishWorkloop {
             finishWorkloop.async { [self] in
+                self.beginBurstOnJoinedThread(deadlineMs: deadlineMs, tailMs: tailMs)
+            }
+        }
+    }
+
+    /// Synchronous variant for non-member threads (e.g. `CtlSocket`) that immediately dispatch
+    /// onto `@MainActor`: guarantees the P-core interval is active BEFORE main wakes.
+    func beginBurstSync(deadlineMs: Double = 4.0, tailMs: Double = 18.0) {
+        guard wg != nil else { return }
+        if miter_wg_is_current_thread_joined() {
+            beginBurstOnJoinedThread(deadlineMs: deadlineMs, tailMs: tailMs)
+        } else if let finishWorkloop {
+            Workgroup.syncWorkloop(finishWorkloop) {
                 self.beginBurstOnJoinedThread(deadlineMs: deadlineMs, tailMs: tailMs)
             }
         }
@@ -167,22 +182,22 @@ final class Workgroup: @unchecked Sendable {
 
     /// Cached linked macOS SDK major version for `pid` (e.g. 26 or 27 -> AppKit `UpdateCycle` active).
     func sdkMajorVersion(for pid: pid_t) -> UInt32 {
-        os_unfair_lock_lock(&lock)
+        os_unfair_lock_lock(&sdkLock)
         if let cached = sdkCache[pid] {
-            os_unfair_lock_unlock(&lock)
+            os_unfair_lock_unlock(&sdkLock)
             return cached
         }
-        os_unfair_lock_unlock(&lock)
+        os_unfair_lock_unlock(&sdkLock)
         let ver = miter_sdk_major_for_pid(pid)
-        os_unfair_lock_lock(&lock)
+        os_unfair_lock_lock(&sdkLock)
         sdkCache[pid] = ver
-        os_unfair_lock_unlock(&lock)
+        os_unfair_lock_unlock(&sdkLock)
         return ver
     }
 
     func forgetSDK(for pid: pid_t) {
-        os_unfair_lock_lock(&lock)
+        os_unfair_lock_lock(&sdkLock)
         sdkCache.removeValue(forKey: pid)
-        os_unfair_lock_unlock(&lock)
+        os_unfair_lock_unlock(&sdkLock)
     }
 }

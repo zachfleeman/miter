@@ -33,7 +33,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             w.toolbarStyle = .unified
             w.isReleasedWhenClosed = false
             w.contentMinSize = NSSize(width: 720, height: 480)
-            w.contentViewController = NSHostingController(rootView: SettingsView(model: model))
+            w.contentViewController = NSHostingController(rootView: SettingsView(nav: model.nav, model: model))
             w.setContentSize(NSSize(width: 820, height: 600))
             w.delegate = self
             w.center()
@@ -56,6 +56,15 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     var isOpen: Bool { window?.isVisible == true }
     var windowNumber: Int? { window?.windowNumber }
+
+    /// Dismisses any active SwiftUI sheet (`editingKey`, `editingRule`, `pendingPreset`) cleanly
+    /// without calling `performClose` on a non-closable modal sheet (which beeps).
+    func dismissActiveSheet() -> Bool {
+        if model.editingKey != nil { model.editingKey = nil; return true }
+        if model.editingRule != nil { model.editingRule = nil; return true }
+        if model.pendingPreset != nil { model.pendingPreset = nil; return true }
+        return false
+    }
 
     func close() { window?.performClose(nil) }
 
@@ -156,19 +165,57 @@ enum UpdateState: Equatable {
 }
 
 @MainActor
+final class SettingsNavModel: ObservableObject {
+    @Published var pane: SettingsPane = .general
+    @Published var pendingPreset: KeyPreset?
+    @Published var error: String?
+}
+
+struct KeyRowModel: Identifiable, Equatable {
+    let id: String
+    let combo: String
+    let symbols: [String]
+    let summary: String
+    let searchBlob: String
+    let group: KeyGroup
+    let value: TOMLValue
+}
+
+struct KeyGroupSection: Identifiable {
+    let group: KeyGroup
+    let rows: [KeyRowModel]
+    var id: KeyGroup { group }
+}
+
+@MainActor
 final class SettingsModel: ObservableObject {
+    let nav = SettingsNavModel()
     @Published private(set) var config = Config()
-    @Published private(set) var startAtLogin = Service.installed
-    @Published private(set) var accessibilityGranted = AXTrust.isTrustedForAllApps()
-    @Published private(set) var macOSEdgeTiling = SystemShortcuts.macOSEdgeTilingEnabled
-    @Published private(set) var screenshotsRemapped = SystemShortcuts.screenshotsRemapped
-    @Published private(set) var hasScreenshotBackup = SystemShortcuts.hasScreenshotBackup
+    @Published private(set) var activePreset: KeyPreset?
+    @Published private(set) var cachedKeySections: [KeyGroupSection] = []
+    @Published private(set) var cachedRules: [RuleDraft] = []
+    @Published private(set) var startAtLogin = false
+    @Published private(set) var accessibilityGranted = true
+    @Published private(set) var partialAccessibility = false
+    @Published private(set) var macOSEdgeTiling = false
+    @Published private(set) var screenshotsRemapped = false
+    @Published private(set) var hasScreenshotBackup = false
     @Published private(set) var compositorAvailable = false
     @Published private(set) var transformAvailable = false
     @Published private(set) var floatSpaceAvailable = false
-    @Published var pendingPreset: KeyPreset?
-    @Published var error: String?
-    @Published var pane: SettingsPane = .general { didSet { SettingsWindow.shared.paneChanged(pane) } }
+    var fallbackMod: CGEventFlags = .maskAlternate
+    var pendingPreset: KeyPreset? {
+        get { nav.pendingPreset }
+        set { nav.pendingPreset = newValue }
+    }
+    var error: String? {
+        get { nav.error }
+        set { nav.error = newValue }
+    }
+    var pane: SettingsPane {
+        get { nav.pane }
+        set { nav.pane = newValue }
+    }
     /// The app rule open in the editor sheet.
     @Published var editingRule: RuleDraft?
     /// Colors picked but not yet written.
@@ -179,6 +226,14 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var updateState: UpdateState = .idle
     private var updateTask: Task<Void, Never>?
     private var pending: DispatchWorkItem?
+    private let statusQueue = DispatchQueue(label: "miter.settings-status", qos: .userInitiated)
+    private var statusRefreshInFlight = false
+    private var statusRefreshAgain = false
+    private var lastStatusRefreshNS: UInt64 = 0
+    private var presetDetectGen: UInt64 = 0
+    private var lastRawKeys: [(combo: String, value: TOMLValue)]?
+    private var lastRawAppRules: [TOMLValue]?
+    private var lastRuleWorkspaceNames: [String]?
 
     static let repoSlug = "zachfleeman/miter"
     static let repoURL = URL(string: "https://github.com/zachfleeman/miter")!
@@ -194,11 +249,11 @@ final class SettingsModel: ObservableObject {
     static var bundleID: String {
         Bundle.main.bundleIdentifier ?? "dev.miter"
     }
-    static var isHomebrewInstall: Bool {
+    static let isHomebrewInstall: Bool = {
         Bundle.main.bundlePath == "/Applications/Miter.app"
             && (FileManager.default.fileExists(atPath: "/opt/homebrew/Caskroom/miter")
                 || FileManager.default.fileExists(atPath: "/usr/local/Caskroom/miter"))
-    }
+    }()
     static var architecture: String {
         #if arch(arm64)
         return "Apple Silicon (arm64)"
@@ -264,24 +319,115 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    var activePreset: KeyPreset? { KeyPreset.detect(from: config.rawKeys) }
-
     func refresh(_ c: Config) {
         config = c
         if c.borderGlowRadius > 0.1 { lastBorderGlow = c.borderGlowRadius }
         if c.dimInactive > 0.005 { lastDimInactive = c.dimInactive }
-        startAtLogin = Service.installed
-        compositorAvailable = SpaceHider.shared.compositorAvailable
-        transformAvailable = SpaceHider.shared.transformAvailable
-        floatSpaceAvailable = SpaceHider.shared.floatSpaceAvailable
+        // Non-probing cached flags (never stalls `@MainActor` on `probePrivateSpaceBridge`).
+        let spaceActive = manager?.hidesInSpace ?? SpaceHider.shared.cachedAvailable
+        let comp = spaceActive && SpaceHider.shared.cachedCompositorAvailable
+        let xform = spaceActive && SpaceHider.shared.cachedTransformAvailable
+        let flt = spaceActive && SpaceHider.shared.cachedFloatSpaceAvailable
+        if compositorAvailable != comp { compositorAvailable = comp }
+        if transformAvailable != xform { transformAvailable = xform }
+        if floatSpaceAvailable != flt { floatSpaceAvailable = flt }
+
+        let keysChanged: Bool
+        if let prev = lastRawKeys {
+            keysChanged = prev.count != c.rawKeys.count
+                || zip(prev, c.rawKeys).contains { $0.combo != $1.combo || $0.value != $1.value }
+        } else {
+            keysChanged = true
+        }
+        if keysChanged {
+            lastRawKeys = c.rawKeys
+            rebuildKeySections(c.rawKeys)
+            detectPresetAsync(c.rawKeys)
+        }
+
+        if lastRawAppRules != c.rawAppRules || lastRuleWorkspaceNames != c.workspaceNames {
+            lastRawAppRules = c.rawAppRules
+            lastRuleWorkspaceNames = c.workspaceNames
+            let built = c.rawAppRules.enumerated().map {
+                RuleDraft(index: $0.offset, $0.element.table ?? [:], names: c.workspaceNames)
+            }
+            cachedRules = built
+            AppMetaCache.shared.warm(built.compactMap { $0.appID.isEmpty ? nil : $0.appID })
+        }
+
         refreshSystemStatus()
     }
 
-    func refreshSystemStatus() {
-        accessibilityGranted = AXTrust.isTrustedForAllApps()
-        macOSEdgeTiling = SystemShortcuts.macOSEdgeTilingEnabled
-        screenshotsRemapped = SystemShortcuts.screenshotsRemapped
-        hasScreenshotBackup = SystemShortcuts.hasScreenshotBackup
+    private func rebuildKeySections(_ rawKeys: [(combo: String, value: TOMLValue)]) {
+        var byGroup: [KeyGroup: [KeyRowModel]] = [:]
+        for (idx, row) in rawKeys.enumerated() {
+            let group = KeyGroup(action: row.value)
+            let summary = KeyActionValue(row.value)?.summary ?? describeAction(row.value)
+            let item = KeyRowModel(
+                id: "\(idx)|\(row.combo)",
+                combo: row.combo,
+                symbols: ShortcutLabel.parseSymbols(row.combo),
+                summary: summary,
+                searchBlob: "\(row.combo)\n\(summary)".lowercased(),
+                group: group,
+                value: row.value
+            )
+            byGroup[group, default: []].append(item)
+        }
+        cachedKeySections = KeyGroup.allCases.compactMap { g in
+            guard let rows = byGroup[g], !rows.isEmpty else { return nil }
+            return KeyGroupSection(group: g, rows: rows)
+        }
+    }
+
+    private func detectPresetAsync(_ rawKeys: [(combo: String, value: TOMLValue)]) {
+        presetDetectGen &+= 1
+        let gen = presetDetectGen
+        statusQueue.async { [weak self] in
+            let detected = KeyPreset.detect(from: rawKeys)
+            DispatchQueue.main.async {
+                guard let self, self.presetDetectGen == gen else { return }
+                if self.activePreset != detected { self.activePreset = detected }
+            }
+        }
+    }
+
+    /// Reads TCC / `cfprefsd` / launch-agent status off `@MainActor`, coalescing rapid calls
+    /// (`show()` + `didBecomeActive` + `GeneralPane.onAppear`) and updating `@Published` properties only on change.
+    func refreshSystemStatus(force: Bool = false) {
+        let now = nowNS()
+        if !force, lastStatusRefreshNS != 0, now &- lastStatusRefreshNS < 500_000_000 { return }
+        if statusRefreshInFlight {
+            if force { statusRefreshAgain = true }
+            return
+        }
+        statusRefreshInFlight = true
+        lastStatusRefreshNS = now
+        statusQueue.async { [weak self] in
+            let snap = SystemShortcuts.readStatusSnapshot()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.statusRefreshInFlight = false
+                if self.accessibilityGranted != snap.accessibilityGranted { self.accessibilityGranted = snap.accessibilityGranted }
+                if self.partialAccessibility != snap.partialAccessibility { self.partialAccessibility = snap.partialAccessibility }
+                if self.macOSEdgeTiling != snap.macOSEdgeTiling { self.macOSEdgeTiling = snap.macOSEdgeTiling }
+                if self.screenshotsRemapped != snap.screenshotsRemapped { self.screenshotsRemapped = snap.screenshotsRemapped }
+                if self.hasScreenshotBackup != snap.hasScreenshotBackup { self.hasScreenshotBackup = snap.hasScreenshotBackup }
+                if self.startAtLogin != snap.startAtLogin { self.startAtLogin = snap.startAtLogin }
+                if self.statusRefreshAgain {
+                    self.statusRefreshAgain = false
+                    self.refreshSystemStatus(force: true)
+                }
+            }
+        }
+    }
+
+    func reloadAfterWrite() {
+        if let m = manager {
+            _ = m.run(.reload)
+        } else {
+            refresh(Config.load(path: config.file, fallbackMod: fallbackMod, createIfMissing: false))
+        }
     }
 
     func disableMacOSEdgeTiling() {
@@ -290,7 +436,7 @@ final class SettingsModel: ObservableObject {
         } else {
             error = nil
         }
-        refreshSystemStatus()
+        refreshSystemStatus(force: true)
     }
 
     func remapScreenshots() {
@@ -299,7 +445,7 @@ final class SettingsModel: ObservableObject {
         } else {
             error = nil
         }
-        refreshSystemStatus()
+        refreshSystemStatus(force: true)
     }
 
     func restoreScreenshots() {
@@ -308,7 +454,7 @@ final class SettingsModel: ObservableObject {
         } else {
             error = nil
         }
-        refreshSystemStatus()
+        refreshSystemStatus(force: true)
     }
 
     /// Writes to the file and reloads now (sooner than the watcher).
@@ -325,7 +471,7 @@ final class SettingsModel: ObservableObject {
         draftColors = nil; draftInactive = nil
         if ConfigFile.set(all, in: config.file) {
             error = nil
-            manager?.run(.reload)
+            reloadAfterWrite()
             return true
         } else {
             error = "Couldn't write \(config.file)"
@@ -346,7 +492,7 @@ final class SettingsModel: ObservableObject {
             text = TOMLEdit.remove(text, section: "settings.border", key: "native_dim")
             text = TOMLEdit.set(text, section: "settings", key: "native_dim", to: .bool(on))
         }
-        if ok { error = nil; manager.run(.reload) } else { error = "Couldn't write \(config.file)" }
+        if ok { error = nil; reloadAfterWrite() } else { error = "Couldn't write \(config.file)" }
     }
 
     /// Debounced write, for continuous controls like color wells.
@@ -374,6 +520,8 @@ final class SettingsModel: ObservableObject {
     func setStartAtLogin(_ on: Bool) {
         if !Service.setStartAtLogin(on) { error = on ? "Couldn't add the login item" : "Couldn't remove the login item" }
         startAtLogin = Service.installed
+        // Invalidate any in-flight status snapshot taken before this toggle write so it can't revert the toggle.
+        if statusRefreshInFlight { statusRefreshAgain = true } else { refreshSystemStatus(force: true) }
     }
 
     /// Bindings that write their key when set.
@@ -395,14 +543,14 @@ final class SettingsModel: ObservableObject {
             for o in others { text = TOMLEdit.remove(text, section: "keys", key: o) }
             text = TOMLEdit.rename(text, section: "keys", key: original ?? combo, to: combo, value: value)
         }
-        if ok { error = nil; manager?.run(.reload) } else { error = "Couldn't write \(config.file)" }
+        if ok { error = nil; reloadAfterWrite() } else { error = "Couldn't write \(config.file)" }
         return ok
     }
 
     @discardableResult
     func deleteKey(_ combo: String) -> Bool {
         let ok = ConfigFile.edit(config.file, { $0 = TOMLEdit.remove($0, section: "keys", key: combo) })
-        if ok { error = nil; manager?.run(.reload) } else { error = "Couldn't write \(config.file)" }
+        if ok { error = nil; reloadAfterWrite() } else { error = "Couldn't write \(config.file)" }
         return ok
     }
 
@@ -416,8 +564,8 @@ final class SettingsModel: ObservableObject {
                     _ = SystemShortcuts.restoreScreenshots()
                 }
             }
-            manager?.run(.reload)
-            refreshSystemStatus()
+            reloadAfterWrite()
+            refreshSystemStatus(force: true)
         } else {
             error = "Couldn't write \(config.file)"
         }
@@ -472,11 +620,12 @@ final class SettingsModel: ObservableObject {
 // MARK: - Window
 
 private struct SettingsView: View {
-    @ObservedObject var model: SettingsModel
+    @ObservedObject var nav: SettingsNavModel
+    let model: SettingsModel
 
     var body: some View {
         NavigationSplitView {
-            List(SettingsPane.allCases, selection: Binding(get: { model.pane }, set: { if let p = $0 { model.pane = p } })) { pane in
+            List(SettingsPane.allCases, selection: Binding(get: { nav.pane }, set: { if let p = $0, nav.pane != p { nav.pane = p } })) { pane in
                 Label {
                     Text(pane.title)
                 } icon: {
@@ -494,19 +643,22 @@ private struct SettingsView: View {
         } detail: {
             VStack(spacing: 0) {
                 pane
-                if let e = model.error {
+                if let e = nav.error {
                     Label(e, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red).font(.callout).padding(10)
                 }
             }
         }
-        .sheet(item: $model.pendingPreset) { preset in
+        .onChange(of: nav.pane) { newPane in
+            DispatchQueue.main.async { SettingsWindow.shared.paneChanged(newPane) }
+        }
+        .sheet(item: $nav.pendingPreset) { preset in
             PresetConfirmSheet(preset: preset, model: model)
         }
     }
 
     @ViewBuilder private var pane: some View {
-        switch model.pane {
+        switch nav.pane {
         case .general: GeneralPane(model: model)
         case .appearance: AppearancePane(model: model)
         case .layout: LayoutPane(model: model)
@@ -533,7 +685,9 @@ private struct GeneralPane: View {
                         Text("Accessibility permission")
                         Text(model.accessibilityGranted
                              ? "Allowed for all applications."
-                             : "Required for Miter to move, resize, and watch windows.")
+                             : model.partialAccessibility
+                                ? "Only allowed for some applications. Choose “All Applications” for Miter in System Settings."
+                                : "Required for Miter to move, resize, and watch windows.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -791,12 +945,13 @@ private struct LayoutPane: View {
                         if model.transformAvailable {
                             Text("Also turns on a separate virtual space for each workspace.")
                         } else {
-                            Text("Separate workspace spaces are unavailable on this Mac; transitions still animate windows.")
+                            Text("Separate workspace spaces are unavailable on this Mac, so workspace transitions are inactive.")
                         }
                     }
                     NumberRow(label: "Duration", value: c.animationDuration, range: 0.05...1.0, step: 0.01, unit: "s", decimals: 2) {
                         model.set("settings", "animation_duration", .number($0))
                     }
+                    .disabled(c.animationSpring != nil)
                     Picker("Curve", selection: Binding(get: { c.animationCurveName },
                                                        set: { model.set("settings", "animation_curve", .string($0)) })) {
                         ForEach(CubicBezier.presets, id: \.name) { Text($0.title).tag($0.name) }
@@ -816,11 +971,15 @@ private struct LayoutPane: View {
                             }
                             .frame(height: 24)
                             Button("Play") {
-                                let b = c.animationCurve
-                                let dur = max(0.05, c.animationDuration)
                                 playing = false
                                 DispatchQueue.main.async {
-                                    withAnimation(.timingCurve(b.x1, b.y1, b.x2, b.y2, duration: dur)) { playing = true }
+                                    if let sp = c.animationSpring {
+                                        withAnimation(.spring(response: sp.response, dampingFraction: sp.dampingRatio)) { playing = true }
+                                    } else {
+                                        let b = c.animationCurve
+                                        let dur = max(0.05, c.animationDuration)
+                                        withAnimation(.timingCurve(b.x1, b.y1, b.x2, b.y2, duration: dur)) { playing = true }
+                                    }
                                 }
                             }
                         }
@@ -915,7 +1074,19 @@ private struct WorkspacesPane: View {
                         Text("Virtual space support is inactive on this Mac. Your setting is kept. Takes effect when Miter restarts.")
                     }
                 }
-                Toggle(isOn: model.bool("settings", "workspace_spaces", \.workspaceSpaces)) {
+                Toggle(isOn: Binding(
+                    get: { c.workspaceSpaces || c.workspaceTransition != .none },
+                    set: { on in
+                        if on {
+                            model.set("settings", "workspace_spaces", .bool(true))
+                        } else {
+                            model.set([
+                                ("settings", "workspace_spaces", .bool(false)),
+                                ("settings", "workspace_transition", .string("none")),
+                            ])
+                        }
+                    }
+                )) {
                     Text("Dedicated virtual space per workspace")
                     Text("Opt-in: keeps each workspace in its own virtual space. Some apps (like Chromium) expect the main macOS Space for popups.")
                 }
@@ -969,11 +1140,18 @@ private struct KeysPane: View {
     @ObservedObject var model: SettingsModel
     @State private var search = ""
 
-    var body: some View {
-        let rows = model.config.rawKeys.filter {
-            search.isEmpty || $0.combo.localizedCaseInsensitiveContains(search) || summary($0.value).localizedCaseInsensitiveContains(search)
+    private var filteredSections: [KeyGroupSection] {
+        guard !search.isEmpty else { return model.cachedKeySections }
+        let needle = search.lowercased()
+        return model.cachedKeySections.compactMap { section in
+            let hits = section.rows.filter { $0.searchBlob.contains(needle) }
+            return hits.isEmpty ? nil : KeyGroupSection(group: section.group, rows: hits)
         }
-        Form {
+    }
+
+    var body: some View {
+        let sections = filteredSections
+        List {
             if search.isEmpty {
                 Section("Shortcut Scheme") {
                     ForEach(KeyPreset.allCases) { preset in
@@ -1010,42 +1188,38 @@ private struct KeysPane: View {
                         .accessibilityElement(children: .combine)
                     }
                 }
-            } else if rows.isEmpty {
+            } else if sections.isEmpty {
                 Section {
                     Text("No shortcuts match “\(search)”.")
                         .foregroundStyle(.secondary)
                 }
             }
-            ForEach(KeyGroup.allCases, id: \.self) { group in
-                let inGroup = rows.filter { KeyGroup(action: $0.value) == group }
-                if !inGroup.isEmpty {
-                    Section(group.title) {
-                        ForEach(Array(inGroup.enumerated()), id: \.offset) { _, row in
-                            Button { model.editingKey = KeyDraft(original: row.combo, value: row.value) } label: {
-                                HStack {
-                                    ShortcutLabel(combo: row.combo)
-                                    Spacer()
-                                    Text(summary(row.value)).foregroundStyle(.secondary)
-                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-                                }
-                                .contentShape(Rectangle())
+            ForEach(sections) { section in
+                Section(section.group.title) {
+                    ForEach(section.rows) { row in
+                        Button { model.editingKey = KeyDraft(original: row.combo, value: row.value) } label: {
+                            HStack {
+                                ShortcutLabel(symbols: row.symbols)
+                                Spacer()
+                                Text(row.summary).foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                             }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button("Edit…") { model.editingKey = KeyDraft(original: row.combo, value: row.value) }
-                                Button("Delete", role: .destructive) { model.deleteKey(row.combo) }
-                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Edit…") { model.editingKey = KeyDraft(original: row.combo, value: row.value) }
+                            Button("Delete", role: .destructive) { model.deleteKey(row.combo) }
                         }
                     }
                 }
             }
             Section {
-            } footer: {
                 Text("\(model.config.rawKeys.count) shortcuts in [keys]. Click any shortcut to edit, or pick a scheme above.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
+        .listStyle(.inset(alternatesRowBackgrounds: false))
         .searchable(text: $search, placement: .toolbar, prompt: "Search shortcuts")
         .toolbar {
             Button { model.editingKey = KeyDraft(original: nil, value: nil) } label: { Label("Add Shortcut", systemImage: "plus") }
@@ -1055,8 +1229,6 @@ private struct KeysPane: View {
             KeyEditor(draft: draft, model: model)
         }
     }
-
-    private func summary(_ v: TOMLValue) -> String { KeyActionValue(v)?.summary ?? describeAction(v) }
 }
 
 /// Confirmation sheet for applying a shortcut preset, with optional macOS screenshot remapping/restoration.
@@ -1185,7 +1357,10 @@ private struct KeyEditor: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(draft.combo.isEmpty || draft.unknown != nil && draft.original != nil && draft.combo == draft.original)
+                .disabled(draft.combo.isEmpty
+                          || (draft.unknown != nil && draft.original != nil && draft.combo == draft.original)
+                          || (draft.unknown == nil && draft.action.action?.arg == .command && KeyActionValue.shellSplit(draft.action.command).isEmpty)
+                          || (draft.unknown == nil && draft.action.action?.arg == .app && draft.action.app.trimmingCharacters(in: .whitespaces).isEmpty))
             }
             .padding(20)
         }
@@ -1333,6 +1508,7 @@ private struct ShortcutRecorder: View {
 
 private struct RulesPane: View {
     @ObservedObject var model: SettingsModel
+    @ObservedObject private var meta = AppMetaCache.shared
     @State private var search = ""
     private var editing: RuleDraft? {
         get { model.editingRule }
@@ -1340,21 +1516,20 @@ private struct RulesPane: View {
     }
 
     var body: some View {
-        // Keep each rule's original rawAppRules index so search never edits/deletes the wrong rule.
-        let indexed: [(i: Int, d: RuleDraft)] = model.config.rawAppRules.enumerated().map { (i: $0.offset, d: RuleDraft(index: $0.offset, $0.element.table ?? [:], names: model.config.workspaceNames)) }
-        let rows = indexed.filter { _, d in
+        let _ = meta.version
+        let rows = model.cachedRules.filter { d in
             search.isEmpty || d.displayName.localizedCaseInsensitiveContains(search)
                 || d.appID.localizedCaseInsensitiveContains(search)
                 || d.appName.localizedCaseInsensitiveContains(search)
                 || d.title.localizedCaseInsensitiveContains(search)
         }
-        Form {
+        List {
             Section {
                 if rows.isEmpty {
                     Text(search.isEmpty ? "No app rules yet. Click + to add one." : "No rules match “\(search)”.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                ForEach(rows, id: \.i) { i, d in
+                ForEach(rows, id: \.index) { d in
                     Button { editing = d } label: {
                         HStack(spacing: 12) {
                             AppIcon(bundleID: d.appID, size: 28)
@@ -1375,7 +1550,9 @@ private struct RulesPane: View {
                     .buttonStyle(.plain)
                     .contextMenu {
                         Button("Edit…") { editing = d }
-                        Button("Delete", role: .destructive) { model.deleteRule(i) }
+                        if let i = d.index {
+                            Button("Delete", role: .destructive) { model.deleteRule(i) }
+                        }
                     }
                 }
             } header: {
@@ -1386,7 +1563,7 @@ private struct RulesPane: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
+        .listStyle(.inset(alternatesRowBackgrounds: false))
         .searchable(text: $search, placement: .toolbar, prompt: "Search rules")
         .toolbar {
             Button { editing = RuleDraft(index: nil, [:], names: model.config.workspaceNames) } label: {
@@ -1429,10 +1606,8 @@ struct RuleDraft: Identifiable {
 
     var isDialogRule: Bool { appID.isEmpty && appName.isEmpty && (extra["ax_role"] != nil || extra["ax_subrole"] != nil) }
 
-    var displayName: String {
-        if !appID.isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appID) {
-            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
-        }
+    @MainActor var displayName: String {
+        if !appID.isEmpty, let name = AppMetaCache.shared.displayName(for: appID) { return name }
         if !appName.isEmpty { return appName }
         if !appID.isEmpty { return appID }
         if let r = extra["ax_subrole"]?.string { return "Windows with subrole \(r)" }
@@ -1559,13 +1734,68 @@ private struct AppMenu: View {
     }
 }
 
+/// Async off-main cache for LaunchServices app display names & icons (never stalls `@MainActor`).
+@MainActor
+private final class AppMetaCache: ObservableObject {
+    static let shared = AppMetaCache()
+    @Published private(set) var version = 0
+    private var entries: [String: (name: String?, icon: NSImage?)] = [:]
+    private var inFlight: Set<String> = []
+    private let queue = DispatchQueue(label: "miter.app-meta-cache", qos: .userInitiated)
+
+    func warm(_ bundleIDs: [String]) {
+        let missing = Array(Set(bundleIDs).filter { !$0.isEmpty && entries[$0] == nil && !inFlight.contains($0) })
+        guard !missing.isEmpty else { return }
+        for id in missing { inFlight.insert(id) }
+        queue.async {
+            var loaded: [String: (name: String?, icon: NSImage?)] = [:]
+            let ws = NSWorkspace.shared
+            let fm = FileManager.default
+            for id in missing {
+                if let url = ws.urlForApplication(withBundleIdentifier: id) {
+                    let name = fm.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+                    let icon = ws.icon(forFile: url.path)
+                    loaded[id] = (name, icon)
+                } else {
+                    loaded[id] = (nil, nil)
+                }
+            }
+            let batch = loaded
+            DispatchQueue.main.async {
+                let cache = AppMetaCache.shared
+                for (id, value) in batch {
+                    cache.inFlight.remove(id)
+                    cache.entries[id] = value
+                }
+                cache.version &+= 1
+            }
+        }
+    }
+
+    func displayName(for bundleID: String) -> String? {
+        guard !bundleID.isEmpty else { return nil }
+        if let cached = entries[bundleID] { return cached.name }
+        warm([bundleID])
+        return nil
+    }
+
+    func icon(for bundleID: String) -> NSImage? {
+        guard !bundleID.isEmpty else { return nil }
+        if let cached = entries[bundleID] { return cached.icon }
+        warm([bundleID])
+        return nil
+    }
+}
+
 private struct AppIcon: View {
     let bundleID: String
     let size: Double
+    @ObservedObject private var meta = AppMetaCache.shared
     var body: some View {
+        let _ = meta.version
         Group {
-            if !bundleID.isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable()
+            if !bundleID.isEmpty, let img = meta.icon(for: bundleID) {
+                Image(nsImage: img).resizable()
             } else {
                 Image(systemName: "macwindow").resizable().scaledToFit().padding(size * 0.18).foregroundStyle(.secondary)
                     .background(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous).fill(.quaternary))
@@ -1600,7 +1830,7 @@ private struct FilePane: View {
                     Button("Open in Editor") { SettingsWindow.openInEditor(c.file) }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: c.file)]) }
                     Spacer()
-                    Button("Reload") { manager?.run(.reload) }
+                    Button("Reload") { model.reloadAfterWrite() }
                 }
                 Toggle(isOn: model.bool("settings", "hot_reload", \.hotReload)) {
                     Text("Apply changes as soon as the file is saved")
@@ -1856,6 +2086,7 @@ private struct DesktopPreview: View {
                 }
             }
         }
+        .drawingGroup()
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.primary.opacity(0.1)))
     }
@@ -1903,16 +2134,21 @@ private struct CurveGraph: View {
 
 /// "Meta + Shift + H" as keycaps: ⌘ ⇧ H.
 private struct ShortcutLabel: View {
-    let combo: String
+    let symbols: [String]
+    init(symbols: [String]) { self.symbols = symbols }
+    init(combo: String) { self.symbols = Self.parseSymbols(combo) }
     var body: some View {
         HStack(spacing: 3) {
-            ForEach(Array(combo.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }.enumerated()), id: \.offset) { _, part in
-                Text(Self.symbol(part))
+            ForEach(Array(symbols.enumerated()), id: \.offset) { _, sym in
+                Text(sym)
                     .font(.system(size: 11, weight: .medium, design: .rounded))
                     .padding(.horizontal, 5).padding(.vertical, 2)
                     .background(RoundedRectangle(cornerRadius: 4).fill(.quaternary))
             }
         }
+    }
+    static func parseSymbols(_ combo: String) -> [String] {
+        combo.split(separator: "+").map { Self.symbol($0.trimmingCharacters(in: .whitespaces)) }
     }
     static func symbols(_ f: NSEvent.ModifierFlags) -> String {
         (f.contains(.command) ? "⌘" : "") + (f.contains(.control) ? "⌃" : "") + (f.contains(.option) ? "⌥" : "") + (f.contains(.shift) ? "⇧" : "")
@@ -1970,7 +2206,7 @@ private func describeAction(_ v: TOMLValue) -> String {
 }
 
 /// Shortcuts sorted by what they do.
-private enum KeyGroup: CaseIterable {
+enum KeyGroup: CaseIterable {
     case focus, move, workspaces, layout, apps, other
     var title: String {
         switch self {
@@ -2057,12 +2293,14 @@ private struct NameField: View {
     let names: [String]
     let commit: ([String]) -> Void
     @State private var text = ""
+    @State private var lastCommitted = ""
     @FocusState private var focused: Bool
 
     private var current: String { index < names.count ? names[index] : "" }
 
     private func commitIfNeeded() {
-        guard text != current else { return }
+        guard text != lastCommitted else { return }
+        lastCommitted = text
         var all = names
         while all.count <= index { all.append("\(all.count + 1)") }
         all[index] = text.isEmpty ? "\(index + 1)" : text
@@ -2072,8 +2310,8 @@ private struct NameField: View {
     var body: some View {
         TextField("", text: $text, prompt: Text("Workspace \(index + 1)"))
             .focused($focused)
-            .onAppear { text = current }
-            .onChange(of: current) { text = $0 }
+            .onAppear { text = current; lastCommitted = current }
+            .onChange(of: current) { text = $0; lastCommitted = $0 }
             .onChange(of: focused) { isFocused in if !isFocused { commitIfNeeded() } }
             .onSubmit { commitIfNeeded() }
             .onDisappear { commitIfNeeded() }

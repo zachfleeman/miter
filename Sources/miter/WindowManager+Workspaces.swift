@@ -157,6 +157,7 @@ extension WindowManager {
             log("display \(d.id) came back: \(returned) window(s) returned to it")
         }
         var departedActive: Int?
+        var movedHiddenScratch: [WindowID] = []
         for (id, set) in spaces where !newIDs.contains(id) {
             // Display gone: reconcile each occupied workspace onto the surviving primary display.
             // Keep the same workspace index when empty on `primary`; otherwise move the whole
@@ -169,6 +170,7 @@ extension WindowManager {
                 !target.isEmpty(k) || self.windows.values.contains { $0.display == primary && $0.workspace == k }
             }
             var moves: [String] = []
+            var remappedWS: [Int: Int] = [:]
             for i in 0..<set.count {
                 let tiledWids = set.trees[i].windowIDs
                 let floatWids = windows.filter { $0.value.display == id && $0.value.floating && $0.value.workspace == i }.map(\.key)
@@ -181,6 +183,7 @@ extension WindowManager {
                 } else {
                     j = min(i, target.count - 1)
                 }
+                remappedWS[i] = j
                 let destWasEmpty = !targetHasWindows(j)
                 if destWasEmpty { target.lastFocused[j] = set.lastFocused[i] }
                 let recordExile: (WindowID) -> Void = { wid in
@@ -213,6 +216,13 @@ extension WindowManager {
             }
             for (wid, m) in windows where m.display == id {
                 windows[wid]?.display = primary
+                if m.workspace == WindowManager.scratchpad && !scratchVisible && !hidesInSpace {
+                    movedHiddenScratch.append(wid)
+                }
+            }
+            for (wid, h) in fullscreenHome where h.display == id {
+                fullscreenHome[wid]?.display = primary
+                if let j = remappedWS[h.workspace] { fullscreenHome[wid]?.workspace = j }
             }
             // Strip windows belonging to an earlier departed display so a transient host never claims them.
             for wid in set.allWindows where exiled[wid]?.displayKey != depKey { set.remove(wid) }
@@ -233,9 +243,13 @@ extension WindowManager {
         syncDisplayCaches()
         log("displays changed: " + displays.map { "\($0.id) \(fmt($0.visible))" }.joined(separator: ", "))
         settle(before, old: old)
-        // Windows on workspaces that aren't showing stay parked.
+        // Windows on workspaces that aren't showing stay parked (including hidden scratchpad windows
+        // migrated from an unplugged display when corner-parking).
         for (wid, m) in windows where m.workspace != (spaces[m.display]?.active ?? 0) && m.workspace != WindowManager.scratchpad {
             hide(wid)
+        }
+        for wid in movedHiddenScratch where windows[wid]?.workspace == WindowManager.scratchpad && !scratchVisible {
+            park(wid)
         }
         // Keep focus on a visible window if the focused window ended up hidden on another workspace.
         if let f = focused, let fm = windows[f], !isShowing(fm) {
@@ -259,6 +273,10 @@ extension WindowManager {
     /// Re-tiles any showing tiled window whose live WindowServer frame is off its expected tile
     /// (e.g., scaled to a departing display after clamshell wake or monitor unplug).
     func retileShowingIfOffTarget(forceAll: Bool = false) {
+        if forceAll {
+            putBackCooldownPID.removeAll()
+            putBackBurst.removeAll()
+        }
         var dirtyDisplays = Set<CGDirectDisplayID>()
         for (wid, m) in windows where !m.floating && isShowing(m) && m.workspace != WindowManager.scratchpad && !dragging.contains(wid) {
             if forceAll {
@@ -282,60 +300,82 @@ extension WindowManager {
 
     // MARK: Focus follows mouse
 
-    /// Called on every mouse move. Hit-tests known frames; reads the window list
-    /// only when the pointer enters a different window.
+    /// Called on every mouse move. Hit-tests known frames first with ZERO IPC while the pointer
+    /// stays inside the focused window; queries menu tracking and WindowServer hit-test only on exit.
     func mouseMoved(to p: CGPoint) {
         recoverStuckDrag()
         guard !NSApp.isActive, config.focusFollowsMouse, NSEvent.pressedMouseButtons == 0 else { return }
-        // Menu tracking: never move focus during an app menu, our own menu, or a menu on another display.
-        guard !menuTrackingActive else { return }
-        var hit: WindowID?
-        if let d = displays.first(where: { contains($0.visible, p) }), let z = zoomed[d.id],
+        let now = nowNS()
+        guard now > suppressFollowUntil else { return }
+
+        // Floating windows sit above zoomed and tiled windows; check them first.
+        let floats = visibleFloating()
+        var hit: WindowID? = floats.first { $0.key != focused && contains($0.value, p) }?.key
+            ?? floats.first { contains($0.value, p) }?.key
+        if hit == nil, let d = displays.first(where: { contains($0.visible, p) }), let z = zoomed[d.id],
            let r = lastFrames[z], contains(r, p) {
             hit = z
-        } else {
-            // Floating windows sit above the tiles; prefer any non-focused match when overlapping.
-            let floats = visibleFloating()
+        }
+        if hit == nil {
             let tiles = frontFrames()
-            hit = floats.first { $0.key != focused && contains($0.value, p) }?.key
-                ?? floats.first { contains($0.value, p) }?.key
-                ?? tiles.first { $0.key != focused && contains($0.value, p) }?.key
+            hit = tiles.first { $0.key != focused && contains($0.value, p) }?.key
                 ?? tiles.first { contains($0.value, p) }?.key
         }
-        guard let hit, hit != focused, windows[hit] != nil else {
-            // Focus-follows-mouse onto an empty display's desktop.
-            if hit == nil, displays.count > 1, nowNS() > suppressFollowUntil,
-               let d = displays.first(where: { contains($0.visible, p) }),
-               (focused != nil || focusedDisplay != d.id),
-               !windows.values.contains(where: { $0.display == d.id && isShowing($0) }) {
-                let top = topWindow(at: p)
-                if top.wid == nil, top.blocker == "nothing under the pointer" || top.blocker?.hasPrefix("Finder ") == true {
-                    focused = nil
-                    focusedDisplay = d.id
-                    updateBorder()
-                    applyBorder()
-                    refreshBar()
-                    focusDesktop()   // move key window to Finder so typing can't reach the prior display's window
-                }
+        // Check peeking non-front stack members so hovering an exposed cascade strip raises it.
+        if hit == nil || hit == focused {
+            for (wid, rect) in lastFrames where wid != focused && contains(rect, p) {
+                guard let m = windows[wid], !m.floating, isShowing(m),
+                      let set = spaces[m.display], set.modes[set.active] == .dwindle,
+                      trees[m.display]?.stackedBehind.contains(wid) == true else { continue }
+                if let f = focused, let fr = lastFrames[f], contains(fr, p) { continue }
+                hit = wid
+                break
+            }
+        }
+
+        // Fast zero-IPC exit when pointer remains inside the currently focused window.
+        if let hit, hit == focused { return }
+
+        // Empty-display hover (or leaving all managed windows):
+        if hit == nil {
+            guard displays.count > 1,
+                  let d = displays.first(where: { contains($0.visible, p) }),
+                  (focused != nil || focusedDisplay != d.id),
+                  desktopFocusedDisplay != d.id || focused != nil,
+                  !windows.values.contains(where: { $0.display == d.id && isShowing($0) }) else { return }
+            guard !menuTrackingActive else { return }
+            let top = topWindow(at: p)
+            if top.wid == nil, top.blocker == "nothing under the pointer" || top.blocker?.hasPrefix("Finder ") == true {
+                desktopFocusedDisplay = d.id
+                desktopFocusAt = now
+                suppressFollowUntil = max(suppressFollowUntil, now &+ 300_000_000)
+                focused = nil
+                focusedDisplay = d.id
+                updateBorder()
+                applyBorder()
+                refreshBar()
+                focusDesktop()   // move key window to Finder so typing can't reach the prior display's window
             }
             return
         }
-        if let r = mouseRejected, r.wid == hit, nowNS() - r.at < 150_000_000 { return }
-        // The guess comes from known frames; the WindowServer says what's really on top
-        // (another managed window, or a menu/popover/Dock that should keep focus put).
+
+        guard let hit, windows[hit] != nil else { return }
+        if let r = mouseRejected, r.wid == hit, now &- r.at < 150_000_000 { return }
+        // Only check menu-bar tracking once the pointer actually entered a DIFFERENT window.
+        guard !menuTrackingActive else { return }
         let top = topWindow(at: p)
         guard let target = top.wid, target != focused, let m = windows[target] else {
-            mouseRejected = (hit, nowNS())
-            if let blocker = top.blocker, blocker != lastBlocker || nowNS() - lastBlockerLogged > 2_000_000_000 {
+            mouseRejected = (hit, now)
+            if let blocker = top.blocker, blocker != lastBlocker || now &- lastBlockerLogged > 2_000_000_000 {
                 log("mouse focus blocked by \(blocker)")
                 lastBlocker = blocker
-                lastBlockerLogged = nowNS()
+                lastBlockerLogged = now
             }
             return
         }
-        focused = target
-        workers[m.pid]?.focus(target, raise: zoomed[m.display] != nil || tilesOverlap(m.display))
-        updateBorder()
+        // Route through unified `focus()` for parallel dual-pipe SetFront+AXMain, epoch cancellation,
+        // `expectedFrontPID` border lease, `Dwindle.activate`, and `borderUntrackedFocus` reset.
+        focus(target, glideBorder: true)
         applyBorder()
         log("mouse → focus \(target) \(workers[m.pid]?.name ?? "")")
     }
@@ -359,7 +399,7 @@ extension WindowManager {
     /// or move to an empty display, else snap back).
     func mouseUp(at p: CGPoint) {
         lastUserInputAt = nowNS()
-        if dragging.isEmpty { refreshBorderOrder() }      // the click may have reordered windows
+        if dragging.isEmpty && !NSApp.isActive { refreshBorderOrder() }      // the click may have reordered windows
         // The border fades back in once the drop is handled.
         let released = borderDragHold != nil
         if let held = borderDragHold, windows[held]?.floating == true,
@@ -380,13 +420,19 @@ extension WindowManager {
             }
             if let target = bestD, windows[held]?.display != target.id {
                 windows[held]?.display = target.id
+                if windows[held]?.workspace != WindowManager.scratchpad {
+                    windows[held]?.workspace = spaces[target.id]?.active ?? 0
+                }
+                focusedDisplay = target.id
                 syncCompositorSpaces()
+                updateWatched()
                 refreshBorderOrder()
                 stateChanged()
             }
         }
         borderDragHold = nil
         dragFollowed = false
+        BorderFollower.shared.clearDragNotified()
         defer { if released { updateBorder() } }
         // A drag that began and ended while its tile was still being placed wasn't taken for
         // one: once the tile has rested, its app is looked at again (a tile off its place is
@@ -433,10 +479,19 @@ extension WindowManager {
             var what: String
             let dw = b.width - tile.width, dh = b.height - tile.height
             if abs(dw) > 4 || abs(dh) > 4 {
-                // Resized by an edge: shift the nearest divider on each axis.
-                if let d = displays.first(where: { $0.id == m.display }), let tree = trees[m.display] {
-                    if abs(dw) > 4 { tree.resize(wid, by: dw, axis: .horizontal, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
-                    if abs(dh) > 4 { tree.resize(wid, by: dh, axis: .vertical, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
+                // Resized by an edge: shift the nearest divider on each axis (or masterRatio in master mode).
+                if let d = displays.first(where: { $0.id == m.display }), let set = spaces[m.display], let tree = trees[m.display] {
+                    if set.modes[set.active] == .master {
+                        if abs(dw) > 4 && tree.windowIDs.count > 1 {
+                            let grow = tree.windowIDs.first == wid ? dw : -dw
+                            set.masterRatio[set.active] = min(0.9, max(0.1, set.masterRatio[set.active] + grow / max(1, d.visible.width)))
+                            stateChanged()
+                        }
+                    } else {
+                        if abs(dw) > 4 { tree.resize(wid, by: dw, axis: .horizontal, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
+                        if abs(dh) > 4 { tree.resize(wid, by: dh, axis: .vertical, in: d.visible, gap: config.innerGap, outer: config.outerGap) }
+                        stateChanged()
+                    }
                 }
                 what = "resized \(wid) \(name(wid)) by \(Int(dw))×\(Int(dh)) px → split adjusted"
             } else if let target = lastFrames.first(where: {
@@ -473,18 +528,28 @@ extension WindowManager {
 
     /// True while any relevant connection (focused app, frontmost app, or Miter's own menu) tracks a menu.
     var menuTrackingActive: Bool {
-        if let fpid = focused.flatMap({ windows[$0]?.pid }), SkyLight.isMenuBarTracking(pid: fpid) { return true }
-        if activeAppPID != 0, SkyLight.isMenuBarTracking(pid: activeAppPID) { return true }
-        return SkyLight.isMenuBarTracking(pid: getpid())
+        let fpid = focused.flatMap { windows[$0]?.pid } ?? 0
+        if fpid != 0, SkyLight.isMenuBarTracking(pid: fpid) { return true }
+        if activeAppPID != 0, activeAppPID != fpid, SkyLight.isMenuBarTracking(pid: activeAppPID) { return true }
+        return SkyLight.isSelfMenuBarTracking()
     }
 
     /// Topmost window under `p` that could take a click, or what blocks it.
+    /// Fast path uses `SLSCopyWindowRoutingRecordsForScreenLocation` (~37 µs, click-through-aware)
+    /// before falling back to `CGWindowListCopyWindowInfo` (2–26 ms).
     func topWindow(at p: CGPoint) -> (wid: WindowID?, blocker: String?) {
+        let routed = SkyLight.hitTestWindowID(at: p)
+        if let r = routed, r != 0 {
+            if let sn = SettingsWindow.shared.windowNumber, Int(r) == sn {
+                return (nil, "Miter Settings window")
+            }
+            if let m = windows[r], isShowing(m) {
+                return (r, nil)
+            }
+        }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] else { return (nil, "no window list") }
         let cursorLevel = Int(CGWindowLevelForKey(.cursorWindow))
-        var routingChecked = false
-        var routingTarget: CGWindowID? = nil
         for w in list {
             guard let b = w[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: b as CFDictionary), rect.contains(p) else { continue }
@@ -500,19 +565,11 @@ extension WindowManager {
             let layer = w[kCGWindowLayer as String] as? Int ?? 0
             // The software cursor is a window too; it never takes clicks.
             if layer >= cursorLevel { continue }
-            // Full-screen non-layer-0 overlays (Notification Center, Screenshot UI, etc.): skip ONLY when
-            // WindowServer's hit-test routing sends hits at `p` to a DIFFERENT window (overlay doesn't
-            // receive mouse events here). If the overlay IS the routing target (interactive capture or
-            // banner), don't skip it -> it blocks focus-follows-mouse below. Fallback on API failure.
             if layer != 0,
                displays.contains(where: { rect.width >= $0.frame.width * 0.9 && rect.height >= $0.frame.height * 0.9 }) {
                 let widNum = w[kCGWindowNumber as String] as? WindowID
-                if !routingChecked {
-                    routingChecked = true
-                    routingTarget = SkyLight.hitTestWindowID(at: p)
-                }
-                if let routed = routingTarget, let widNum {
-                    if routed != 0 && routed != widNum { continue }   // another window receives hits -> skip overlay (routed == 0 means no window)
+                if let routed, let widNum {
+                    if routed != 0 && routed != widNum { continue }
                 } else if let owner = w[kCGWindowOwnerName as String] as? String,
                           WindowManager.screenWideOverlayOwners.contains(owner) {
                     continue
@@ -829,17 +886,26 @@ extension WindowManager {
     @discardableResult
     func switchWorkspace(_ d: CGDirectDisplayID, to i: Int, focus target: WindowID? = nil, backAndForth: Bool? = nil) -> String {
         guard let set = spaces[d] else { return "workspace: no display" }
+        let prevDisplay = focused.flatMap { windows[$0]?.display } ?? focusedDisplay
         focusedDisplay = d
         if let f = focused, windows[f]?.display == d, windows[f]?.workspace == set.active { set.lastFocused[set.active] = f }
-        guard let old = set.activate(i, backAndForth: backAndForth ?? config.backAndForth) else { return "workspace \(i + 1): already showing" }
+        guard let old = set.activate(i, backAndForth: backAndForth ?? config.backAndForth) else {
+            // If the user switched to an already-showing workspace on a DIFFERENT display, move keyboard
+            // focus there too so `focused` and `focusedDisplay` never split across monitors.
+            if prevDisplay != d {
+                _ = focusDisplayContent(d, prefer: target)
+            }
+            return "workspace \(i + 1): already showing"
+        }
         let new = set.active
         suppressFollowUntil = nowNS() + 400_000_000
         cancelBorderGlide()
         if zoomed[d] != nil { zoomed[d] = nil }
         if hidesInSpace, !usesWorkspaceSpaces {
-            let next = target ?? set.lastFocused[new].flatMap { windows[$0].map { $0.display == d && $0.workspace == new } == true ? $0 : nil }
-                ?? set.activeTree.windowIDs.first
-            if let next, spaceHidden.contains(next) { armSpaceRevealHold(for: next) } else { clearSpaceRevealHold() }
+            let hiddenIncoming = windows.filter {
+                $0.value.display == d && $0.value.workspace == new && spaceHidden.contains($0.key)
+            }.map(\.key)
+            if !hiddenIncoming.isEmpty { armSpaceRevealHold(for: hiddenIncoming) } else { clearSpaceRevealHold() }
         } else {
             clearSpaceRevealHold()
         }
@@ -1195,6 +1261,9 @@ extension WindowManager {
             if zoomed[m.display] == f { zoomed[m.display] = nil }
         }
         if follow {
+            if usesWorkspaceSpaces, !(floatingOnTop && m.floating), !clippedTiles.contains(f) {
+                SpaceHider.shared.assignToWorkspace([CGWindowID(f)], display: m.display, workspace: j, shown: false, borderSurface: border?.surface)
+            }
             switchWorkspace(m.display, to: j, focus: f, backAndForth: false)
         } else {
             releaseSwitchStages([m.display], why: "moveFocused")
@@ -1687,6 +1756,7 @@ extension WindowManager {
         }
         var expected = Set<WindowID>()
         var stale = 0
+        var restoredModeSpaces: [CGDirectDisplayID: Set<Int>] = [:]
         for (key, saved) in restored.layouts ?? [:] {
             guard let savedID = CGDirectDisplayID(key),
                   let id = resolveRestoredDisplay(savedID), let set = spaces[id] else { continue }
@@ -1697,6 +1767,7 @@ extension WindowManager {
                 set.trees[i].prune(keeping: keep)
                 set.modes[i] = w.mode
                 set.masterRatio[i] = w.masterRatio
+                restoredModeSpaces[id, default: []].insert(i)
                 expected.formUnion(set.trees[i].windowIDs)
             }
         }
@@ -1708,14 +1779,20 @@ extension WindowManager {
                 fullscreenHome[wid] = (d, h.workspace, h.spot, h.pid)
             }
         }
-        for set in spaces.values { applyWorkspaceLayouts(set) }
+        for (id, set) in spaces {
+            let restoredSet = restoredModeSpaces[id] ?? []
+            for (i, mode) in config.workspaceLayouts where i < set.count && !restoredSet.contains(i) {
+                set.modes[i] = mode
+            }
+        }
         if stale > 0 { log("ignored \(stale) saved tile(s) of processes no longer running") }
         guard !expected.isEmpty else { return }
         log("restored the layout of \(expected.count) window(s)")
         pruneRestored(expected, tries: 8)
     }
 
-    /// Drops restored tiles whose windows aren't on screen; rechecks the rest later.
+    /// Drops restored tiles whose windows no longer exist on the WindowServer; checks off-main
+    /// using `existingWindowIDs()` so off-workspace / slow-restoring windows survive until `restoreGrace`.
     func pruneRestored(_ expected: Set<WindowID>, tries: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4 * WindowManager.graceScale) { [weak self] in
             guard let self else { return }
@@ -1727,19 +1804,26 @@ extension WindowManager {
             if !behind.isEmpty { self.pruneRestored(behind, tries: tries) }
             let missing = unseen.subtracting(behind).filter { self.placeInTrees($0) != nil }
             guard !missing.isEmpty else { return }
-            let shown = WindowManager.onScreenWindowIDs()
-            let gone = tries > 1 ? missing.filter { !shown.contains($0) } : missing
-            for w in gone {
-                for set in self.spaces.values { for tree in set.trees where tree.contains(w) { tree.remove(w) } }
-                self.minSizes[w] = nil
+            WindowManager.listQueue.async { [weak self] in
+                let existing = WindowManager.existingWindowIDs()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let liveMissing = missing.filter { self.windows[$0] == nil && self.placeInTrees($0) != nil }
+                    guard !liveMissing.isEmpty else { return }
+                    let gone = tries > 1 ? liveMissing.filter { !existing.contains($0) } : liveMissing
+                    for w in gone {
+                        for set in self.spaces.values { for tree in set.trees where tree.contains(w) { tree.remove(w) } }
+                        self.minSizes[w] = nil
+                    }
+                    if !gone.isEmpty {
+                        self.log("dropped \(gone.count) window(s) from the restored layout (closed meanwhile)")
+                        self.layoutAll()
+                        self.stateChanged()
+                    }
+                    let waiting = liveMissing.subtracting(gone)
+                    if !waiting.isEmpty { self.pruneRestored(waiting, tries: tries - 1) }
+                }
             }
-            if !gone.isEmpty {
-                self.log("dropped \(gone.count) window(s) from the restored layout (closed meanwhile)")
-                self.layoutAll()
-                self.stateChanged()
-            }
-            let waiting = missing.subtracting(gone)
-            if !waiting.isEmpty { self.pruneRestored(waiting, tries: tries - 1) }
         }
     }
 
@@ -1791,6 +1875,7 @@ extension WindowManager {
 
     func focusDesktop() {
         _ = WindowManager.appSwitch.nextFocusEpoch()
+        clearExpectedFront()
         // Nothing to focus: activate Finder off-main so typing can't reach a parked/hidden window.
         var finderPid = cachedFinderPID
         if finderPid == 0 || (workers[finderPid] == nil && NSRunningApplication(processIdentifier: finderPid)?.isTerminated != false) {
@@ -1885,7 +1970,7 @@ extension WindowManager {
     }
 
     /// Brings every parked window back on screen, then exits.
-    func restoreAndExit() -> Never {
+    func restoreAndExit(exitCode: Int32 = 0) -> Never {
         displayLink.stop()
         releaseSwitchStages(why: "exit", dropping: Set(windows.keys))
         wsTransitions.removeAll()
@@ -1904,8 +1989,11 @@ extension WindowManager {
         border?.show(around: nil)
         for b in inactiveBorders.values { b.close() }
         inactiveBorders = [:]
-        let dimsToClose = Array(dimOverlays.values)
+        let dimsToClose = Array(dimOverlays.values) + dimPool
         dimOverlays = [:]
+        dimPool.removeAll()
+        for b in inactiveBorderPool { b.close() }
+        inactiveBorderPool.removeAll()
         if !dimsToClose.isEmpty {
             Workgroup.syncWorkloop(WindowManager.dimQueue) { for d in dimsToClose { d.close() } }
         }
@@ -1927,7 +2015,7 @@ extension WindowManager {
             let fallbackHome = displays.first.map { homeSpace($0.id) } ?? 1
             SpaceHider.shared.tearDown(returningTo: { w in
                 self.windows[WindowID(w)].map { self.homeSpace($0.display) } ?? fallbackHome
-            }, destroySpaces: false)
+            }, borderSurface: border?.surface, destroySpaces: false)
             let end = Date().addingTimeInterval(0.6)
             while Date() < end, !Set(WindowManager.onScreenWindows().keys).isSuperset(of: allPrivate) { usleep(10_000) }
         }
@@ -1951,6 +2039,6 @@ extension WindowManager {
         }
         let restored = group.wait(timeout: .now() + 1.5) == .success
         print(restored ? "restored all windows; bye" : "restored windows (some apps didn't answer in time); bye")
-        exit(0)
+        exit(exitCode)
     }
 }

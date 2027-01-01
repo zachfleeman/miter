@@ -2,6 +2,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <objc/message.h>
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -39,7 +40,8 @@
 
 static dispatch_queue_t gSBBridgeQ = nil;
 static dispatch_queue_t gSBCBQueue = nil;
-static void *gSBQueueKey = (void *)&gSBQueueKey;
+static _Atomic(miter_wg_t) gSBWorkgroup = NULL;
+static _Thread_local bool gSBOnBridgeThread = false;
 
 static Class gWmxpcCls = Nil, gBSConnCls = Nil, gSnapCls = Nil, gTxCls = Nil, gActCls = Nil, gInfoCls = Nil;
 static id gBSConn = nil;
@@ -49,6 +51,10 @@ static NSMutableSet<NSNumber *> *gRegisteredWids = nil;
 static os_unfair_lock gSBStateLock = OS_UNFAIR_LOCK_INIT;
 static _Atomic bool gSBInvalidated = false;
 static _Atomic uint64_t gSBConnGen = 0;
+
+void miter_space_bridge_set_workgroup(miter_wg_t wg) {
+    atomic_store_explicit(&gSBWorkgroup, wg, memory_order_release);
+}
 
 // Typed init-family declarations so ARC emits ObjCMessageExpr (+1 init convention) instead of
 // casted objc_msgSend C calls, which mis-balance ARC's temporary `alloc` release when `init` replaces/returns nil.
@@ -79,28 +85,66 @@ static void sb_invalidate_current_connection(void) {
 }
 
 typedef int (*SLSMainConnFn)(void);
+typedef int (*SLSNewConnFn)(int, int *);
 typedef CFArrayRef (*SLSCopySpacesForWindowsFn)(int, int, CFArrayRef);
 static SLSMainConnFn pSLSMainConn = NULL;
 static SLSCopySpacesForWindowsFn pSLSCopySpaces = NULL;
+static int gSBCid = 0;
+static mach_timebase_info_data_t gSBTimebase = {0, 0};
 
 static void sb_init_queues_once(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        gSBBridgeQ = dispatch_queue_create("miter.space-bridge", DISPATCH_QUEUE_SERIAL);
-        dispatch_queue_set_specific(gSBBridgeQ, gSBQueueKey, gSBQueueKey, NULL);
-        gSBCBQueue = dispatch_queue_create("miter.space-bridge.cb", DISPATCH_QUEUE_SERIAL);
+        mach_timebase_info(&gSBTimebase);
+        miter_wg_t wg = atomic_load_explicit(&gSBWorkgroup, memory_order_acquire);
+        if (wg) {
+            // Distinct P-core workloops so gSBBridgeQ semaphore waits never deadlock gSBCBQueue callbacks.
+            gSBBridgeQ = miter_wg_make_workloop("miter.space-bridge", wg);
+            gSBCBQueue = miter_wg_make_workloop("miter.space-bridge.cb", wg);
+        }
+        if (!gSBBridgeQ) {
+            dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+            gSBBridgeQ = dispatch_queue_create("miter.space-bridge", attr);
+        }
+        if (!gSBCBQueue) {
+            dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+            gSBCBQueue = dispatch_queue_create("miter.space-bridge.cb", attr);
+        }
         void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW);
         pSLSMainConn = (SLSMainConnFn)dlsym(sl, "SLSMainConnectionID");
         pSLSCopySpaces = (SLSCopySpacesForWindowsFn)dlsym(sl, "SLSCopySpacesForWindows");
+        SLSNewConnFn pSLSNewConn = (SLSNewConnFn)dlsym(sl, "SLSNewConnection");
+        if (pSLSNewConn) {
+            int c = 0;
+            if (pSLSNewConn(0, &c) == 0 && c != 0) gSBCid = c;
+        }
     });
+}
+
+static int sb_read_cid(void) {
+    sb_init_queues_once();
+    return gSBCid != 0 ? gSBCid : (pSLSMainConn ? pSLSMainConn() : 0);
+}
+
+static void sb_sleep_us(uint64_t usec) {
+    if (gSBTimebase.numer == 0 || gSBTimebase.denom == 0) {
+        usleep((useconds_t)usec);
+        return;
+    }
+    uint64_t ticks = (uint64_t)((__uint128_t)(usec * 1000ULL) * gSBTimebase.denom / gSBTimebase.numer);
+    mach_wait_until(mach_absolute_time() + ticks);
 }
 
 static void sb_run_on_bridge_sync(void (^work)(void)) {
     sb_init_queues_once();
-    if (dispatch_get_specific(gSBQueueKey)) {
+    if (gSBOnBridgeThread) {
         work();
     } else {
-        dispatch_sync(gSBBridgeQ, work);
+        dispatch_async_and_wait(gSBBridgeQ, ^{
+            gSBOnBridgeThread = true;
+            work();
+            gSBOnBridgeThread = false;
+        });
     }
 }
 
@@ -257,9 +301,8 @@ static bool sb_space_list_contains(int cid, CFArrayRef warr, CFTypeRef sidNum) {
     return found;
 }
 
-int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
-                       uint32_t mask, uint32_t confirmTimeoutMs) {
-    if (!wids || count == 0 || count > 512) return -20;
+int miter_space_assign_batch(const miter_space_op_t *ops, uint32_t count, uint32_t confirmTimeoutMs) {
+    if (!ops || count == 0 || count > 512) return -20;
     __block int result = -1;
     sb_run_on_bridge_sync(^{
         @try {
@@ -269,10 +312,13 @@ int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
             // Register keys once per connection generation for windows not yet registered.
             NSMutableArray *lifeActs = [NSMutableArray array];
             NSMutableArray *pendingWidNums = [NSMutableArray array];
+            NSMutableSet<NSNumber *> *seenLocal = [NSMutableSet set];
             for (uint32_t i = 0; i < count; i++) {
-                uint32_t wid = wids[i];
+                uint32_t wid = ops[i].wid;
                 if (wid == 0) continue;
                 NSNumber *wn = [NSNumber numberWithUnsignedInt:wid];
+                if ([seenLocal containsObject:wn]) continue;
+                [seenLocal addObject:wn];
                 os_unfair_lock_lock(&gSBStateLock);
                 BOOL seen = [gRegisteredWids containsObject:wn];
                 os_unfair_lock_unlock(&gSBStateLock);
@@ -284,10 +330,10 @@ int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
             if (lifeActs.count > 0) {
                 int lrc = sb_send_actions(lifeActs);
                 if (lrc != 0) {
-                    // Only -3 (thrown exception / broken proxy) invalidates. -4 is a 250 ms timeout on a live
-                    // connection (WindowManager.app slow after wake): keep it to avoid reconnect storms.
                     if (lrc == -3) sb_invalidate_current_connection();
-                    result = lrc; return;
+                    // Distinct codes (-13/-14/-15) tell callers NO assign was ever sent (safe to roll back & retry).
+                    result = lrc - 10;
+                    return;
                 }
                 os_unfair_lock_lock(&gSBStateLock);
                 if (gRegisteredWids) [gRegisteredWids addObjectsFromArray:pendingWidNums];
@@ -296,50 +342,80 @@ int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
 
             NSMutableArray *assignActs = [NSMutableArray array];
             for (uint32_t i = 0; i < count; i++) {
-                uint32_t wid = wids[i];
+                uint32_t wid = ops[i].wid;
                 if (wid == 0) continue;
-                [assignActs addObject:sb_build_assign_action(wid, targetSid, mask)];
+                [assignActs addObject:sb_build_assign_action(wid, ops[i].targetSid, ops[i].mask)];
             }
             if (assignActs.count == 0) { result = 0; return; }
             rc = sb_send_actions(assignActs);
             if (rc != 0) {
                 if (rc == -3) sb_invalidate_current_connection();
-                result = rc; return;
+                result = rc;
+                return;
             }
 
-            if (confirmTimeoutMs == 0 || targetSid == 0 || !pSLSCopySpaces || !pSLSMainConn) { result = 0; return; }
-            int cid = pSLSMainConn();
+            if (confirmTimeoutMs == 0 || !pSLSCopySpaces) { result = 0; return; }
+            uint32_t checkCount = 0;
+            for (uint32_t i = 0; i < count; i++) {
+                if (ops[i].wid != 0 && ops[i].targetSid != 0) checkCount++;
+            }
+            if (checkCount == 0) { result = 0; return; }
+            int cid = sb_read_cid();
             if (cid == 0) { result = 1; return; }
+
             uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)confirmTimeoutMs * 1000000ULL;
-            CFTypeRef sidNum = (CFTypeRef)CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &targetSid);
-            CFArrayRef *warrs = (CFArrayRef *)calloc(count, sizeof(CFArrayRef));
-            int resCode = -7;   // allocation failure -> clean non-membership error, no dereference
-            if (warrs && sidNum) {
-                for (uint32_t i = 0; i < count; i++) {
-                    int32_t w = (int32_t)wids[i];
-                    CFNumberRef wn = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
-                    if (wn) {
-                        warrs[i] = CFArrayCreate(kCFAllocatorDefault, (const void *[]){wn}, 1, &kCFTypeArrayCallBacks);
-                        CFRelease(wn);
-                    }
-                }
-                resCode = 1;
-                for (;;) {
-                    BOOL allIn = YES;
+            CFArrayRef stackWarrs[16] = {0};
+            CFTypeRef stackSids[16] = {0};
+            bool stackDone[16] = {0};
+            bool useHeap = count > 16;
+            CFArrayRef *warrs = useHeap ? (CFArrayRef *)calloc(count, sizeof(CFArrayRef)) : stackWarrs;
+            CFTypeRef *sids = useHeap ? (CFTypeRef *)calloc(count, sizeof(CFTypeRef)) : stackSids;
+            bool *done = useHeap ? (bool *)calloc(count, sizeof(bool)) : stackDone;
+            int resCode = -7;   // post-send confirmation failure (alloc or exception after assign acked)
+            // Inner catch ensures post-send exceptions return -7 (never rolled back) while outer -6
+            // stays strictly pre-send. @finally frees buffers on both paths.
+            @try {
+                if (warrs && sids && done) {
                     for (uint32_t i = 0; i < count; i++) {
-                        if (wids[i] == 0) continue;
-                        if (!warrs[i] || !sb_space_list_contains(cid, warrs[i], sidNum)) { allIn = NO; break; }
+                        if (ops[i].wid == 0 || ops[i].targetSid == 0) { done[i] = true; continue; }
+                        int32_t w = (int32_t)ops[i].wid;
+                        int64_t ts = (int64_t)ops[i].targetSid;
+                        CFNumberRef wn = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
+                        if (wn) {
+                            warrs[i] = CFArrayCreate(kCFAllocatorDefault, (const void *[]){wn}, 1, &kCFTypeArrayCallBacks);
+                            CFRelease(wn);
+                        }
+                        sids[i] = (CFTypeRef)CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &ts);
                     }
-                    if (allIn) { resCode = 0; break; }
-                    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) { resCode = 1; break; }
-                    usleep(1000);
+                    resCode = 1;
+                    for (;;) {
+                        BOOL allIn = YES;
+                        for (uint32_t i = 0; i < count; i++) {
+                            if (done[i]) continue;
+                            if (warrs[i] && sids[i] && sb_space_list_contains(cid, warrs[i], sids[i])) {
+                                done[i] = true;
+                            } else {
+                                allIn = NO;
+                            }
+                        }
+                        if (allIn) { resCode = 0; break; }
+                        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) { resCode = 1; break; }
+                        sb_sleep_us(250);
+                    }
                 }
+            } @catch (__unused NSException *e) {
+                resCode = -7;
+            } @finally {
+                if (warrs) {
+                    for (uint32_t i = 0; i < count; i++) if (warrs[i]) CFRelease(warrs[i]);
+                    if (useHeap) free(warrs);
+                }
+                if (sids) {
+                    for (uint32_t i = 0; i < count; i++) if (sids[i]) CFRelease(sids[i]);
+                    if (useHeap) free(sids);
+                }
+                if (done && useHeap) free(done);
             }
-            if (warrs) {
-                for (uint32_t i = 0; i < count; i++) if (warrs[i]) CFRelease(warrs[i]);
-                free(warrs);
-            }
-            if (sidNum) CFRelease(sidNum);
             result = resCode;
             return;
         } @catch (__unused NSException *e) {
@@ -347,6 +423,81 @@ int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
         }
     });
     return result;
+}
+
+int miter_space_assign(const uint32_t *wids, uint32_t count, uint64_t targetSid,
+                       uint32_t mask, uint32_t confirmTimeoutMs) {
+    if (!wids || count == 0 || count > 512) return -20;
+    miter_space_op_t stackOps[32];
+    miter_space_op_t *ops = count <= 32 ? stackOps : (miter_space_op_t *)malloc(count * sizeof(miter_space_op_t));
+    if (!ops) return -20;
+    for (uint32_t i = 0; i < count; i++) {
+        ops[i].wid = wids[i];
+        ops[i].targetSid = targetSid;
+        ops[i].mask = mask;
+    }
+    int rc = miter_space_assign_batch(ops, count, confirmTimeoutMs);
+    if (ops != stackOps) free(ops);
+    return rc;
+}
+
+void miter_space_bridge_preregister(const uint32_t *wids, uint32_t count) {
+    if (!wids || count == 0 || count > 512) return;
+    NSMutableArray<NSNumber *> *copy = [NSMutableArray arrayWithCapacity:count];
+    for (uint32_t i = 0; i < count; i++) {
+        if (wids[i] != 0) [copy addObject:[NSNumber numberWithUnsignedInt:wids[i]]];
+    }
+    if (copy.count == 0) return;
+    sb_init_queues_once();
+    dispatch_async(gSBBridgeQ, ^{
+        @try {
+            if (sb_setup_locked() != 0) return;
+            NSMutableArray *lifeActs = [NSMutableArray array];
+            NSMutableArray<NSNumber *> *pending = [NSMutableArray array];
+            NSMutableSet<NSNumber *> *seenLocal = [NSMutableSet set];
+            for (NSNumber *wn in copy) {
+                if ([seenLocal containsObject:wn]) continue;
+                [seenLocal addObject:wn];
+                os_unfair_lock_lock(&gSBStateLock);
+                BOOL seen = [gRegisteredWids containsObject:wn];
+                os_unfair_lock_unlock(&gSBStateLock);
+                if (!seen) {
+                    [lifeActs addObject:sb_build_life_action(wn.unsignedIntValue)];
+                    [pending addObject:wn];
+                }
+            }
+            if (lifeActs.count == 0) return;
+            int lrc = sb_send_actions(lifeActs);
+            if (lrc == 0) {
+                os_unfair_lock_lock(&gSBStateLock);
+                if (gRegisteredWids) [gRegisteredWids addObjectsFromArray:pending];
+                os_unfair_lock_unlock(&gSBStateLock);
+            } else if (lrc == -3) {
+                sb_invalidate_current_connection();
+            }
+        } @catch (__unused NSException *e) {}
+    });
+}
+
+bool miter_space_window_in_space(uint32_t wid, uint64_t sid) {
+    if (wid == 0 || sid == 0 || !pSLSCopySpaces) return false;
+    int cid = sb_read_cid();
+    if (cid == 0) return false;
+    int32_t w = (int32_t)wid;
+    int64_t s = (int64_t)sid;
+    CFNumberRef wn = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
+    CFNumberRef sn = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &s);
+    bool found = false;
+    if (wn && sn) {
+        CFArrayRef warr = CFArrayCreate(kCFAllocatorDefault, (const void *[]){wn}, 1, &kCFTypeArrayCallBacks);
+        if (warr) {
+            found = sb_space_list_contains(cid, warr, (CFTypeRef)sn);
+            CFRelease(warr);
+        }
+    }
+    if (wn) CFRelease(wn);
+    if (sn) CFRelease(sn);
+    return found;
 }
 
 void miter_space_bridge_forget(uint32_t wid) {

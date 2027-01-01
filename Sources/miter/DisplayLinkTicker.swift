@@ -2,18 +2,26 @@ import AppKit
 import QuartzCore
 import LayoutCore
 
+enum FastTrackMode: Sendable {
+    case ax
+    case gpuTranslate(sid: UInt64, orig: Rect, epoch: UInt64)
+}
+
 /// Immutable per-window snapshot stepped directly on the Real-Time (`THREAD_TIME_CONSTRAINT_POLICY`)
-/// pacing thread for pure `moveOnly` animations — zero `@MainActor` wakeup on intermediate frames!
+/// pacing thread for pure `moveOnly` AX and `.gpuTranslate` animations — zero `@MainActor` wakeup
+/// on intermediate frames!
 struct FastMoveTrack: @unchecked Sendable {
     let wid: WindowID
     let pid: pid_t
     let worker: AppWorker
+    let mode: FastTrackMode
     let from: Rect
     let to: Rect
     let startNS: UInt64
     var lastStepNS: UInt64
     var shown: Rect
     var spring: SpringRect?
+    var axSteps: Int = 0
 }
 
 struct FastMoveConfig: Sendable {
@@ -29,6 +37,8 @@ struct FastMoveSyncState: Sendable {
     let spring: SpringRect?
     let lastStepNS: UInt64
     var landed: Bool = false
+    var alreadySubmitted: Bool = false
+    var axSteps: Int = 0
 }
 
 /// Real-Time (`THREAD_TIME_CONSTRAINT_POLICY` + `mach_wait_until`) display-synced animation clock.
@@ -55,6 +65,72 @@ final class DisplayLinkTicker: NSObject {
         }
     }
 
+    /// Background-thread `CADisplayLink` keepalive for `> 60 Hz` displays when `RTPacer` drives
+    /// ticks, eliminating 120–240 Hz idle `.main` wakeups while keeping VRR refresh rate promoted.
+    private final class VRRKeepalive: NSObject, @unchecked Sendable {
+        static let shared = VRRKeepalive()
+        private let lock = NSLock()
+        private var runLoop: CFRunLoop?
+        private var activeLink: AnyObject?
+
+        private func ensureRunLoop() -> CFRunLoop? {
+            lock.lock()
+            if let rl = runLoop { lock.unlock(); return rl }
+            lock.unlock()
+            let ready = DispatchSemaphore(value: 0)
+            let t = Thread { [self] in
+                let rl = CFRunLoopGetCurrent()
+                lock.lock()
+                runLoop = rl
+                lock.unlock()
+                // Keep the runloop alive with an empty source until stopped.
+                var ctx = CFRunLoopSourceContext()
+                if let src = CFRunLoopSourceCreate(nil, 0, &ctx) {
+                    CFRunLoopAddSource(rl, src, .defaultMode)
+                }
+                ready.signal()
+                CFRunLoopRun()
+            }
+            t.name = "miter.vrr-keepalive"
+            t.qualityOfService = .utility
+            t.start()
+            _ = ready.wait(timeout: .now() + 0.5)
+            lock.lock(); defer { lock.unlock() }
+            return runLoop
+        }
+
+        @available(macOS 14.0, *)
+        @objc private func noop(_ dl: CADisplayLink) {}
+
+        @available(macOS 14.0, *)
+        func attach(screen: NSScreen, range: CAFrameRateRange) {
+            guard let rl = ensureRunLoop() else { return }
+            let dl = screen.displayLink(target: self, selector: #selector(noop(_:)))
+            dl.preferredFrameRateRange = range
+            nonisolated(unsafe) let link = dl
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [self] in
+                if let old = activeLink as? CADisplayLink { old.invalidate() }
+                activeLink = link
+                link.add(to: .current, forMode: .common)
+            }
+            CFRunLoopWakeUp(rl)
+        }
+
+        func detach() {
+            lock.lock()
+            let rl = runLoop
+            lock.unlock()
+            guard let rl else { return }
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [self] in
+                if #available(macOS 14.0, *), let old = activeLink as? CADisplayLink {
+                    old.invalidate()
+                }
+                activeLink = nil
+            }
+            CFRunLoopWakeUp(rl)
+        }
+    }
+
     /// Persistent off-main Real-Time pacing engine shared by `DisplayLinkTicker`.
     private final class RTPacer: @unchecked Sendable {
         private let cond = NSCondition()
@@ -62,14 +138,15 @@ final class DisplayLinkTicker: NSObject {
         private var running = false
         private var gen: UInt64 = 0
         private var fastGen: UInt64 = 0
+        private var landSeq: UInt64 = 0
         private var awaitingFastLand = false
-        private var pendingFastSnap: [FastMoveSyncState] = []
+        private var pendingLanded: [(seq: UInt64, items: [FastMoveSyncState])] = []
         private var displayID: CGDirectDisplayID = 0
         private var lastPresentNS: UInt64 = 0
         private var fastTracks: [FastMoveTrack] = []
         private var fastConfig: FastMoveConfig?
         private var onMainTick: (@Sendable (_ presentNS: UInt64, _ dt: Double, _ gen: UInt64, _ fastGen: UInt64) -> Void)?
-        private var onFastLanded: (@Sendable (_ presentNS: UInt64, _ synced: [FastMoveSyncState], _ gen: UInt64, _ fastGen: UInt64) -> Void)?
+        private var onFastLanded: (@Sendable (_ presentNS: UInt64, _ synced: [FastMoveSyncState], _ gen: UInt64, _ fastGen: UInt64, _ seq: UInt64, _ allDone: Bool) -> Void)?
         private var onTimingUnavailable: (@Sendable (_ synced: [FastMoveSyncState], _ gen: UInt64, _ fastGen: UInt64) -> Void)?
 
         private func ensureThreadLocked() {
@@ -88,7 +165,7 @@ final class DisplayLinkTicker: NSObject {
 
         func start(displayID: CGDirectDisplayID, initialPresentNS: UInt64,
                    onMainTick: @escaping @Sendable (UInt64, Double, UInt64, UInt64) -> Void,
-                   onFastLanded: @escaping @Sendable (UInt64, [FastMoveSyncState], UInt64, UInt64) -> Void,
+                   onFastLanded: @escaping @Sendable (UInt64, [FastMoveSyncState], UInt64, UInt64, UInt64, Bool) -> Void,
                    onTimingUnavailable: @escaping @Sendable ([FastMoveSyncState], UInt64, UInt64) -> Void) -> (UInt64, UInt64) {
             cond.lock()
             ensureThreadLocked()
@@ -100,7 +177,7 @@ final class DisplayLinkTicker: NSObject {
             self.lastPresentNS = initialPresentNS
             self.running = true
             self.awaitingFastLand = false
-            self.pendingFastSnap = []
+            self.pendingLanded = []
             self.fastTracks = []
             self.fastConfig = nil
             self.onMainTick = onMainTick
@@ -124,34 +201,43 @@ final class DisplayLinkTicker: NSObject {
             self.fastTracks = tracks
             self.fastConfig = config
             self.awaitingFastLand = false
-            self.pendingFastSnap = []
+            self.pendingLanded = []
             cond.signal()
             cond.unlock()
             return fg
+        }
+
+        private func drainSnapshotLocked() -> [FastMoveSyncState] {
+            var out: [FastMoveSyncState] = []
+            for batch in pendingLanded { out.append(contentsOf: batch.items) }
+            for tr in fastTracks {
+                out.append(FastMoveSyncState(wid: tr.wid, shown: tr.shown, spring: tr.spring, lastStepNS: tr.lastStepNS))
+            }
+            return out
         }
 
         func takeFastTracks() -> (synced: [FastMoveSyncState], fastGen: UInt64) {
             cond.lock()
             fastGen &+= 1
             let fg = fastGen
-            let snap: [FastMoveSyncState] = !fastTracks.isEmpty
-                ? fastTracks.map { FastMoveSyncState(wid: $0.wid, shown: $0.shown, spring: $0.spring, lastStepNS: $0.lastStepNS) }
-                : pendingFastSnap
+            let snap = drainSnapshotLocked()
             fastTracks = []
             fastConfig = nil
             awaitingFastLand = false
-            pendingFastSnap = []
+            pendingLanded = []
             cond.signal()
             cond.unlock()
             return (snap, fg)
         }
 
-        func ackFastLanded(_ fg: UInt64) {
+        func ackFastLanded(_ fg: UInt64, seq: UInt64) {
             cond.lock()
-            if fastGen == fg && awaitingFastLand {
-                awaitingFastLand = false
-                pendingFastSnap = []
-                cond.signal()
+            if fastGen == fg {
+                pendingLanded.removeAll { $0.seq <= seq }
+                if awaitingFastLand && fastTracks.isEmpty && pendingLanded.isEmpty {
+                    awaitingFastLand = false
+                    cond.signal()
+                }
             }
             cond.unlock()
         }
@@ -162,7 +248,7 @@ final class DisplayLinkTicker: NSObject {
             gen &+= 1
             fastGen &+= 1
             awaitingFastLand = false
-            pendingFastSnap = []
+            pendingLanded = []
             fastTracks = []
             fastConfig = nil
             cond.signal()
@@ -182,16 +268,17 @@ final class DisplayLinkTicker: NSObject {
                     cond.lock()
                     let ok = running && gen == myGen
                     let cb = ok ? onTimingUnavailable : nil
-                    let snap: [FastMoveSyncState] = !fastTracks.isEmpty
-                        ? fastTracks.map { FastMoveSyncState(wid: $0.wid, shown: $0.shown, spring: $0.spring, lastStepNS: $0.lastStepNS) }
-                        : pendingFastSnap
+                    let snap = drainSnapshotLocked()
                     let fg = fastGen
                     if ok {
                         running = false
                         fastTracks = []
                         fastConfig = nil
                         awaitingFastLand = false
-                        pendingFastSnap = snap   // keep snapshot available if `takeFastTracks()` races
+                        if !snap.isEmpty {
+                            landSeq &+= 1
+                            pendingLanded = [(landSeq, snap)]   // keep snapshot available if `takeFastTracks()` races
+                        }
                     }
                     cond.unlock()
                     cb?(snap, myGen, fg)
@@ -235,16 +322,18 @@ final class DisplayLinkTicker: NSObject {
                 Workgroup.shared.beginBurst(deadlineMs: max(2.0, intervalMs * 0.5), tailMs: intervalMs + 5.0)
 
                 if !fastTracks.isEmpty, let cfg = fastConfig {
-                    // Step EVERY track to completion on this tick (never break on first landing:
-                    // later tracks would skip their final RT step and main would rewind to `preSnap`).
-                    var stepped = fastTracks
-                    var anyLanded = false
-                    var landedIDs = Set<WindowID>()
-                    var byWorker: [pid_t: (AppWorker, [(WindowID, Rect)])] = [:]
+                    var remaining: [FastMoveTrack] = []
+                    remaining.reserveCapacity(fastTracks.count)
+                    var landedSync: [FastMoveSyncState] = []
+                    var movingAX: [pid_t: (AppWorker, [(WindowID, Rect)])] = [:]
+                    var landedAX: [pid_t: (AppWorker, [(WindowID, Rect)])] = [:]
+                    var gpuSteps: [(wid: UInt32, sid: UInt64, epoch: UInt64, dx: CGFloat, dy: CGFloat)] = []
 
-                    for i in stepped.indices {
-                        var tr = stepped[i]
-                        guard present > tr.lastStepNS &+ 1_000_000 else { continue }
+                    for var tr in fastTracks {
+                        guard present > tr.lastStepNS &+ 1_000_000 else {
+                            remaining.append(tr)
+                            continue
+                        }
                         let stepDt = min(0.05, Double(present &- tr.lastStepNS) / 1e9)
                         tr.lastStepNS = present
                         let done: Bool
@@ -262,65 +351,101 @@ final class DisplayLinkTicker: NSObject {
                             done = p >= 1.0 || near
                             cur = done ? tr.to : eased
                         }
-                        let toSubmit: Rect?
-                        if done {
-                            anyLanded = true
-                            landedIDs.insert(tr.wid)
-                            tr.shown = tr.to
-                            toSubmit = tr.to
-                        } else if !cfg.overshooting {
-                            let q = Rect.quantizeMoveOnly(raw: cur, shown: tr.shown, target: tr.to)
-                            if q.done {
-                                anyLanded = true
-                                landedIDs.insert(tr.wid)
+
+                        switch tr.mode {
+                        case .gpuTranslate(let sid, let orig, let epoch):
+                            if done {
+                                tr.shown = tr.to
+                                gpuSteps.append((CGWindowID(tr.wid), sid, epoch,
+                                                 CGFloat(tr.to.x - orig.x), CGFloat(tr.to.y - orig.y)))
+                                SpaceHider.armTransformLandingDirect(CGWindowID(tr.wid), sid: sid, epoch: epoch,
+                                                                     from: orig.cg, target: tr.to.cg)
+                                var entry = landedAX[tr.pid] ?? (tr.worker, [])
+                                entry.1.append((tr.wid, tr.to))
+                                landedAX[tr.pid] = entry
+                                tr.axSteps += 1
+                                landedSync.append(FastMoveSyncState(wid: tr.wid, shown: tr.to, spring: tr.spring,
+                                                                    lastStepNS: tr.lastStepNS, landed: true,
+                                                                    alreadySubmitted: true, axSteps: tr.axSteps))
+                            } else {
+                                tr.shown = cur
+                                gpuSteps.append((CGWindowID(tr.wid), sid, epoch,
+                                                 CGFloat(cur.x - orig.x), CGFloat(cur.y - orig.y)))
+                                remaining.append(tr)
+                            }
+                        case .ax:
+                            var didLand = done
+                            var toSubmit: Rect? = nil
+                            if didLand {
                                 tr.shown = tr.to
                                 toSubmit = tr.to
-                            } else if q.rect != tr.shown {
-                                tr.shown = q.rect
-                                toSubmit = q.rect
+                            } else if !cfg.overshooting {
+                                let q = Rect.quantizeMoveOnly(raw: cur, shown: tr.shown, target: tr.to)
+                                if q.done {
+                                    didLand = true
+                                    tr.shown = tr.to
+                                    toSubmit = tr.to
+                                } else if q.rect != tr.shown {
+                                    tr.shown = q.rect
+                                    toSubmit = q.rect
+                                }
                             } else {
-                                toSubmit = nil
+                                let r = cur.rounded
+                                if r != tr.shown {
+                                    tr.shown = r
+                                    toSubmit = r
+                                }
                             }
-                        } else {
-                            let r = cur.rounded
-                            if r != tr.shown {
-                                tr.shown = r
-                                toSubmit = r
+                            if didLand {
+                                var entry = landedAX[tr.pid] ?? (tr.worker, [])
+                                entry.1.append((tr.wid, tr.to))
+                                landedAX[tr.pid] = entry
+                                tr.axSteps += 1
+                                landedSync.append(FastMoveSyncState(wid: tr.wid, shown: tr.to, spring: tr.spring,
+                                                                    lastStepNS: tr.lastStepNS, landed: true,
+                                                                    alreadySubmitted: true, axSteps: tr.axSteps))
                             } else {
-                                toSubmit = nil
+                                if let r = toSubmit {
+                                    var entry = movingAX[tr.pid] ?? (tr.worker, [])
+                                    entry.1.append((tr.wid, r))
+                                    movingAX[tr.pid] = entry
+                                    tr.axSteps += 1
+                                }
+                                remaining.append(tr)
                             }
                         }
-                        // Landed tracks are submitted once as `final: true` by `onFastLandedSync` on main.
-                        if let r = toSubmit, !landedIDs.contains(tr.wid) {
-                            var entry = byWorker[tr.pid] ?? (tr.worker, [])
-                            entry.1.append((tr.wid, r))
-                            byWorker[tr.pid] = entry
-                        }
-                        stepped[i] = tr
                     }
 
-                    let postSnap = stepped.map {
-                        FastMoveSyncState(wid: $0.wid, shown: $0.shown, spring: $0.spring, lastStepNS: $0.lastStepNS,
-                                          landed: landedIDs.contains($0.wid))
+                    // Commit all GPU Space translations in ONE SLSTransaction, and submit AX frames
+                    // (including direct `final: true` landings!) while holding `cond` so a racing
+                    // `takeFastTracks()` + park on `@MainActor` can never be overwritten.
+                    if !gpuSteps.isEmpty {
+                        SpaceHider.stepTranslationsDirect(gpuSteps)
                     }
-                    // Submit while still holding `cond` so a racing `takeFastTracks()` + park
-                    // on `@MainActor` can never be overwritten by this step.
-                    for (_, (worker, batch)) in byWorker {
+                    for (_, (worker, batch)) in movingAX {
                         worker.submit(batch, final: false, moveOnly: true)
                     }
-                    if anyLanded {
-                        fastTracks = []
-                        fastConfig = nil
-                        awaitingFastLand = true
-                        pendingFastSnap = postSnap
+                    for (_, (worker, batch)) in landedAX {
+                        worker.submit(batch, final: true, moveOnly: true)
+                    }
+
+                    lastPresentNS = present
+                    if !landedSync.isEmpty {
+                        fastTracks = remaining
+                        let allDone = remaining.isEmpty
+                        if allDone {
+                            fastConfig = nil
+                            awaitingFastLand = true
+                        }
+                        landSeq &+= 1
+                        let seq = landSeq
+                        pendingLanded.append((seq, landedSync))
                         let fg = fastGen
-                        lastPresentNS = present
                         let landCB = onFastLanded
                         cond.unlock()
-                        landCB?(present, postSnap, myGen, fg)
+                        landCB?(present, landedSync, myGen, fg, seq, allDone)
                     } else {
-                        fastTracks = stepped
-                        lastPresentNS = present
+                        fastTracks = remaining
                         cond.unlock()
                     }
                     continue
@@ -353,6 +478,7 @@ final class DisplayLinkTicker: NSObject {
     private static var fpsCache: [CGDirectDisplayID: Float] = [:]
 
     var isRunning: Bool { linkObj != nil || usesRTTiming || fallbackTimer != nil }
+    var hasActiveFastTracks: Bool { hasFastTracks }
 
     static func invalidateScreenCache() {
         fpsCache.removeAll()
@@ -430,23 +556,18 @@ final class DisplayLinkTicker: NSObject {
         // Bind to the live screen actually resolved (an unplugged `resolvedID` must not stick).
         boundDisplayID = (targetScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? resolvedID
 
-        // Attach `CADisplayLink` so ProMotion promotes cleanly to native Hz while animating.
-        if #available(macOS 14.0, *), let screen = targetScreen {
-            let p = Proxy(self)
-            let dl = screen.displayLink(target: p, selector: #selector(Proxy.tick(_:)))
-            dl.preferredFrameRateRange = DisplayLinkTicker.frameRateRange(for: boundDisplayID)
-            dl.add(to: .main, forMode: .common)
-            proxy = p
-            linkObj = dl
-            boundMaxFPS = Double(max(60, screen.maximumFramesPerSecond))
-        }
-
         // Prefer our dedicated Real-Time (`THREAD_TIME_CONSTRAINT_POLICY` + `mach_wait_until`) pacer
         // anchored to `SLSDisplayGetRefreshTiming`: 4–6 µs wakeup jitter, zero GCD leeway, zero
-        // `@MainActor` hop on intermediate `moveOnly` animation frames.
+        // `@MainActor` hop on intermediate `moveOnly`/GPU animation frames.
         if let did = boundDisplayID, SkyLight.refreshTiming(did) != nil {
             usesRTTiming = true
             hasFastTracks = false
+            boundMaxFPS = Double(max(60, targetScreen?.maximumFramesPerSecond ?? 60))
+            // On variable-refresh displays (> 60 Hz), attach a lightweight off-main `CADisplayLink`
+            // solely to keep native refresh rate promoted without 120–240 Hz `.main` wakeups.
+            if #available(macOS 14.0, *), let screen = targetScreen, screen.maximumFramesPerSecond > 60 {
+                VRRKeepalive.shared.attach(screen: screen, range: DisplayLinkTicker.frameRateRange(for: boundDisplayID))
+            }
             let (g0, fg0) = rtPacer.start(
                 displayID: did,
                 initialPresentNS: lastPresentNS,
@@ -460,17 +581,16 @@ final class DisplayLinkTicker: NSObject {
                         }
                     }
                 },
-                onFastLanded: { [weak self] presentNS, synced, g, fg in
+                onFastLanded: { [weak self] presentNS, synced, g, fg, seq, allDone in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self, self.isRunning, self.usesRTTiming,
                                   self.rtGen == g, self.fastGen == fg else { return }
-                            self.hasFastTracks = false
+                            if allDone { self.hasFastTracks = false }
                             self.lastPresentNS = presentNS
                             self.onFastLandedSync?(presentNS, synced)
-                            // If `@MainActor` kept running without installing new fast tracks, unblock RT loop.
                             if self.isRunning, self.usesRTTiming, self.rtGen == g, self.fastGen == fg {
-                                self.rtPacer.ackFastLanded(fg)
+                                self.rtPacer.ackFastLanded(fg, seq: seq)
                             }
                         }
                     }
@@ -482,9 +602,19 @@ final class DisplayLinkTicker: NSObject {
                             let wasRunning = self.isRunning
                             self.usesRTTiming = false
                             self.hasFastTracks = false
+                            VRRKeepalive.shared.detach()
                             if !synced.isEmpty, self.fastGen == fg { self.onTimingFallbackSync?(synced) }
-                            if self.linkObj == nil, wasRunning {
-                                self.startFallbackTimer()
+                            if self.linkObj == nil, wasRunning, self.callback != nil {
+                                if #available(macOS 14.0, *), let scr = DisplayLinkTicker.screen(for: self.boundDisplayID) {
+                                    let p = Proxy(self)
+                                    let dl = scr.displayLink(target: p, selector: #selector(Proxy.tick(_:)))
+                                    dl.preferredFrameRateRange = DisplayLinkTicker.frameRateRange(for: self.boundDisplayID)
+                                    dl.add(to: .main, forMode: .common)
+                                    self.proxy = p
+                                    self.linkObj = dl
+                                } else {
+                                    self.startFallbackTimer()
+                                }
                             }
                         }
                     }
@@ -492,11 +622,18 @@ final class DisplayLinkTicker: NSObject {
             )
             rtGen = g0
             fastGen = fg0
-        } else if linkObj == nil {
+        } else if #available(macOS 14.0, *), let screen = targetScreen {
             usesRTTiming = false
-            startFallbackTimer()
+            let p = Proxy(self)
+            let dl = screen.displayLink(target: p, selector: #selector(Proxy.tick(_:)))
+            dl.preferredFrameRateRange = DisplayLinkTicker.frameRateRange(for: boundDisplayID)
+            dl.add(to: .main, forMode: .common)
+            proxy = p
+            linkObj = dl
+            boundMaxFPS = Double(max(60, screen.maximumFramesPerSecond))
         } else {
             usesRTTiming = false
+            startFallbackTimer()
         }
     }
 
@@ -526,6 +663,7 @@ final class DisplayLinkTicker: NSObject {
             rtPacer.stop()
             usesRTTiming = false
         }
+        VRRKeepalive.shared.detach()
         rtGen &+= 1
         fastGen &+= 1
         hasFastTracks = false

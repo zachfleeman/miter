@@ -6,6 +6,7 @@ import LayoutCore
 struct SavedState: Codable, Sendable {
     struct Place: Codable, Sendable { var display: UInt32; var workspace: Int; var pid: Int32; var floating: Bool? = nil }
     var boot: Int = SavedState.currentBoot
+    var bootUUID: String? = SavedState.currentBootUUID
     var windows: [String: Place] = [:]
     var active: [String: Int] = [:]          // display id → active workspace
     /// Display id → persistent display UUID at save time (remaps across port swaps / re-enumeration).
@@ -40,18 +41,46 @@ struct SavedState: Codable, Sendable {
         return tv.tv_sec
     }()
 
+    /// Stable across NTP wall-clock adjustments (`kern.boottime` shifts when wall clock steps).
+    static let currentBootUUID: String? = {
+        var size = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return nil }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &buf, &size, nil, 0) == 0 else { return nil }
+        let bytes = buf.prefix { $0 != 0 }.map(UInt8.init(bitPattern:))
+        let s = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }()
+
+    nonisolated(unsafe) static var lastDecodeError: String?
+
     static var path: String {
         NSString(string: "~/Library/Application Support/miter/state.json").expandingTildeInPath
     }
 
     /// The saved state; only the apps' minimums if it's from another boot, empty if unreadable.
     static func load() -> SavedState {
-        guard let data = FileManager.default.contents(atPath: path),
-              let s = try? JSONDecoder().decode(SavedState.self, from: data) else { return SavedState() }
-        if s.boot == currentBoot { return s }
-        var fresh = SavedState()
-        fresh.appMinSizes = s.appMinSizes
-        return fresh
+        guard let data = FileManager.default.contents(atPath: path) else {
+            lastDecodeError = nil
+            return SavedState()
+        }
+        do {
+            let s = try JSONDecoder().decode(SavedState.self, from: data)
+            lastDecodeError = nil
+            let sameBoot: Bool
+            if let savedUUID = s.bootUUID, let curUUID = currentBootUUID {
+                sameBoot = savedUUID == curUUID
+            } else {
+                sameBoot = s.boot == currentBoot
+            }
+            if sameBoot { return s }
+            var fresh = SavedState()
+            fresh.appMinSizes = s.appMinSizes
+            return fresh
+        } catch {
+            lastDecodeError = error.localizedDescription
+            return SavedState()
+        }
     }
 
     func save() {

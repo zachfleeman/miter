@@ -84,8 +84,10 @@ enum SkyLight {
     /// Reads a window's size limits (`NSWindow` min/max) and resolved corner radius in a single
     /// `SLSWindowQueryWindows` iterator (~0.24 ms total; call off-main).
     static func windowMetadata(_ wid: CGWindowID) -> (min: CGSize?, max: CGSize?, corner: CGFloat?)? {
-        guard let query, let copyWindows, let advance,
-              let q = query(cid, [wid] as CFArray, 0)?.takeRetainedValue(),
+        os_unfair_lock_lock(&queryCidLock)
+        defer { os_unfair_lock_unlock(&queryCidLock) }
+        guard let query, let copyWindows, let advance, queryCid != 0,
+              let q = query(queryCid, [wid] as CFArray, 0)?.takeRetainedValue(),
               let it = copyWindows(q)?.takeRetainedValue(), advance(it) else { return nil }
         var minOut: CGSize? = nil
         var maxOut: CGSize? = nil
@@ -129,18 +131,133 @@ enum SkyLight {
     typealias IsOrderedInFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Bool>) -> Int32
     private static let windowIsOrderedIn = sym("SLSWindowIsOrderedIn", IsOrderedInFn.self)
 
+    typealias NewConnFn = @convention(c) (Int32, UnsafeMutablePointer<Int32>) -> Int32
+    private static let newConnection = sym("SLSNewConnection", NewConnFn.self)
+    nonisolated(unsafe) private static var queryCidLock = os_unfair_lock()
+    nonisolated(unsafe) private static var listQueryLock = os_unfair_lock()
+
+    /// Dedicated SkyLight query connection for off-main `isOrderedIn`/`windowMetadata`: never touches
+    /// `SLSMainConnection` (`mainCid`) locks or `lastSLSCATransaction` (never has transactions committed on it).
+    private static let queryCid: Int32 = {
+        var c: Int32 = 0
+        if let newConnection, newConnection(0, &c) == 0, c != 0 { return c }
+        return cid
+    }()
+
+    /// Dedicated SkyLight connection for window-list reads (`onScreenWindowList` / `allWindowIDs`).
+    private static let listCid: Int32 = {
+        var c: Int32 = 0
+        if let newConnection, newConnection(0, &c) == 0, c != 0 { return c }
+        return queryCid
+    }()
+
+    typealias GetWindowListWithTagsFn = @convention(c) (
+        Int32, Int32, Int32,
+        UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<Int32>,
+        Int32, UnsafePointer<UInt64>, UnsafePointer<UInt64>, Int32
+    ) -> Int32
+    typealias GetWindowListFn = @convention(c) (
+        Int32, Int32, Int32,
+        UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<Int32>
+    ) -> Int32
+    private static let getWindowListWithTags = sym("SLSGetWindowListWithTags", GetWindowListWithTagsFn.self)
+    private static let getWindowList = sym("SLSGetWindowList", GetWindowListFn.self)
+
+    /// On-screen windows front-to-back via `SLSGetWindowListWithTags(listCid, ..., options: 1)` (~0.35 ms),
+    /// NEVER `CGWindowListCopyWindowInfo` or `SLSGetOnScreenWindowList` (disassembly 27.3.1: both call
+    /// `SLSMainConnection` + `SLSConnectionSynchronizeSLSCATransaction` while holding `mainCid`'s lock,
+    /// inverting with main's `CA::Transaction` into ~3 s stalls; whereas `SLSGetWindowListWithTags` goes
+    /// straight to `CGSGetConnectionPortById(listCid)` -> `_CGSGetWindowListWithTags` with zero `mainCid`
+    /// sync, exact on-screen/Space filtering, and includes Miter's own raw SkyLight border windows).
+    nonisolated static func onScreenWindowList(layers: Set<Int>? = nil) -> [(wid: CGWindowID, pid: pid_t, layer: Int)] {
+        guard let getWindowListWithTags, let getWindowLevel, let getWindowOwner, let connectionGetPID,
+              listCid != 0 else { return [] }
+        let sharedWithQuery = listCid == queryCid
+        if sharedWithQuery { os_unfair_lock_lock(&queryCidLock) } else { os_unfair_lock_lock(&listQueryLock) }
+        var rawWids: [UInt32] = []
+        var setTags: UInt64 = 0, clearTags: UInt64 = 0
+        for cap in [512, 4096] {
+            var buf = [UInt32](repeating: 0, count: cap)
+            var count: Int32 = 0
+            let rc = buf.withUnsafeMutableBufferPointer { ptr in
+                getWindowListWithTags(listCid, 0, Int32(cap), ptr.baseAddress!, &count, 1, &setTags, &clearTags, 64)
+            }
+            guard rc == 0 else { break }
+            let n = min(max(0, Int(count)), cap)
+            if n < cap || cap == 4096 {
+                rawWids = Array(buf.prefix(n))
+                break
+            }
+        }
+        var filtered: [(wid: CGWindowID, ownerCid: Int32, layer: Int)] = []
+        filtered.reserveCapacity(min(rawWids.count, 32))
+        for wid in rawWids {
+            var lvl: Int32 = 0
+            guard getWindowLevel(listCid, wid, &lvl) == 0 else { continue }
+            let layer = Int(lvl)
+            if let layers, !layers.contains(layer) { continue }
+            var ownerCid: Int32 = 0
+            guard getWindowOwner(listCid, wid, &ownerCid) == 0, ownerCid != 0 else { continue }
+            filtered.append((wid: wid, ownerCid: ownerCid, layer: layer))
+        }
+        if sharedWithQuery { os_unfair_lock_unlock(&queryCidLock) } else { os_unfair_lock_unlock(&listQueryLock) }
+        var out: [(wid: CGWindowID, pid: pid_t, layer: Int)] = []
+        out.reserveCapacity(filtered.count)
+        for item in filtered {
+            var pid: pid_t = 0
+            if connectionGetPID(item.ownerCid, &pid) == 0, pid > 0 {
+                out.append((wid: item.wid, pid: pid, layer: item.layer))
+            }
+        }
+        return out
+    }
+
+    /// All existing windows (on-screen, hidden-in-Space, minimized) in `layers` via `SLSGetWindowList`
+    /// on dedicated `listCid` (disassembly 27.3.1: zero `SLSMainConnection` / zero `mainCid` sync).
+    nonisolated static func allWindowIDs(layers: Set<Int>) -> Set<CGWindowID> {
+        guard let getWindowList, let getWindowLevel, listCid != 0 else { return [] }
+        let sharedWithQuery = listCid == queryCid
+        if sharedWithQuery { os_unfair_lock_lock(&queryCidLock) } else { os_unfair_lock_lock(&listQueryLock) }
+        defer { if sharedWithQuery { os_unfair_lock_unlock(&queryCidLock) } else { os_unfair_lock_unlock(&listQueryLock) } }
+        var rawWids: [UInt32] = []
+        for cap in [512, 4096] {
+            var buf = [UInt32](repeating: 0, count: cap)
+            var count: Int32 = 0
+            let rc = buf.withUnsafeMutableBufferPointer { ptr in
+                getWindowList(listCid, 0, Int32(cap), ptr.baseAddress!, &count)
+            }
+            guard rc == 0 else { break }
+            let n = min(max(0, Int(count)), cap)
+            if n < cap || cap == 4096 {
+                rawWids = Array(buf.prefix(n))
+                break
+            }
+        }
+        var out = Set<CGWindowID>()
+        out.reserveCapacity(min(rawWids.count, 128))
+        for wid in rawWids {
+            var lvl: Int32 = 0
+            if getWindowLevel(listCid, wid, &lvl) == 0, layers.contains(Int(lvl)) {
+                out.insert(wid)
+            }
+        }
+        return out
+    }
+
     typealias GetOwnerFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Int32>) -> Int32
     typealias ConnPIDFn = @convention(c) (Int32, UnsafeMutablePointer<pid_t>) -> Int32
     private static let getWindowOwner = sym("SLSGetWindowOwner", GetOwnerFn.self)
     private static let connectionGetPID = sym("SLSConnectionGetPID", ConnPIDFn.self)
 
     /// True when WindowServer has `wid` ordered into the on-screen scene (~17 µs, zero app IPC).
-    /// Also maps `wid` into this process's SkyLight client table (`create = 1`) so subsequent
-    /// `SLSGetWindowBounds` reads hit shared memory (~0.7 µs instead of 25–58 µs Mach RPC).
+    /// Also maps `wid` into `queryCid`'s SkyLight client table so subsequent `SkyLight.bounds` reads
+    /// (routed to the same `queryCid`) hit shared memory (~0.7 µs instead of 25–58 µs Mach RPC).
     static func isOrderedIn(_ wid: CGWindowID) -> Bool? {
-        guard let windowIsOrderedIn, cid != 0 else { return nil }
+        guard let windowIsOrderedIn, queryCid != 0 else { return nil }
+        os_unfair_lock_lock(&queryCidLock)
+        defer { os_unfair_lock_unlock(&queryCidLock) }
         var ordered = false
-        return windowIsOrderedIn(cid, wid, &ordered) == 0 ? ordered : nil
+        return windowIsOrderedIn(queryCid, wid, &ordered) == 0 ? ordered : nil
     }
 
     /// Maps `wid` into this process's SkyLight shared-memory table once off-main so subsequent
@@ -288,16 +405,50 @@ enum SkyLight {
     private static let getConnForPSN = sym("SLSGetConnectionIDForPSN", GetConnForPSNFn.self)
     private static let copyConnProperty = sym("SLSCopyConnectionProperty", CopyConnPropFn.self)
 
-    /// True when `pid` currently has a menu bar menu open (~13 µs, stops `focus_follows_mouse` from closing menus).
-    static func isMenuBarTracking(pid: pid_t) -> Bool {
-        guard let getConnForPSN, let copyConnProperty, cid != 0 else { return false }
-        var psn = ProcessSerialNumber()
-        guard GetProcessForPID(pid, &psn) == 0 else { return false }
-        var ownerCid: Int32 = 0
-        guard getConnForPSN(cid, &psn, &ownerCid) == 0, ownerCid != 0 else { return false }
+    nonisolated(unsafe) private static var ownerCidCache: [pid_t: Int32] = [:]
+
+    static func forgetOwnerConnection(for pid: pid_t) {
+        os_unfair_lock_lock(&cacheLock)
+        ownerCidCache.removeValue(forKey: pid)
+        os_unfair_lock_unlock(&cacheLock)
+    }
+
+    /// True when Miter's own process currently has a menu bar menu open (zero PSN/connection lookup).
+    static func isSelfMenuBarTracking() -> Bool {
+        guard let copyConnProperty, cid != 0 else { return false }
         var out: Unmanaged<CFTypeRef>?
-        guard copyConnProperty(cid, ownerCid, "kSLMenuBarTrackingIsActive" as CFString, &out) == 0,
+        guard copyConnProperty(cid, cid, "kSLMenuBarTrackingIsActive" as CFString, &out) == 0,
               let val = out?.takeRetainedValue() else { return false }
+        if let s = val as? String { return !s.isEmpty }
+        if let b = val as? Bool { return b }
+        return true
+    }
+
+    /// True when `pid` currently has a menu bar menu open (~6 µs cached, stops `focus_follows_mouse` from closing menus).
+    static func isMenuBarTracking(pid: pid_t) -> Bool {
+        guard let copyConnProperty, cid != 0 else { return false }
+        if pid == getpid() { return isSelfMenuBarTracking() }
+        os_unfair_lock_lock(&cacheLock)
+        var ownerCid = ownerCidCache[pid] ?? 0
+        os_unfair_lock_unlock(&cacheLock)
+        if ownerCid == 0 {
+            guard let getConnForPSN else { return false }
+            var psn = ProcessSerialNumber()
+            guard GetProcessForPID(pid, &psn) == 0 else { return false }
+            guard getConnForPSN(cid, &psn, &ownerCid) == 0, ownerCid != 0 else { return false }
+            os_unfair_lock_lock(&cacheLock)
+            ownerCidCache[pid] = ownerCid
+            os_unfair_lock_unlock(&cacheLock)
+        }
+        var out: Unmanaged<CFTypeRef>?
+        let err = copyConnProperty(cid, ownerCid, "kSLMenuBarTrackingIsActive" as CFString, &out)
+        if err != 0 {
+            os_unfair_lock_lock(&cacheLock)
+            if ownerCidCache[pid] == ownerCid { ownerCidCache.removeValue(forKey: pid) }
+            os_unfair_lock_unlock(&cacheLock)
+            return false
+        }
+        guard let val = out?.takeRetainedValue() else { return false }
         if let s = val as? String { return !s.isEmpty }
         if let b = val as? Bool { return b }
         return true
@@ -351,9 +502,12 @@ enum SkyLight {
 
     /// Owning PID of `wid` directly from WindowServer (~20 µs, no `CGWindowListCopyWindowInfo`).
     static func ownerPID(_ wid: CGWindowID) -> pid_t? {
-        guard let getWindowOwner, let connectionGetPID, cid != 0 else { return nil }
+        guard let getWindowOwner, let connectionGetPID, queryCid != 0 else { return nil }
         var ownerCid: Int32 = 0
-        guard getWindowOwner(cid, wid, &ownerCid) == 0, ownerCid != 0 else { return nil }
+        os_unfair_lock_lock(&queryCidLock)
+        let ok = getWindowOwner(queryCid, wid, &ownerCid)
+        os_unfair_lock_unlock(&queryCidLock)
+        guard ok == 0, ownerCid != 0 else { return nil }
         var pid: pid_t = 0
         return connectionGetPID(ownerCid, &pid) == 0 && pid > 0 ? pid : nil
     }
@@ -414,9 +568,13 @@ enum SkyLight {
     }
 
     static func bounds(_ wid: CGWindowID) -> CGRect? {
-        guard let getWindowBounds else { return nil }
+        // Same `queryCid` table primed by `isOrderedIn`/`primeWindowMapping` (warm ~0.7 µs shared-memory hit),
+        // and never touches `mainCid` locks when called off-main on worker queues.
+        guard let getWindowBounds, queryCid != 0 else { return nil }
+        os_unfair_lock_lock(&queryCidLock)
+        defer { os_unfair_lock_unlock(&queryCidLock) }
         var r = CGRect.zero
-        return getWindowBounds(cid, wid, &r) == 0 ? r : nil
+        return getWindowBounds(queryCid, wid, &r) == 0 ? r : nil
     }
 
     typealias GetLevelFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Int32>) -> Int32
@@ -424,9 +582,11 @@ enum SkyLight {
 
     /// The window level of `wid` (0 normal, 3 floating, 8 modal panel).
     static func level(_ wid: CGWindowID) -> Int? {
-        guard let getWindowLevel else { return nil }
+        guard let getWindowLevel, queryCid != 0 else { return nil }
+        os_unfair_lock_lock(&queryCidLock)
+        defer { os_unfair_lock_unlock(&queryCidLock) }
         var level: Int32 = 0
-        return getWindowLevel(cid, wid, &level) == 0 ? Int(level) : nil
+        return getWindowLevel(queryCid, wid, &level) == 0 ? Int(level) : nil
     }
 
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
@@ -573,5 +733,11 @@ enum RawAX {
         var errs: Int32 = 0
         miter_raw_ax_chan_poll(ch, nil, &errs, nil)
         return Int(errs)
+    }
+
+    static func inFlight(_ ch: UnsafeMutableRawPointer) -> Int {
+        var inflight: Int32 = 0
+        miter_raw_ax_chan_poll(ch, &inflight, nil, nil)
+        return Int(inflight)
     }
 }
